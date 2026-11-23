@@ -28,6 +28,7 @@ EXTURDER_SMOOTHERS = {
     "smooth_zvd_ei": ExtruderSmootherCfg(11, (0.90, 1.10, 30)),
     "smooth_2hump_ei": ExtruderSmootherCfg(11, (0.95, 1.07, 20)),
     "smooth_si": ExtruderSmootherCfg(11, (0.95, 1.07, 20)),
+    "smooth_flatness": ExtruderSmootherCfg(7, (0.98, 1.02, 5)),
 }
 
 
