@@ -20,6 +20,11 @@ void configure_awd_hardware_engine(void);
 void start_awd_hardware_engine(void);
 void stop_awd_hardware_engine(void);
 
+enum {
+    TMC_SYNC_MODE_TORQUE_MIRROR = 0,
+    TMC_SYNC_MODE_POSITION_EQUALIZER = 1,
+};
+
 struct tmc4671_sync_s {
     uint32_t rest_time;
     struct spidev_s *leader_spi;
@@ -28,11 +33,22 @@ struct tmc4671_sync_s {
     uint32_t cycle_count;
     uint32_t overrun_count;
     uint32_t last_leader_value;
+    uint32_t last_follower_value;
     uint32_t max_isr_cycles;   // peak ISR duration, timer ticks (1 tick = 1 CPU cycle on H7)
     uint32_t last_isr_cycles;  // most recent ISR duration, timer ticks
     uint8_t trajectory_decimation; // run trajectory loop every Nth fire (1 = every)
     uint8_t trajectory_counter;
+    uint8_t sync_mode;         // 0 = torque_mirror, 1 = position_equalizer
     uint8_t paused;
+    // Position-equalizer state (sync_mode == 1)
+    int32_t pos_offset;        // follower_actual0 - leader_target0 latched at sync start
+    int64_t trim_accum_q16;    // Q16.16 position trim accumulator (TMC4671 counts << 16)
+    int32_t trim_counts;       // latest integer position trim delta_p written to follower
+    uint32_t eq_gain_q16;      // Q16.16 counts per torque-LSB per TIM6 tick
+    uint16_t eq_deadband;      // torque-LSB deadband around zero error
+    int32_t max_trim;          // hard symmetric clamp on |delta_p| (TMC4671 counts)
+    // Optional differential velocity slosh damper for torque_mirror mode (Q8.8)
+    uint16_t slosh_gain_q8;
 };
 
 // Global pointer for ISR access
@@ -44,13 +60,30 @@ void command_config_tmc4671_sync(uint32_t *args) {
     sync->leader_spi = spidev_oid_lookup(args[1]);
     sync->follower_spi = spidev_oid_lookup(args[2]);
     sync->trajectory_decimation = args[3] < 1 ? 1 : args[3];
+    sync->sync_mode = args[4] ? TMC_SYNC_MODE_POSITION_EQUALIZER
+                              : TMC_SYNC_MODE_TORQUE_MIRROR;
+    sync->eq_gain_q16 = args[5];
+    sync->eq_deadband = args[6];
+    int32_t max_trim = (int32_t)args[7];
+    if (max_trim < 0)
+        max_trim = 0;
+    else if (max_trim > 16384)
+        max_trim = 16384;
+    sync->max_trim = max_trim;
+    sync->slosh_gain_q8 = args[8];
     sync->trajectory_counter = 0;
     sync->valid_mode_ticks = 0;
+    sync->pos_offset = 0;
+    sync->trim_accum_q16 = 0;
+    sync->trim_counts = 0;
+    sync->last_follower_value = 0;
     sync->paused = 0;
     sync_global = sync;
 }
 DECL_COMMAND(command_config_tmc4671_sync,
-             "config_tmc4671_sync oid=%c leader_spi_oid=%c follower_spi_oid=%c traj_decim=%c");
+             "config_tmc4671_sync oid=%c leader_spi_oid=%c follower_spi_oid=%c"
+             " traj_decim=%c sync_mode=%c eq_gain_q16=%u eq_deadband=%hu"
+             " max_trim=%i slosh_gain_q8=%hu");
 
 void command_tmc4671_sync_start(uint32_t *args) {
     struct tmc4671_sync_s *sync = oid_lookup(args[0], command_config_tmc4671_sync);
@@ -60,20 +93,24 @@ void command_tmc4671_sync_start(uint32_t *args) {
     sync->overrun_count = 0;
     sync->valid_mode_ticks = 0;
     sync->last_leader_value = 0;
+    sync->last_follower_value = 0;
     sync->max_isr_cycles = 0;
     sync->last_isr_cycles = 0;
     sync->trajectory_counter = 0;
+    sync->trim_accum_q16 = 0;
+    sync->trim_counts = 0;
     sync->paused = 0;
 
     // args[1] (clock) is unused; the hardware engine is driven by TIM6, not by
     // Klipper's software scheduler. Kept in the protocol for backward
     // compatibility with existing host code.
     sync->rest_time = args[2];
+    sync->pos_offset = (int32_t)args[3];
     configure_awd_hardware_engine();
     start_awd_hardware_engine();
 }
 DECL_COMMAND(command_tmc4671_sync_start,
-             "tmc4671_sync_start oid=%c clock=%u rest_ticks=%u");
+             "tmc4671_sync_start oid=%c clock=%u rest_ticks=%u pos_offset=%i");
 
 void command_tmc4671_sync_stop(uint32_t *args) {
     uint8_t oid = args[0];
@@ -81,9 +118,16 @@ void command_tmc4671_sync_stop(uint32_t *args) {
     // Stop the preemptive engine
     stop_awd_hardware_engine();
 
-    // Disarm the follower: Write 0 to PID_TORQUE_FLUX_TARGET (0x64 | 0x80 = 0xE4)
-    uint8_t zero_msg[5] = { 0xE4, 0x00, 0x00, 0x00, 0x00 };
-    spidev_transfer(sync->follower_spi, 0, 5, zero_msg);
+    if (sync->sync_mode == TMC_SYNC_MODE_TORQUE_MIRROR) {
+        // Disarm the follower: Write 0 to PID_TORQUE_FLUX_TARGET (0x64 | 0x80 = 0xE4)
+        uint8_t zero_msg[5] = { 0xE4, 0x00, 0x00, 0x00, 0x00 };
+        spidev_transfer(sync->follower_spi, 0, 5, zero_msg);
+    } else {
+        // Position-equalizer keeps the follower safely in position hold;
+        // clear trim accumulator so restart begins neutral.
+        sync->trim_accum_q16 = 0;
+        sync->trim_counts = 0;
+    }
 }
 DECL_COMMAND(command_tmc4671_sync_stop, "tmc4671_sync_stop oid=%c");
 
@@ -102,6 +146,52 @@ void command_tmc4671_sync_resume(uint32_t *args) {
 DECL_COMMAND(command_tmc4671_sync_resume, "tmc4671_sync_resume oid=%c");
 
 extern volatile uint8_t kalico_spi_active;
+
+static inline int32_t
+tmc4671_equalizer_step(struct tmc4671_sync_s *sync, int16_t tau_leader,
+                       int16_t tau_follower, uint8_t active)
+{
+    if (!active || sync->eq_gain_q16 == 0 || sync->max_trim <= 0)
+        return sync->trim_counts;
+
+    int32_t tau_err = (int32_t)tau_leader - (int32_t)tau_follower;
+    int32_t db = (int32_t)sync->eq_deadband;
+    if (tau_err > db)
+        tau_err -= db;
+    else if (tau_err < -db)
+        tau_err += db;
+    else
+        tau_err = 0;
+
+    if (tau_err != 0) {
+        int64_t limit_q16 = ((int64_t)sync->max_trim) << 16;
+        int64_t acc = sync->trim_accum_q16
+                      + (int64_t)tau_err * (int64_t)sync->eq_gain_q16;
+        if (acc > limit_q16)
+            acc = limit_q16;
+        else if (acc < -limit_q16)
+            acc = -limit_q16;
+        sync->trim_accum_q16 = acc;
+        sync->trim_counts = (int32_t)(acc >> 16);
+    }
+    return sync->trim_counts;
+}
+
+static inline uint32_t
+tmc4671_apply_slosh_damping(uint32_t target_tf, int32_t v_leader,
+                            int32_t v_follower, uint16_t slosh_gain_q8)
+{
+    int16_t tau = (int16_t)(target_tf >> 16);
+    uint16_t flux = (uint16_t)(target_tf & 0xFFFF);
+    int64_t dv = (int64_t)v_leader - (int64_t)v_follower;
+    int64_t adj = (dv * (int64_t)slosh_gain_q8) >> 8;
+    int64_t tau_out = (int64_t)tau + adj;
+    if (tau_out > 32767)
+        tau_out = 32767;
+    else if (tau_out < -32767)
+        tau_out = -32767;
+    return (((uint32_t)(uint16_t)(int16_t)tau_out) << 16) | (uint32_t)flux;
+}
 
 void TIM6_DAC_IRQHandler(void) {
 #ifdef CONFIG_MACH_STM32H7
@@ -124,70 +214,158 @@ void TIM6_DAC_IRQHandler(void) {
         // DIAG: timestamp ISR start using Klipper's timer (400MHz on H7)
         uint32_t isr_start_t = timer_read_time();
 
-        // 10kHz Torque Mirror Loop
-        // 0x64 is PID_TORQUE_FLUX_TARGET
-        uint8_t read_msg[5] = { 0x64, 0x00, 0x00, 0x00, 0x00 };
-        spidev_transfer_tmc4671_read(sync_global->leader_spi, read_msg);
+        if (sync_global->sync_mode == TMC_SYNC_MODE_POSITION_EQUALIZER) {
+            // Dual-Position + Slow Torque-Equalizer Trim Mode:
+            // Both motors stay in collocated Position Mode (MODE_MOTION=3).
+            // Leader target is driven by Klipper hardware STEP/DIR; TIM6 mirrors
+            // Leader PID_POSITION_TARGET (0x68) + pos_offset + delta_p to Follower
+            // while a slow integrator (~5-10 Hz) equalizes DC torque to zero fighting.
+            uint8_t lpos_msg[5] = { 0x68, 0, 0, 0, 0 }; // PID_POSITION_TARGET
+            spidev_transfer_tmc4671_read(sync_global->leader_spi, lpos_msg);
+            uint32_t lpos_raw;
+            memcpy(&lpos_raw, &lpos_msg[1], 4);
+            int32_t leader_target = (int32_t)be32_to_cpu(lpos_raw);
 
-        uint32_t val;
-        memcpy(&val, &read_msg[1], 4);
-        sync_global->last_leader_value = be32_to_cpu(val);
+            uint8_t ltf_msg[5] = { 0x64, 0, 0, 0, 0 }; // Leader PID_TORQUE_FLUX_TARGET
+            spidev_transfer_tmc4671_read(sync_global->leader_spi, ltf_msg);
+            uint32_t ltf_raw;
+            memcpy(&ltf_raw, &ltf_msg[1], 4);
+            uint32_t ltf_host = be32_to_cpu(ltf_raw);
+            sync_global->last_leader_value = ltf_host;
 
-        // Check leader mode after capturing the target. 0x63 is
-        // MODE_RAMP_MODE_MOTION. Reading mode second ensures the captured
-        // target is only mirrored if the leader was in a valid closed-loop
-        // motion mode at that point in the SPI sequence.
-        uint8_t mode_msg[5] = { 0x63, 0x00, 0x00, 0x00, 0x00 };
-        spidev_transfer_tmc4671_read(sync_global->leader_spi, mode_msg);
+            uint8_t mode_msg[5] = { 0x63, 0, 0, 0, 0 }; // MODE_RAMP_MODE_MOTION
+            spidev_transfer_tmc4671_read(sync_global->leader_spi, mode_msg);
+            uint32_t mode_val;
+            memcpy(&mode_val, &mode_msg[1], 4);
+            uint8_t mode = be32_to_cpu(mode_val) & 0xFF;
 
-        uint32_t mode_val;
-        memcpy(&mode_val, &mode_msg[1], 4);
-        uint8_t mode = be32_to_cpu(mode_val) & 0xFF;
+            if (mode == 3) {
+                if (sync_global->valid_mode_ticks < 255)
+                    sync_global->valid_mode_ticks++;
+            } else {
+                sync_global->valid_mode_ticks = 0;
+            }
 
-        if (mode == 1 || mode == 2 || mode == 3) {
-            if (sync_global->valid_mode_ticks < 255)
-                sync_global->valid_mode_ticks++;
+            uint8_t ftf_msg[5] = { 0x64, 0, 0, 0, 0 }; // Follower PID_TORQUE_FLUX_TARGET
+            spidev_transfer_tmc4671_read(sync_global->follower_spi, ftf_msg);
+            uint32_t ftf_raw;
+            memcpy(&ftf_raw, &ftf_msg[1], 4);
+            uint32_t ftf_host = be32_to_cpu(ftf_raw);
+            sync_global->last_follower_value = ftf_host;
+
+            if (sync_global->valid_mode_ticks >= 2) {
+                int16_t tau_leader = (int16_t)(ltf_host >> 16);
+                int16_t tau_follower = (int16_t)(ftf_host >> 16);
+                int32_t delta_p = tmc4671_equalizer_step(
+                    sync_global, tau_leader, tau_follower, 1);
+
+                uint32_t follower_target_u = (uint32_t)leader_target
+                                             + (uint32_t)sync_global->pos_offset
+                                             + (uint32_t)delta_p;
+                uint32_t be_ftgt = cpu_to_be32(follower_target_u);
+                uint8_t ftgt_msg[5] = { 0xE8, 0, 0, 0, 0 }; // Write Follower PID_POSITION_TARGET
+                memcpy(&ftgt_msg[1], &be_ftgt, 4);
+                spidev_transfer(sync_global->follower_spi, 0, 5, ftgt_msg);
+
+                // Decimated dual-motor following-error safety check
+                if (++sync_global->trajectory_counter >= sync_global->trajectory_decimation) {
+                    sync_global->trajectory_counter = 0;
+
+                    uint8_t lact_msg[5] = { 0x6B, 0, 0, 0, 0 };
+                    spidev_transfer_tmc4671_read(sync_global->leader_spi, lact_msg);
+                    uint32_t lact_val;
+                    memcpy(&lact_val, &lact_msg[1], 4);
+                    int32_t l_err = (int32_t)((uint32_t)leader_target - be32_to_cpu(lact_val));
+
+                    uint8_t fact_msg[5] = { 0x6B, 0, 0, 0, 0 };
+                    spidev_transfer_tmc4671_read(sync_global->follower_spi, fact_msg);
+                    uint32_t fact_val;
+                    memcpy(&fact_val, &fact_msg[1], 4);
+                    int32_t f_err = (int32_t)(follower_target_u - be32_to_cpu(fact_val));
+
+                    if (l_err > 16384 || l_err < -16384 || f_err > 16384 || f_err < -16384) {
+                        try_shutdown("AWD Following Error E-Stop Triggered");
+                    }
+                }
+            }
         } else {
-            sync_global->valid_mode_ticks = 0;
-        }
+            // 10kHz Torque Mirror Loop (original bench-validated mode + optional slosh damper)
+            // 0x64 is PID_TORQUE_FLUX_TARGET
+            uint8_t read_msg[5] = { 0x64, 0x00, 0x00, 0x00, 0x00 };
+            spidev_transfer_tmc4671_read(sync_global->leader_spi, read_msg);
 
-        if (sync_global->valid_mode_ticks < 2) {
-            val = 0;
-            uint32_t be_val = cpu_to_be32(val);
-            memcpy(&read_msg[1], &be_val, 4);
-            sync_global->last_leader_value = 0;
-        }
+            uint32_t val;
+            memcpy(&val, &read_msg[1], 4);
+            uint32_t target_host = be32_to_cpu(val);
+            sync_global->last_leader_value = target_host;
 
-        // Write to follower (0xE4)
-        uint8_t write_msg[5] = { 0xE4, read_msg[1], read_msg[2], read_msg[3], read_msg[4] };
-        spidev_transfer(sync_global->follower_spi, 0, 5, write_msg);
+            // Check leader mode after capturing the target. 0x63 is
+            // MODE_RAMP_MODE_MOTION. Reading mode second ensures the captured
+            // target is only mirrored if the leader was in a valid closed-loop
+            // motion mode at that point in the SPI sequence.
+            uint8_t mode_msg[5] = { 0x63, 0x00, 0x00, 0x00, 0x00 };
+            spidev_transfer_tmc4671_read(sync_global->leader_spi, mode_msg);
 
-        // Trajectory loop runs every Nth fire (decimated from TIM6 rate).
-        // Decimation = 1 → every fire (original behaviour).
-        if (++sync_global->trajectory_counter >= sync_global->trajectory_decimation) {
-            sync_global->trajectory_counter = 0;
+            uint32_t mode_val;
+            memcpy(&mode_val, &mode_msg[1], 4);
+            uint8_t mode = be32_to_cpu(mode_val) & 0xFF;
 
-            // Transfer absolute_target_position to Leader PID_POSITION_TARGET (0x68 -> 0xE8)
-            uint32_t pos = awd_absolute_target_position_ptr ? *awd_absolute_target_position_ptr : 0;
-            uint32_t be_pos = cpu_to_be32(pos);
-            uint8_t pos_msg[5] = { 0xE8, 0, 0, 0, 0 };
-            memcpy(&pos_msg[1], &be_pos, 4);
+            if (mode == 1 || mode == 2 || mode == 3) {
+                if (sync_global->valid_mode_ticks < 255)
+                    sync_global->valid_mode_ticks++;
+            } else {
+                sync_global->valid_mode_ticks = 0;
+            }
 
-            spidev_transfer(sync_global->leader_spi, 0, 5, pos_msg);
+            if (sync_global->valid_mode_ticks < 2) {
+                target_host = 0;
+                sync_global->last_leader_value = 0;
+            } else if (sync_global->slosh_gain_q8 > 0) {
+                // Optional differential velocity slosh damper to stabilize Leader-corner mode
+                uint8_t lv_msg[5] = { 0x6A, 0, 0, 0, 0 }; // PID_VELOCITY_ACTUAL
+                uint8_t fv_msg[5] = { 0x6A, 0, 0, 0, 0 };
+                spidev_transfer_tmc4671_read(sync_global->leader_spi, lv_msg);
+                spidev_transfer_tmc4671_read(sync_global->follower_spi, fv_msg);
+                uint32_t lv_raw, fv_raw;
+                memcpy(&lv_raw, &lv_msg[1], 4);
+                memcpy(&fv_raw, &fv_msg[1], 4);
+                target_host = tmc4671_apply_slosh_damping(
+                    target_host,
+                    (int32_t)be32_to_cpu(lv_raw),
+                    (int32_t)be32_to_cpu(fv_raw),
+                    sync_global->slosh_gain_q8);
+            }
+            sync_global->last_follower_value = target_host;
 
-            // Calculate Following Error
-            uint8_t act_msg[5] = { 0x6B, 0, 0, 0, 0 }; // PID_POSITION_ACTUAL
-            spidev_transfer_tmc4671_read(sync_global->leader_spi, act_msg);
+            uint32_t be_out = cpu_to_be32(target_host);
+            uint8_t write_msg[5] = { 0xE4, 0, 0, 0, 0 };
+            memcpy(&write_msg[1], &be_out, 4);
+            spidev_transfer(sync_global->follower_spi, 0, 5, write_msg);
 
-            uint32_t act_val;
-            memcpy(&act_val, &act_msg[1], 4);
-            int32_t actual_pos = (int32_t)be32_to_cpu(act_val);
+            // Trajectory loop runs every Nth fire (decimated from TIM6 rate).
+            // Decimation = 1 → every fire (original behaviour).
+            if (++sync_global->trajectory_counter >= sync_global->trajectory_decimation) {
+                sync_global->trajectory_counter = 0;
 
-            int32_t error = (int32_t)pos - actual_pos;
-            if (error < 0) error = -error;
+                // Transfer absolute_target_position to Leader PID_POSITION_TARGET (0x68 -> 0xE8)
+                uint32_t pos = awd_absolute_target_position_ptr ? *awd_absolute_target_position_ptr : 0;
+                uint32_t be_pos = cpu_to_be32(pos);
+                uint8_t pos_msg[5] = { 0xE8, 0, 0, 0, 0 };
+                memcpy(&pos_msg[1], &be_pos, 4);
 
-            if (error > 16384) {
-                try_shutdown("AWD Following Error E-Stop Triggered");
+                spidev_transfer(sync_global->leader_spi, 0, 5, pos_msg);
+
+                // Calculate Following Error
+                uint8_t act_msg[5] = { 0x6B, 0, 0, 0, 0 }; // PID_POSITION_ACTUAL
+                spidev_transfer_tmc4671_read(sync_global->leader_spi, act_msg);
+
+                uint32_t act_val;
+                memcpy(&act_val, &act_msg[1], 4);
+                int32_t error = (int32_t)(pos - be32_to_cpu(act_val));
+
+                if (error > 16384 || error < -16384) {
+                    try_shutdown("AWD Following Error E-Stop Triggered");
+                }
             }
         }
 
@@ -241,8 +419,12 @@ void stop_awd_hardware_engine(void) {
 void command_tmc4671_sync_status(uint32_t *args) {
     uint8_t oid = args[0];
     struct tmc4671_sync_s *sync = oid_lookup(oid, command_config_tmc4671_sync);
-    sendf("tmc4671_sync_status_response oid=%c cycle_count=%u overrun_count=%u last_leader_value=%u max_isr_cycles=%u last_isr_cycles=%u",
-          oid, sync->cycle_count, sync->overrun_count, sync->last_leader_value, sync->max_isr_cycles, sync->last_isr_cycles);
+    sendf("tmc4671_sync_status_response oid=%c cycle_count=%u overrun_count=%u"
+          " last_leader_value=%u last_follower_value=%u trim_counts=%i"
+          " max_isr_cycles=%u last_isr_cycles=%u",
+          oid, sync->cycle_count, sync->overrun_count,
+          sync->last_leader_value, sync->last_follower_value, sync->trim_counts,
+          sync->max_isr_cycles, sync->last_isr_cycles);
     sync->max_isr_cycles = 0; // DIAG: reset on read so each dump shows peak since last
 }
 DECL_COMMAND(command_tmc4671_sync_status, "tmc4671_sync_status oid=%c");

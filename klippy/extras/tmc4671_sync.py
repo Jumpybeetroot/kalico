@@ -1,5 +1,25 @@
 # AWD Leader-Follower Sync for TMC4671 driver
 import logging
+import math
+
+
+SYNC_MODE_TORQUE_MIRROR = 0
+SYNC_MODE_POSITION_EQUALIZER = 1
+SYNC_MODES = {
+    "torque_mirror": SYNC_MODE_TORQUE_MIRROR,
+    "position_equalizer": SYNC_MODE_POSITION_EQUALIZER,
+}
+TMC4671_COUNTS_PER_REV = 65536
+
+
+def wrap_signed_32(val):
+    val &= 0xFFFFFFFF
+    return val - 0x100000000 if (val & 0x80000000) else val
+
+
+def extract_signed_torque_lsb(raw_tf_reg):
+    val = (raw_tf_reg >> 16) & 0xFFFF
+    return val - 0x10000 if (val & 0x8000) else val
 
 
 def calc_trajectory_decimation(sync_rate, trajectory_rate):
@@ -21,6 +41,62 @@ def calc_trajectory_decimation(sync_rate, trajectory_rate):
     return decim
 
 
+def calc_equalizer_params(
+    sync_rate,
+    bandwidth_hz=8.0,
+    max_trim_mm=0.30,
+    deadband_ma=40.0,
+    rotation_distance=40.0,
+    current_scale_ma_lsb=1.272,
+    position_stiffness_lsb_per_count=6.25,
+):
+    """Compute MCU integer parameters (eq_gain_q16, eq_deadband, max_trim_counts)."""
+    if sync_rate < 100:
+        raise ValueError("sync_rate must be at least 100 Hz")
+    if not (0.2 <= bandwidth_hz <= 30.0):
+        raise ValueError(
+            f"equalizer_bandwidth_hz ({bandwidth_hz}) must be in [0.2, 30.0] Hz"
+        )
+    if bandwidth_hz > 0.1 * sync_rate:
+        raise ValueError(
+            f"equalizer_bandwidth_hz ({bandwidth_hz}) exceeds 10% of "
+            f"sync_rate ({sync_rate})"
+        )
+    if not (0.01 <= max_trim_mm <= 5.0):
+        raise ValueError(
+            f"equalizer_max_trim_mm ({max_trim_mm}) must be in [0.01, 5.0] mm"
+        )
+    if rotation_distance <= 0.0:
+        raise ValueError("rotation_distance must be positive")
+    if current_scale_ma_lsb <= 0.0:
+        raise ValueError("current_scale_ma_lsb must be positive")
+    if deadband_ma < 0.0:
+        raise ValueError("equalizer_deadband_ma must be non-negative")
+
+    counts_per_mm = TMC4671_COUNTS_PER_REV / float(rotation_distance)
+    max_trim_counts = max(1, int(round(max_trim_mm * counts_per_mm)))
+    if max_trim_counts > 16384:
+        raise ValueError(
+            f"computed max_trim ({max_trim_counts} counts) exceeds 0.25-rev "
+            "safety cap (16384)"
+        )
+
+    deadband_lsb = int(round(deadband_ma / float(current_scale_ma_lsb)))
+    deadband_lsb = min(max(deadband_lsb, 0), 32767)
+
+    # First-order equalizer crossover: omega_eq = 2*pi*f_eq = K_loop * k_eq * f_sync
+    # -> k_eq [counts/(LSB*tick)] = (2*pi*f_eq) / (f_sync * K_loop)
+    omega_eq = 2.0 * math.pi * float(bandwidth_hz)
+    k_counts_per_lsb_tick = omega_eq / (
+        float(sync_rate) * max(float(position_stiffness_lsb_per_count), 0.1)
+    )
+    eq_gain_q16 = max(1, int(round(k_counts_per_lsb_tick * 65536.0)))
+    if eq_gain_q16 > 0xFFFFFFFF:
+        raise ValueError("computed eq_gain_q16 exceeds uint32 range")
+
+    return eq_gain_q16, deadband_lsb, max_trim_counts
+
+
 class TMC4671Sync:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -32,11 +108,18 @@ class TMC4671Sync:
 
         if self.leader_name == self.follower_name:
             raise config.error(f"[tmc4671_sync {self.name}]: leader and follower must be different drivers")
-            
-        self.sync_rate = config.getint("sync_rate", 2000, minval=100, maxval=10000)
+
+        self.sync_mode_name = config.getchoice(
+            "sync_mode",
+            {k: k for k in SYNC_MODES},
+            "torque_mirror",
+        )
+        self.sync_mode = SYNC_MODES[self.sync_mode_name]
+
+        default_rate = 2000 if self.sync_mode == SYNC_MODE_TORQUE_MIRROR else 1000
+        self.sync_rate = config.getint("sync_rate", default_rate, minval=100, maxval=10000)
         # Trajectory loop (target-position write + actual-position read + error
-        # check) can run slower than the torque mirror. Default = sync_rate
-        # (same as before). Lowering it frees ISR CPU time per cycle.
+        # check) can run slower than the sync loop. Default = sync_rate.
         self.trajectory_rate = config.getint(
             "trajectory_rate", self.sync_rate, minval=1, maxval=self.sync_rate)
         try:
@@ -44,6 +127,44 @@ class TMC4671Sync:
                 self.sync_rate, self.trajectory_rate)
         except ValueError as e:
             raise config.error(f"[tmc4671_sync {self.name}]: {e}")
+
+        # Position-equalizer parameters (used when sync_mode: position_equalizer)
+        self.equalizer_bandwidth_hz = config.getfloat(
+            "equalizer_bandwidth_hz", 8.0, minval=0.2, maxval=30.0)
+        self.equalizer_max_trim_mm = config.getfloat(
+            "equalizer_max_trim_mm", 0.30, minval=0.01, maxval=5.0)
+        self.equalizer_deadband_ma = config.getfloat(
+            "equalizer_deadband_ma", 40.0, minval=0.0, maxval=1000.0)
+        self.equalizer_rotation_distance = config.getfloat(
+            "rotation_distance", 40.0, above=0.0)
+        self.equalizer_current_scale_ma_lsb = config.getfloat(
+            "current_scale_ma_lsb", 1.272, above=0.0)
+        self.equalizer_gain_override = config.getint(
+            "equalizer_gain_q16", None, minval=0, maxval=0xFFFFFFFF)
+        # Optional differential velocity slosh damper for torque_mirror mode (Q8.8)
+        slosh_gain = config.getfloat(
+            "slosh_damp_gain", 0.0, minval=0.0, maxval=255.0)
+        self.slosh_gain_q8 = min(65535, int(round(slosh_gain * 256.0)))
+
+        try:
+            eq_gain_q16, eq_deadband, max_trim_counts = calc_equalizer_params(
+                self.sync_rate,
+                bandwidth_hz=self.equalizer_bandwidth_hz,
+                max_trim_mm=self.equalizer_max_trim_mm,
+                deadband_ma=self.equalizer_deadband_ma,
+                rotation_distance=self.equalizer_rotation_distance,
+                current_scale_ma_lsb=self.equalizer_current_scale_ma_lsb,
+            )
+        except ValueError as e:
+            raise config.error(f"[tmc4671_sync {self.name}]: {e}")
+
+        if self.equalizer_gain_override is not None:
+            eq_gain_q16 = self.equalizer_gain_override
+        self.eq_gain_q16 = eq_gain_q16
+        self.eq_deadband = eq_deadband
+        self.max_trim_counts = max_trim_counts
+        self._saved_follower_pos_i = None
+        self._saved_follower_vel_i = None
 
         self.leader = None
         self.follower = None
@@ -106,16 +227,21 @@ class TMC4671Sync:
         mcu.add_config_cmd(
             f"config_tmc4671_sync oid={self.sync_oid} "
             f"leader_spi_oid={leader_spi_oid} follower_spi_oid={follower_spi_oid} "
-            f"traj_decim={self.trajectory_decimation}"
+            f"traj_decim={self.trajectory_decimation} sync_mode={self.sync_mode} "
+            f"eq_gain_q16={self.eq_gain_q16} eq_deadband={self.eq_deadband} "
+            f"max_trim={self.max_trim_counts} slosh_gain_q8={self.slosh_gain_q8}"
         )
-        
+
         self.cmd_sync_status = mcu.lookup_query_command(
             "tmc4671_sync_status oid=%c",
-            "tmc4671_sync_status_response oid=%c cycle_count=%u overrun_count=%u last_leader_value=%u max_isr_cycles=%u last_isr_cycles=%u",
+            "tmc4671_sync_status_response oid=%c cycle_count=%u overrun_count=%u"
+            " last_leader_value=%u last_follower_value=%u trim_counts=%i"
+            " max_isr_cycles=%u last_isr_cycles=%u",
             oid=self.sync_oid
         )
         self.cmd_sync_stop = mcu.lookup_command("tmc4671_sync_stop oid=%c")
-        self.cmd_sync_start = mcu.lookup_command("tmc4671_sync_start oid=%c clock=%u rest_ticks=%u")
+        self.cmd_sync_start = mcu.lookup_command(
+            "tmc4671_sync_start oid=%c clock=%u rest_ticks=%u pos_offset=%i")
         self.cmd_sync_pause = mcu.lookup_command("tmc4671_sync_pause oid=%c")
         self.cmd_sync_resume = mcu.lookup_command("tmc4671_sync_resume oid=%c")
         self.cmd_stepper_zero_awd_position = mcu.lookup_command("stepper_zero_awd_position oid=%c")
@@ -126,7 +252,8 @@ class TMC4671Sync:
         self._wrap_installed = False
 
         logging.info(f"TMC4671 Sync configured for Leader {self.leader_name} "
-                     f"and Follower {self.follower_name} at {self.sync_rate}Hz")
+                     f"and Follower {self.follower_name} mode={self.sync_mode_name} "
+                     f"at {self.sync_rate}Hz")
 
     def _wrap_tmc_methods(self):
         if self._wrap_installed:
@@ -216,14 +343,41 @@ class TMC4671Sync:
             self.cmd_sync_resume.send([self.sync_oid])
 
     def _arm_follower(self):
-        if hasattr(self.follower, "mcu_tmc"):
+        if not hasattr(self.follower, "mcu_tmc"):
+            return
+        if self.sync_mode == SYNC_MODE_POSITION_EQUALIZER:
+            # Keep follower in collocated Position Mode (MODE_MOTION=3), but
+            # zero its internal position & velocity integrators so the slow 8 Hz
+            # torque-equalizer trim is the sole DC load-sharing integrator.
+            # Sync PID_POSITION_TARGET to PID_POSITION_ACTUAL before enabling
+            # position mode so arming is always jump-free.
+            if hasattr(self.follower.mcu_tmc, "read_field"):
+                self._saved_follower_pos_i = self.follower.mcu_tmc.read_field("PID_POSITION_I")
+                self._saved_follower_vel_i = self.follower.mcu_tmc.read_field("PID_VELOCITY_I")
+            follower_actual = self.follower.mcu_tmc.get_register("PID_POSITION_ACTUAL")
+            self.follower.mcu_tmc.set_register("PID_POSITION_TARGET", follower_actual)
+            self.follower.mcu_tmc.write_field("PID_POSITION_I", 0)
+            self.follower.mcu_tmc.write_field("PID_VELOCITY_I", 0)
+            self.follower.mcu_tmc.write_field("MODE_MOTION", 3)
+        else:
             # Zero out the follower's target first to prevent sudden jerks,
             # then put it into torque mode without clobbering PID_TYPE/FF bits.
             self.follower.mcu_tmc.set_register("PID_TORQUE_FLUX_TARGET", 0)
             self.follower.mcu_tmc.write_field("MODE_MOTION", 1)
 
     def _disarm_follower(self):
-        if hasattr(self, 'follower') and hasattr(self.follower, "mcu_tmc"):
+        if not (hasattr(self, 'follower') and hasattr(self.follower, "mcu_tmc")):
+            return
+        if self.sync_mode == SYNC_MODE_POSITION_EQUALIZER:
+            if self._saved_follower_pos_i is not None:
+                self.follower.mcu_tmc.write_field(
+                    "PID_POSITION_I", self._saved_follower_pos_i)
+                self._saved_follower_pos_i = None
+            if self._saved_follower_vel_i is not None:
+                self.follower.mcu_tmc.write_field(
+                    "PID_VELOCITY_I", self._saved_follower_vel_i)
+                self._saved_follower_vel_i = None
+        else:
             self.follower.mcu_tmc.set_register("PID_TORQUE_FLUX_TARGET", 0)
 
     def handle_disconnect(self):
@@ -254,6 +408,8 @@ class TMC4671Sync:
         cycle_count = params['cycle_count']
         overrun_count = params['overrun_count']
         last_leader_value = params['last_leader_value']
+        last_follower_value = params['last_follower_value']
+        trim_counts = params['trim_counts']
         max_isr_cycles = params['max_isr_cycles']
         last_isr_cycles = params['last_isr_cycles']
 
@@ -265,11 +421,21 @@ class TMC4671Sync:
         period_us = 1e6 / self.sync_rate
 
         traj_rate = self.sync_rate // self.trajectory_decimation
-        gcmd.respond_info(f"TMC4671 Sync '{self.name}' Stats:\n"
+        tau_l_lsb = extract_signed_torque_lsb(last_leader_value)
+        tau_f_lsb = extract_signed_torque_lsb(last_follower_value)
+        tau_l_ma = tau_l_lsb * self.equalizer_current_scale_ma_lsb
+        tau_f_ma = tau_f_lsb * self.equalizer_current_scale_ma_lsb
+        trim_um = (trim_counts * self.equalizer_rotation_distance * 1000.0) / TMC4671_COUNTS_PER_REV
+
+        gcmd.respond_info(f"TMC4671 Sync '{self.name}' Stats (mode={self.sync_mode_name}):\n"
                            f"Cycles: {cycle_count}\n"
                            f"Overruns: {overrun_count}\n"
-                           f"Last Leader Torque Target: {last_leader_value}\n"
-                           f"Rates: torque={self.sync_rate} Hz "
+                           f"Torque Target: leader={tau_l_lsb} LSB ({tau_l_ma:.0f} mA) "
+                           f"follower={tau_f_lsb} LSB ({tau_f_ma:.0f} mA) "
+                           f"diff={tau_l_lsb - tau_f_lsb} LSB\n"
+                           f"Equalizer Trim: {trim_counts} counts ({trim_um:+.1f} um / "
+                           f"clamp +/-{self.max_trim_counts})\n"
+                           f"Rates: sync={self.sync_rate} Hz "
                            f"trajectory={traj_rate} Hz (decim={self.trajectory_decimation})\n"
                            f"ISR duration: last={last_isr_us:.1f}us "
                            f"max={max_isr_us:.1f}us / budget={period_us:.1f}us")
@@ -327,13 +493,21 @@ class TMC4671Sync:
             rest_ticks = mcu.seconds_to_clock(1.0 / self.sync_rate)
 
             # Zero the C-level virtual step accumulator and aim the hardware
-            # pointer at the Leader.
+            # pointer at the Leader (used in torque_mirror mode).
             stepper_enable = self.printer.lookup_object("stepper_enable")
             leader_stepper = stepper_enable.lookup_enable(
                 self.leader_name).stepper
             self.cmd_stepper_zero_awd_position.send([leader_stepper.get_oid()])
 
-            self.cmd_sync_start.send([self.sync_oid, clock, rest_ticks])
+            # For position_equalizer mode, latch the exact encoder/target offset
+            # while stationary so engaging sync at any bed position has zero jump.
+            pos_offset = 0
+            if self.sync_mode == SYNC_MODE_POSITION_EQUALIZER:
+                leader_pos0 = self.leader.mcu_tmc.get_register("PID_POSITION_TARGET")
+                follower_pos0 = self.follower.mcu_tmc.get_register("PID_POSITION_ACTUAL")
+                pos_offset = wrap_signed_32(follower_pos0 - leader_pos0)
+
+            self.cmd_sync_start.send([self.sync_oid, clock, rest_ticks, pos_offset])
             sync_started = True
             # Install wrappers AFTER the sync task is running on the MCU.
             self._wrap_tmc_methods()
