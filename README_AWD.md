@@ -159,6 +159,44 @@ AWD_STRESS DIST=10 FEED=36000 COUNT=5000  # short fast oscillations
 
 While `AWD_STRESS` is running, watch `klippy.log` for retransmits, scheduler complaints, or AWD E-stops, and run `AWD_DUMP_STATS` after the run for the post-stress numbers. Pass criteria: zero overruns, `max` ISR duration ≤ 60 μs, `mcu_awake` near zero, no `Rescheduled timer in the past`.
 
+## Dual-Position + Slow Torque-Equalizer Mode (`sync_mode: position_equalizer`)
+
+While `torque_mirror` (the original mode) prevents steady-state motor fighting, putting the Follower in pure torque mode (`MODE_MOTION = 1`) leaves the Follower rotor without local position/velocity damping, which can cause asymmetric corner stiffness (lower resonance near the Follower corner, and lightly-damped or negative-damped slosh near the Leader corner).
+
+`sync_mode: position_equalizer` solves both:
+1. **Both motors stay in collocated Position Mode (`MODE_MOTION = 3`)** so both ends of the belt are actively anchored and damped at belt-resonance frequencies (50–300 Hz), and a snapped belt or SPI glitch can never cause a torque-mode runaway.
+2. On `SYNC_START`, the host zeroes the Follower's internal `PID_POSITION_I` and `PID_VELOCITY_I` (restored on `SYNC_STOP`) and latches `pos_offset = follower_actual - leader_target` for zero-jump engagement at any bed position.
+3. Inside `TIM6_DAC_IRQHandler` (only needs **1000–2000 Hz**), the MCU mirrors Leader `PID_POSITION_TARGET` (`0x68`) + `pos_offset` + `delta_p` to the Follower (`0xE8`), while a slow (~8 Hz) clamped integrator trims `delta_p` until `tau_leader == tau_follower` (**0.00 A DC fighting**).
+
+```ini
+[tmc4671_sync awd_a_loop]
+leader: stepper_x
+follower: stepper_x1
+follower_stepper: stepper_x1
+sync_mode: position_equalizer
+sync_rate: 1000
+trajectory_rate: 500
+equalizer_bandwidth_hz: 8.0
+equalizer_max_trim_mm: 0.30
+equalizer_deadband_ma: 40.0
+rotation_distance: 40.0
+current_scale_ma_lsb: 1.272
+```
+
+*(If you still prefer `sync_mode: torque_mirror`, you can now also set `slosh_damp_gain: 0.25` to add differential `(v_leader - v_follower)` velocity damping inside `TIM6` and stabilize the Leader corner.)*
+
+## $C^4$ Snap-Limited Differential-Flatness Smoother (`smooth_flatness`)
+
+`klippy/extras/shaper_defs.py` now registers **`smooth_flatness`** directly in Kalico's built-in `INPUT_SMOOTHERS` (and `extruder_smoother.py`). It applies the exact flexible-belt inverse operator $(1 + \frac{2\zeta}{\omega_n}\frac{d}{dt} + \frac{1}{\omega_n^2}\frac{d^2}{dt^2})$ to a $C^2$-smooth septic bell ($t_{\text{sm}} = 0.70 / f_n$), pre-leading inertial belt stretch while keeping peak motor acceleration $\le 1.0\times$ commanded accel:
+
+```ini
+[input_shaper]
+shaper_type_x: smooth_flatness
+smoother_freq_x: 123.5
+shaper_type_y: smooth_flatness
+smoother_freq_y: 123.5
+```
+
 ## Project Structure
 * **`klippy/extras/tmc4671_sync.py`** — Klipper Python module. Parses the `[tmc4671_sync ...]` config, validates OIDs, computes the trajectory decimation, and dispatches the C-level sync configuration / start / stop / pause / resume commands.
 * **`klippy/extras/kalico_follower_stepper.py`** — Optional follower stepper wrapper. Registers the follower MCU stepper under its normal name while allowing `tmc4671_sync.py` to unlink its trapq during active sync.
