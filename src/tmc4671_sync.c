@@ -32,6 +32,7 @@ struct tmc4671_sync_s {
     uint16_t valid_mode_ticks;
     uint32_t cycle_count;
     uint32_t overrun_count;
+    uint32_t paused_count;
     uint32_t last_leader_value;
     uint32_t last_follower_value;
     uint32_t max_isr_cycles;   // peak ISR duration, timer ticks (1 tick = 1 CPU cycle on H7)
@@ -40,8 +41,12 @@ struct tmc4671_sync_s {
     uint8_t trajectory_counter;
     uint8_t sync_mode;         // 0 = torque_mirror, 1 = position_equalizer
     uint8_t paused;
+    uint16_t pause_ticks_active;
+    uint16_t max_pause_ticks;  // auto-resume safety timeout (~50 ms)
     // Position-equalizer state (sync_mode == 1)
     int32_t pos_offset;        // follower_actual0 - leader_target0 latched at sync start
+    uint32_t prev_leader_target;
+    uint8_t has_prev_leader_target;
     int64_t trim_accum_q16;    // Q16.16 position trim accumulator (TMC4671 counts << 16)
     int32_t trim_counts;       // latest integer position trim delta_p written to follower
     uint32_t eq_gain_q16;      // Q16.16 counts per torque-LSB per TIM6 tick
@@ -53,7 +58,6 @@ struct tmc4671_sync_s {
 
 // Global pointer for ISR access
 static struct tmc4671_sync_s *sync_global = NULL;
-extern volatile int32_t *awd_absolute_target_position_ptr;
 
 void command_config_tmc4671_sync(uint32_t *args) {
     struct tmc4671_sync_s *sync = oid_alloc(args[0], command_config_tmc4671_sync, sizeof(*sync));
@@ -74,10 +78,15 @@ void command_config_tmc4671_sync(uint32_t *args) {
     sync->trajectory_counter = 0;
     sync->valid_mode_ticks = 0;
     sync->pos_offset = 0;
+    sync->prev_leader_target = 0;
+    sync->has_prev_leader_target = 0;
     sync->trim_accum_q16 = 0;
     sync->trim_counts = 0;
     sync->last_follower_value = 0;
     sync->paused = 0;
+    sync->paused_count = 0;
+    sync->pause_ticks_active = 0;
+    sync->max_pause_ticks = 50;
     sync_global = sync;
 }
 DECL_COMMAND(command_config_tmc4671_sync,
@@ -88,24 +97,42 @@ DECL_COMMAND(command_config_tmc4671_sync,
 void command_tmc4671_sync_start(uint32_t *args) {
     struct tmc4671_sync_s *sync = oid_lookup(args[0], command_config_tmc4671_sync);
 
+    // Stop any previously running TIM6 engine before modifying state so
+    // restarts are atomic with respect to the ISR.
+    stop_awd_hardware_engine();
+
     // Reset counters and accumulators for a clean start
     sync->cycle_count = 0;
     sync->overrun_count = 0;
+    sync->paused_count = 0;
     sync->valid_mode_ticks = 0;
     sync->last_leader_value = 0;
     sync->last_follower_value = 0;
     sync->max_isr_cycles = 0;
     sync->last_isr_cycles = 0;
     sync->trajectory_counter = 0;
+    sync->prev_leader_target = 0;
+    sync->has_prev_leader_target = 0;
     sync->trim_accum_q16 = 0;
     sync->trim_counts = 0;
     sync->paused = 0;
+    sync->pause_ticks_active = 0;
 
     // args[1] (clock) is unused; the hardware engine is driven by TIM6, not by
     // Klipper's software scheduler. Kept in the protocol for backward
     // compatibility with existing host code.
     sync->rest_time = args[2];
     sync->pos_offset = (int32_t)args[3];
+
+    uint32_t period_us = ((uint64_t)sync->rest_time * 1000000) / CONFIG_CLOCK_FREQ;
+    if (period_us < 10) period_us = 10;
+    if (period_us > 65535) period_us = 65535;
+    uint32_t max_pause = 50000 / period_us; // 50 ms auto-resume safety guard
+    if (max_pause < 5) max_pause = 5;
+    if (max_pause > 5000) max_pause = 5000;
+    sync->max_pause_ticks = (uint16_t)max_pause;
+
+    sync_global = sync;
     configure_awd_hardware_engine();
     start_awd_hardware_engine();
 }
@@ -117,6 +144,9 @@ void command_tmc4671_sync_stop(uint32_t *args) {
     struct tmc4671_sync_s *sync = oid_lookup(oid, command_config_tmc4671_sync);
     // Stop the preemptive engine
     stop_awd_hardware_engine();
+    sync->paused = 0;
+    sync->pause_ticks_active = 0;
+    sync->has_prev_leader_target = 0;
 
     if (sync->sync_mode == TMC_SYNC_MODE_TORQUE_MIRROR) {
         // Disarm the follower: Write 0 to PID_TORQUE_FLUX_TARGET (0x64 | 0x80 = 0xE4)
@@ -134,6 +164,7 @@ DECL_COMMAND(command_tmc4671_sync_stop, "tmc4671_sync_stop oid=%c");
 void command_tmc4671_sync_pause(uint32_t *args) {
     uint8_t oid = args[0];
     struct tmc4671_sync_s *sync = oid_lookup(oid, command_config_tmc4671_sync);
+    sync->pause_ticks_active = 0;
     sync->paused = 1;
 }
 DECL_COMMAND(command_tmc4671_sync_pause, "tmc4671_sync_pause oid=%c");
@@ -142,6 +173,7 @@ void command_tmc4671_sync_resume(uint32_t *args) {
     uint8_t oid = args[0];
     struct tmc4671_sync_s *sync = oid_lookup(oid, command_config_tmc4671_sync);
     sync->paused = 0;
+    sync->pause_ticks_active = 0;
 }
 DECL_COMMAND(command_tmc4671_sync_resume, "tmc4671_sync_resume oid=%c");
 
@@ -199,13 +231,24 @@ void TIM6_DAC_IRQHandler(void) {
         TIM6->SR = ~TIM_SR_UIF; // Clear interrupt
 
         // Drop frame if Klipper or the Python host has paused the engine
-        if (!sync_global || sync_global->paused)
+        if (!sync_global)
             return;
+        if (sync_global->paused) {
+            sync_global->paused_count++;
+            sync_global->has_prev_leader_target = 0;
+            if (sync_global->max_pause_ticks > 0
+                && ++sync_global->pause_ticks_active >= sync_global->max_pause_ticks) {
+                sync_global->paused = 0;
+                sync_global->pause_ticks_active = 0;
+            }
+            return;
+        }
 
         // If Klipper is actively transmitting on SPI2, we must drop the frame
         // to prevent bus collision. We track this as an overrun.
         if (kalico_spi_active) {
             sync_global->overrun_count++;
+            sync_global->has_prev_leader_target = 0;
             return;
         }
 
@@ -259,7 +302,23 @@ void TIM6_DAC_IRQHandler(void) {
                 int32_t delta_p = tmc4671_equalizer_step(
                     sync_global, tau_leader, tau_follower, 1);
 
+                // First-order half-tick ZOH extrapolation cancels average sampling lag
+                // (speed * 0.5 * T_sync) without extra SPI reads.
+                int32_t lead = 0;
+                if (sync_global->has_prev_leader_target) {
+                    int32_t delta_tgt = (int32_t)(
+                        (uint32_t)leader_target - sync_global->prev_leader_target);
+                    lead = delta_tgt / 2;
+                    if (lead > 4096)
+                        lead = 4096;
+                    else if (lead < -4096)
+                        lead = -4096;
+                }
+                sync_global->prev_leader_target = (uint32_t)leader_target;
+                sync_global->has_prev_leader_target = 1;
+
                 uint32_t follower_target_u = (uint32_t)leader_target
+                                             + (uint32_t)lead
                                              + (uint32_t)sync_global->pos_offset
                                              + (uint32_t)delta_p;
                 uint32_t be_ftgt = cpu_to_be32(follower_target_u);
@@ -287,6 +346,8 @@ void TIM6_DAC_IRQHandler(void) {
                         try_shutdown("AWD Following Error E-Stop Triggered");
                     }
                 }
+            } else {
+                sync_global->has_prev_leader_target = 0;
             }
         } else {
             // 10kHz Torque Mirror Loop (original bench-validated mode + optional slosh damper)
@@ -342,26 +403,24 @@ void TIM6_DAC_IRQHandler(void) {
             memcpy(&write_msg[1], &be_out, 4);
             spidev_transfer(sync_global->follower_spi, 0, 5, write_msg);
 
-            // Trajectory loop runs every Nth fire (decimated from TIM6 rate).
-            // Decimation = 1 → every fire (original behaviour).
-            if (++sync_global->trajectory_counter >= sync_global->trajectory_decimation) {
+            // Decimated following-error safety check (hardware STEP/DIR owns
+            // Leader PID_POSITION_TARGET 0x68, avoiding non-zero start jumps
+            // and STEP_WIDTH != 1 scaling mismatches).
+            if (sync_global->valid_mode_ticks >= 2
+                && ++sync_global->trajectory_counter >= sync_global->trajectory_decimation) {
                 sync_global->trajectory_counter = 0;
 
-                // Transfer absolute_target_position to Leader PID_POSITION_TARGET (0x68 -> 0xE8)
-                uint32_t pos = awd_absolute_target_position_ptr ? *awd_absolute_target_position_ptr : 0;
-                uint32_t be_pos = cpu_to_be32(pos);
-                uint8_t pos_msg[5] = { 0xE8, 0, 0, 0, 0 };
-                memcpy(&pos_msg[1], &be_pos, 4);
+                uint8_t tgt_msg[5] = { 0x68, 0, 0, 0, 0 }; // PID_POSITION_TARGET
+                spidev_transfer_tmc4671_read(sync_global->leader_spi, tgt_msg);
+                uint32_t tgt_val;
+                memcpy(&tgt_val, &tgt_msg[1], 4);
 
-                spidev_transfer(sync_global->leader_spi, 0, 5, pos_msg);
-
-                // Calculate Following Error
                 uint8_t act_msg[5] = { 0x6B, 0, 0, 0, 0 }; // PID_POSITION_ACTUAL
                 spidev_transfer_tmc4671_read(sync_global->leader_spi, act_msg);
-
                 uint32_t act_val;
                 memcpy(&act_val, &act_msg[1], 4);
-                int32_t error = (int32_t)(pos - be32_to_cpu(act_val));
+
+                int32_t error = (int32_t)(be32_to_cpu(tgt_val) - be32_to_cpu(act_val));
 
                 if (error > 16384 || error < -16384) {
                     try_shutdown("AWD Following Error E-Stop Triggered");
@@ -394,9 +453,19 @@ void configure_awd_hardware_engine(void) {
     if (period_us < 10) period_us = 10; // Safety floor
     if (period_us > 65535) period_us = 65535; // 16-bit max limit
 
-    // Configure TIM6 dynamically based on host sync_rate
-    TIM6->PSC = (get_pclock_frequency((uint32_t)TIM6) / 1000000) - 1; // 1MHz tick
+    // Configure TIM6 dynamically based on host sync_rate.
+    // On STM32H7 with APB prescaler > 1 (TIMPRE=0), timer kernel clock is 2x PCLK.
+    uint32_t pclk = get_pclock_frequency((uint32_t)TIM6);
+    uint32_t timer_clk = pclk;
+    if (CONFIG_CLOCK_FREQ / pclk > 1)
+        timer_clk *= 2;
+
+    TIM6->CR1 &= ~TIM_CR1_CEN;
+    TIM6->PSC = (timer_clk / 1000000) - 1; // 1 MHz tick
     TIM6->ARR = period_us - 1;
+    TIM6->CNT = 0;
+    TIM6->EGR = TIM_EGR_UG; // Latch buffered PSC/ARR immediately
+    TIM6->SR = ~TIM_SR_UIF; // Clear UIF raised by EGR.UG
     TIM6->DIER |= TIM_DIER_UIE; // Update interrupt enable
     // Priority 3 prevents starvation of Klipper's main stepper timer (Priority 2) and USB (Priority 1)
     armcm_enable_irq(TIM6_DAC_IRQHandler, TIM6_DAC_IRQn, 3);
@@ -415,14 +484,22 @@ void stop_awd_hardware_engine(void) {
 #endif
 }
 
+void tmc4671_sync_shutdown(void) {
+    stop_awd_hardware_engine();
+    if (sync_global) {
+        sync_global->paused = 0;
+        sync_global->pause_ticks_active = 0;
+    }
+}
+DECL_SHUTDOWN(tmc4671_sync_shutdown);
 
 void command_tmc4671_sync_status(uint32_t *args) {
     uint8_t oid = args[0];
     struct tmc4671_sync_s *sync = oid_lookup(oid, command_config_tmc4671_sync);
     sendf("tmc4671_sync_status_response oid=%c cycle_count=%u overrun_count=%u"
-          " last_leader_value=%u last_follower_value=%u trim_counts=%i"
-          " max_isr_cycles=%u last_isr_cycles=%u",
-          oid, sync->cycle_count, sync->overrun_count,
+          " paused_count=%u last_leader_value=%u last_follower_value=%u"
+          " trim_counts=%i max_isr_cycles=%u last_isr_cycles=%u",
+          oid, sync->cycle_count, sync->overrun_count, sync->paused_count,
           sync->last_leader_value, sync->last_follower_value, sync->trim_counts,
           sync->max_isr_cycles, sync->last_isr_cycles);
     sync->max_isr_cycles = 0; // DIAG: reset on read so each dump shows peak since last

@@ -135,10 +135,17 @@ class TMC4671Sync:
             "equalizer_max_trim_mm", 0.30, minval=0.01, maxval=5.0)
         self.equalizer_deadband_ma = config.getfloat(
             "equalizer_deadband_ma", 40.0, minval=0.0, maxval=1000.0)
-        self.equalizer_rotation_distance = config.getfloat(
-            "rotation_distance", 40.0, above=0.0)
+        self._rotation_distance_configured = config.getfloat(
+            "rotation_distance", None, above=0.0)
+        self.equalizer_rotation_distance = (
+            self._rotation_distance_configured
+            if self._rotation_distance_configured is not None
+            else 40.0
+        )
         self.equalizer_current_scale_ma_lsb = config.getfloat(
             "current_scale_ma_lsb", 1.272, above=0.0)
+        self.equalizer_position_stiffness = config.getfloat(
+            "equalizer_position_stiffness", 6.25, above=0.1)
         self.equalizer_gain_override = config.getint(
             "equalizer_gain_q16", None, minval=0, maxval=0xFFFFFFFF)
         # Optional differential velocity slosh damper for torque_mirror mode (Q8.8)
@@ -147,30 +154,20 @@ class TMC4671Sync:
         self.slosh_gain_q8 = min(65535, int(round(slosh_gain * 256.0)))
 
         try:
-            eq_gain_q16, eq_deadband, max_trim_counts = calc_equalizer_params(
-                self.sync_rate,
-                bandwidth_hz=self.equalizer_bandwidth_hz,
-                max_trim_mm=self.equalizer_max_trim_mm,
-                deadband_ma=self.equalizer_deadband_ma,
-                rotation_distance=self.equalizer_rotation_distance,
-                current_scale_ma_lsb=self.equalizer_current_scale_ma_lsb,
-            )
+            self._recompute_equalizer_params()
         except ValueError as e:
             raise config.error(f"[tmc4671_sync {self.name}]: {e}")
 
-        if self.equalizer_gain_override is not None:
-            eq_gain_q16 = self.equalizer_gain_override
-        self.eq_gain_q16 = eq_gain_q16
-        self.eq_deadband = eq_deadband
-        self.max_trim_counts = max_trim_counts
         self._saved_follower_pos_i = None
         self._saved_follower_vel_i = None
 
         self.leader = None
         self.follower = None
         self._is_sync_active = False
-        
+        self._enable_callbacks_registered = False
+
         self.printer.register_event_handler("klippy:mcu_identify", self.handle_mcu_identify)
+        self.printer.register_event_handler("klippy:connect", self.handle_connect)
         self.printer.register_event_handler("klippy:disconnect", self.handle_disconnect)
         gcode = self.printer.lookup_object('gcode')
         gcode.register_command(
@@ -191,6 +188,22 @@ class TMC4671Sync:
         )
 
         
+    def _recompute_equalizer_params(self):
+        eq_gain_q16, eq_deadband, max_trim_counts = calc_equalizer_params(
+            self.sync_rate,
+            bandwidth_hz=self.equalizer_bandwidth_hz,
+            max_trim_mm=self.equalizer_max_trim_mm,
+            deadband_ma=self.equalizer_deadband_ma,
+            rotation_distance=self.equalizer_rotation_distance,
+            current_scale_ma_lsb=self.equalizer_current_scale_ma_lsb,
+            position_stiffness_lsb_per_count=self.equalizer_position_stiffness,
+        )
+        if self.equalizer_gain_override is not None:
+            eq_gain_q16 = self.equalizer_gain_override
+        self.eq_gain_q16 = eq_gain_q16
+        self.eq_deadband = eq_deadband
+        self.max_trim_counts = max_trim_counts
+
     def handle_mcu_identify(self):
         # Look up the TMC4671 driver objects
         self.leader = self.printer.lookup_object(f"tmc4671 {self.leader_name}")
@@ -206,6 +219,14 @@ class TMC4671Sync:
             raise self.printer.command_error(
                 "TMC4671 Leader/Follower sync requires both drivers to be on the same MCU"
             )
+
+        existing_sync = getattr(mcu, "_tmc4671_sync_name", None)
+        if existing_sync is not None and existing_sync != self.name:
+            raise self.printer.command_error(
+                f"Only one [tmc4671_sync] instance is supported per MCU "
+                f"(already configured by '{existing_sync}', cannot also register '{self.name}')"
+            )
+        mcu._tmc4671_sync_name = self.name
             
         leader_spi_oid = self.leader.get_spi_oid() if hasattr(self.leader, 'get_spi_oid') else None
         follower_spi_oid = self.follower.get_spi_oid() if hasattr(self.follower, 'get_spi_oid') else None
@@ -221,6 +242,18 @@ class TMC4671Sync:
         if self.follower_stepper_name is not None:
             self.follower_stepper = self.printer.lookup_object(
                 f"kalico_follower_stepper {self.follower_stepper_name}")
+            if self._rotation_distance_configured is None and hasattr(
+                self.follower_stepper.stepper, "get_rotation_distance"
+            ):
+                rot_dist = self.follower_stepper.stepper.get_rotation_distance()[0]
+                if rot_dist > 0.0:
+                    self.equalizer_rotation_distance = rot_dist
+                    try:
+                        self._recompute_equalizer_params()
+                    except ValueError as e:
+                        raise self.printer.command_error(
+                            f"[tmc4671_sync {self.name}]: {e}"
+                        )
 
         # Allocate our custom synced spi oid
         self.sync_oid = mcu.create_oid()
@@ -231,12 +264,16 @@ class TMC4671Sync:
             f"eq_gain_q16={self.eq_gain_q16} eq_deadband={self.eq_deadband} "
             f"max_trim={self.max_trim_counts} slosh_gain_q8={self.slosh_gain_q8}"
         )
+        # Ensure soft RESTART stops TIM6 before host re-runs TMC4671 register init
+        mcu.add_config_cmd(
+            f"tmc4671_sync_stop oid={self.sync_oid}", on_restart=True
+        )
 
         self.cmd_sync_status = mcu.lookup_query_command(
             "tmc4671_sync_status oid=%c",
             "tmc4671_sync_status_response oid=%c cycle_count=%u overrun_count=%u"
-            " last_leader_value=%u last_follower_value=%u trim_counts=%i"
-            " max_isr_cycles=%u last_isr_cycles=%u",
+            " paused_count=%u last_leader_value=%u last_follower_value=%u"
+            " trim_counts=%i max_isr_cycles=%u last_isr_cycles=%u",
             oid=self.sync_oid
         )
         self.cmd_sync_stop = mcu.lookup_command("tmc4671_sync_stop oid=%c")
@@ -244,7 +281,6 @@ class TMC4671Sync:
             "tmc4671_sync_start oid=%c clock=%u rest_ticks=%u pos_offset=%i")
         self.cmd_sync_pause = mcu.lookup_command("tmc4671_sync_pause oid=%c")
         self.cmd_sync_resume = mcu.lookup_command("tmc4671_sync_resume oid=%c")
-        self.cmd_stepper_zero_awd_position = mcu.lookup_command("stepper_zero_awd_position oid=%c")
 
         # NOTE: Wrappers are NOT installed here. They are only activated when
         # SYNC_START is called so that the heavy TMC4671 initialization sequence
@@ -254,6 +290,34 @@ class TMC4671Sync:
         logging.info(f"TMC4671 Sync configured for Leader {self.leader_name} "
                      f"and Follower {self.follower_name} mode={self.sync_mode_name} "
                      f"at {self.sync_rate}Hz")
+
+    def handle_connect(self):
+        if self._enable_callbacks_registered:
+            return
+        stepper_enable = self.printer.lookup_object("stepper_enable", None)
+        if stepper_enable is None:
+            return
+        for name in (self.leader_name, self.follower_name):
+            try:
+                enable_line = stepper_enable.lookup_enable(name)
+                enable_line.register_state_callback(self._handle_stepper_enable)
+            except Exception:
+                pass
+        self._enable_callbacks_registered = True
+
+    def _handle_stepper_enable(self, print_time, is_enable):
+        if not is_enable and self._is_sync_active:
+            reactor = self.printer.get_reactor()
+            reactor.register_callback(lambda ev: self._auto_stop_on_disable())
+
+    def _auto_stop_on_disable(self):
+        if not self._is_sync_active:
+            return
+        logging.info(
+            "TMC4671 Sync '%s': auto-stopping active sync on motor disable",
+            self.name,
+        )
+        self._stop_sync_internal(wait_for_moves=False)
 
     def _wrap_tmc_methods(self):
         if self._wrap_installed:
@@ -288,8 +352,19 @@ class TMC4671Sync:
         self.follower.mcu_tmc.set_register = self.old_follower_set_reg_m
         self._wrap_installed = False
 
+    def _needs_sync_pause(self, driver, reg_name):
+        # Only multiplexed sub-registers (addr is not None, e.g. 0x01/0x00,
+        # 0x4E/0x4D, 0x6E/0x6F) require pausing TIM6 across the 2-transaction
+        # address+data sequence. Single-frame direct registers (e.g. STATUS_FLAGS)
+        # are already bus-serialized by kalico_spi_active.
+        name_to_reg = getattr(driver.mcu_tmc, "name_to_reg", None)
+        if name_to_reg is None:
+            return True
+        entry = name_to_reg.get(reg_name)
+        return entry is None or entry[1] is not None
+
     def _leader_get_reg(self, reg_name):
-        if not self._is_sync_active:
+        if not self._is_sync_active or not self._needs_sync_pause(self.leader, reg_name):
             return self.old_leader_get_reg(reg_name)
         self.cmd_sync_pause.send([self.sync_oid])
         try:
@@ -298,7 +373,7 @@ class TMC4671Sync:
             self.cmd_sync_resume.send([self.sync_oid])
 
     def _leader_set_reg(self, reg_name, val, print_time=None):
-        if not self._is_sync_active:
+        if not self._is_sync_active or not self._needs_sync_pause(self.leader, reg_name):
             return self.old_leader_set_reg(reg_name, val, print_time)
         self.cmd_sync_pause.send([self.sync_oid])
         try:
@@ -307,7 +382,7 @@ class TMC4671Sync:
             self.cmd_sync_resume.send([self.sync_oid])
             
     def _leader_set_reg_m(self, reg_name, val, print_time=None):
-        if not self._is_sync_active:
+        if not self._is_sync_active or not self._needs_sync_pause(self.leader, reg_name):
             return self.old_leader_set_reg_m(reg_name, val, print_time)
         self.cmd_sync_pause.send([self.sync_oid])
         try:
@@ -316,7 +391,7 @@ class TMC4671Sync:
             self.cmd_sync_resume.send([self.sync_oid])
 
     def _follower_get_reg(self, reg_name):
-        if not self._is_sync_active:
+        if not self._is_sync_active or not self._needs_sync_pause(self.follower, reg_name):
             return self.old_follower_get_reg(reg_name)
         self.cmd_sync_pause.send([self.sync_oid])
         try:
@@ -325,7 +400,7 @@ class TMC4671Sync:
             self.cmd_sync_resume.send([self.sync_oid])
 
     def _follower_set_reg(self, reg_name, val, print_time=None):
-        if not self._is_sync_active:
+        if not self._is_sync_active or not self._needs_sync_pause(self.follower, reg_name):
             return self.old_follower_set_reg(reg_name, val, print_time)
         self.cmd_sync_pause.send([self.sync_oid])
         try:
@@ -334,7 +409,7 @@ class TMC4671Sync:
             self.cmd_sync_resume.send([self.sync_oid])
             
     def _follower_set_reg_m(self, reg_name, val, print_time=None):
-        if not self._is_sync_active:
+        if not self._is_sync_active or not self._needs_sync_pause(self.follower, reg_name):
             return self.old_follower_set_reg_m(reg_name, val, print_time)
         self.cmd_sync_pause.send([self.sync_oid])
         try:
@@ -407,6 +482,7 @@ class TMC4671Sync:
 
         cycle_count = params['cycle_count']
         overrun_count = params['overrun_count']
+        paused_count = params['paused_count']
         last_leader_value = params['last_leader_value']
         last_follower_value = params['last_follower_value']
         trim_counts = params['trim_counts']
@@ -430,6 +506,7 @@ class TMC4671Sync:
         gcmd.respond_info(f"TMC4671 Sync '{self.name}' Stats (mode={self.sync_mode_name}):\n"
                            f"Cycles: {cycle_count}\n"
                            f"Overruns: {overrun_count}\n"
+                           f"Paused frames: {paused_count}\n"
                            f"Torque Target: leader={tau_l_lsb} LSB ({tau_l_ma:.0f} mA) "
                            f"follower={tau_f_lsb} LSB ({tau_f_ma:.0f} mA) "
                            f"diff={tau_l_lsb - tau_f_lsb} LSB\n"
@@ -440,10 +517,11 @@ class TMC4671Sync:
                            f"ISR duration: last={last_isr_us:.1f}us "
                            f"max={max_isr_us:.1f}us / budget={period_us:.1f}us")
 
-    def cmd_SYNC_STOP(self, gcmd):
-        if not hasattr(self, 'cmd_sync_stop'):
-            gcmd.respond_info("TMC4671 Sync not fully initialized yet.")
-            return
+    def _stop_sync_internal(self, wait_for_moves=True):
+        if wait_for_moves:
+            toolhead = self.printer.lookup_object('toolhead', None)
+            if toolhead is not None:
+                toolhead.wait_moves()
         try:
             self.cmd_sync_stop.send([self.sync_oid])
         finally:
@@ -457,13 +535,18 @@ class TMC4671Sync:
 
             # Relink the follower stepper's trapq only after torque is zero and
             # the C-loop is stopped, so the first subsequent step pulse does not
-            # fight a still-active torque mirror.
+            # fight a still-active sync loop.
             if self.follower_stepper is not None:
                 try:
                     self.follower_stepper.set_sync_engaged(False)
                 except Exception:
                     pass
 
+    def cmd_SYNC_STOP(self, gcmd):
+        if not hasattr(self, 'cmd_sync_stop'):
+            gcmd.respond_info("TMC4671 Sync not fully initialized yet.")
+            return
+        self._stop_sync_internal(wait_for_moves=True)
         gcmd.respond_info(f"TMC4671 Sync '{self.name}' stopped.")
 
     def cmd_SYNC_START(self, gcmd):
@@ -474,14 +557,18 @@ class TMC4671Sync:
             gcmd.respond_info(f"TMC4671 Sync '{self.name}' already started.")
             return
 
+        # Wait for all queued moves to physically finish before unlinking the
+        # follower trapq, arming the follower, or latching pos_offset.
+        toolhead = self.printer.lookup_object('toolhead', None)
+        if toolhead is not None:
+            toolhead.wait_moves()
+
         follower_unlinked = False
         sync_started = False
         try:
-            # Stop generating step pulses for the follower before flipping it into
-            # torque mode. The TMC4671 ignores STEP/DIR in MODE_MOTION=1, but
-            # leaving the trapq linked would (a) keep Klipper's software position
-            # tracker drifting vs. the leader, and (b) burn MCU cycles on step
-            # compression the driver will silently discard.
+            # Stop generating step pulses for the follower before arming.
+            # Leaving the trapq linked would keep Klipper's software position
+            # tracker drifting vs. the leader and burn MCU cycles on steps.
             if self.follower_stepper is not None:
                 self.follower_stepper.set_sync_engaged(True)
                 follower_unlinked = True
@@ -491,13 +578,6 @@ class TMC4671Sync:
             clock = mcu.get_query_slot(
                 mcu.estimated_print_time(reactor.monotonic()))
             rest_ticks = mcu.seconds_to_clock(1.0 / self.sync_rate)
-
-            # Zero the C-level virtual step accumulator and aim the hardware
-            # pointer at the Leader (used in torque_mirror mode).
-            stepper_enable = self.printer.lookup_object("stepper_enable")
-            leader_stepper = stepper_enable.lookup_enable(
-                self.leader_name).stepper
-            self.cmd_stepper_zero_awd_position.send([leader_stepper.get_oid()])
 
             # For position_equalizer mode, latch the exact encoder/target offset
             # while stationary so engaging sync at any bed position has zero jump.

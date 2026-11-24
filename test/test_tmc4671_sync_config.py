@@ -108,7 +108,10 @@ def test_c_equalizer_and_slosh_math_compiles_and_converges():
             "#define DECL_COMMAND(FUNC, MSG)\n"
             "#define sendf(...) ((void)0)\n"
         )
-        (tmp / "sched.h").write_text("static inline void try_shutdown(const char *msg) { (void)msg; }\n")
+        (tmp / "sched.h").write_text(
+            "#define DECL_SHUTDOWN(FUNC)\n"
+            "static inline void try_shutdown(const char *msg) { (void)msg; }\n"
+        )
         (tmp / "spicmds.h").write_text(
             "#include <stdint.h>\n"
             "struct spidev_s { int dummy; };\n"
@@ -195,7 +198,7 @@ def test_c_isr_position_equalizer_mode_gate_and_wraparound():
         (tmp / "generic").mkdir()
 
         (tmp / "autoconf.h").write_text(
-            "#define CONFIG_CLOCK_FREQ 400000000\n"
+            "#define CONFIG_CLOCK_FREQ 480000000\n"
             "#define CONFIG_MACH_STM32H7 1\n"
         )
         (tmp / "stm32" / "internal.h").write_text(
@@ -206,13 +209,15 @@ def test_c_isr_position_equalizer_mode_gate_and_wraparound():
             "#define TIM_SR_UIF 1U\n"
             "#define TIM_DIER_UIE 1U\n"
             "#define TIM_CR1_CEN 1U\n"
+            "#define TIM_EGR_UG 1U\n"
             "#define RCC_APB1LENR_TIM6EN 1U\n"
             "#define TIM6_DAC_IRQn 54\n"
             "extern TIM_TypeDef mock_tim6;\n"
             "extern RCC_TypeDef mock_rcc;\n"
             "#define TIM6 (&mock_tim6)\n"
             "#define RCC (&mock_rcc)\n"
-            "static inline uint32_t get_pclock_frequency(uint32_t periph) { (void)periph; return 200000000; }\n"
+            "// STM32H7 FREQ_PERIPH = CONFIG_CLOCK_FREQ / 4 = 120 MHz -> timer clk = 240 MHz\n"
+            "static inline uint32_t get_pclock_frequency(uint32_t periph) { (void)periph; return 120000000; }\n"
         )
         (tmp / "generic" / "armcm_boot.h").write_text(
             "#pragma once\n"
@@ -233,6 +238,7 @@ def test_c_isr_position_equalizer_mode_gate_and_wraparound():
         )
         (tmp / "sched.h").write_text(
             "#pragma once\n"
+            "#define DECL_SHUTDOWN(FUNC)\n"
             "extern int shutdown_count;\n"
             "static inline void try_shutdown(const char *msg) { (void)msg; shutdown_count++; }\n"
         )
@@ -268,18 +274,24 @@ def test_c_isr_position_equalizer_mode_gate_and_wraparound():
             'int shutdown_count = 0;\n'
             'uint32_t leader_pos_tgt = 0, leader_pos_act = 0, leader_tf = 0, leader_mode = 0;\n'
             'uint32_t follower_pos_act = 0, follower_tf = 0;\n'
-            'uint32_t last_follower_pos_written = 0;\n'
-            'int follower_pos_write_count = 0;\n'
+            'int32_t leader_vel_act = 0, follower_vel_act = 0;\n'
+            'uint32_t last_follower_pos_written = 0, last_follower_tf_written = 0;\n'
+            'int follower_pos_write_count = 0, follower_tf_write_count = 0, leader_pos_write_count = 0;\n'
             'struct spidev_s *spidev_oid_lookup(uint8_t oid) {\n'
             '    return oid == 1 ? &mock_leader_spi : &mock_follower_spi;\n'
             '}\n'
             'void spidev_transfer(struct spidev_s *s, uint8_t rx, uint8_t len, uint8_t *d) {\n'
             '    (void)rx; (void)len;\n'
+            '    uint32_t raw;\n'
+            '    memcpy(&raw, &d[1], 4);\n'
             '    if (s == &mock_follower_spi && d[0] == 0xE8) {\n'
-            '        uint32_t raw;\n'
-            '        memcpy(&raw, &d[1], 4);\n'
             '        last_follower_pos_written = __builtin_bswap32(raw);\n'
             '        follower_pos_write_count++;\n'
+            '    } else if (s == &mock_follower_spi && d[0] == 0xE4) {\n'
+            '        last_follower_tf_written = __builtin_bswap32(raw);\n'
+            '        follower_tf_write_count++;\n'
+            '    } else if (s == &mock_leader_spi && d[0] == 0xE8) {\n'
+            '        leader_pos_write_count++;\n'
             '    }\n'
             '}\n'
             'void spidev_transfer_tmc4671_read(struct spidev_s *s, uint8_t *d) {\n'
@@ -289,9 +301,11 @@ def test_c_isr_position_equalizer_mode_gate_and_wraparound():
             '        else if (d[0] == 0x64) v = leader_tf;\n'
             '        else if (d[0] == 0x63) v = leader_mode;\n'
             '        else if (d[0] == 0x6B) v = leader_pos_act;\n'
+            '        else if (d[0] == 0x6A) v = (uint32_t)leader_vel_act;\n'
             '    } else {\n'
             '        if (d[0] == 0x64) v = follower_tf;\n'
             '        else if (d[0] == 0x6B) v = follower_pos_act;\n'
+            '        else if (d[0] == 0x6A) v = (uint32_t)follower_vel_act;\n'
             '    }\n'
             '    uint32_t be = __builtin_bswap32(v);\n'
             '    memcpy(&d[1], &be, 4);\n'
@@ -300,8 +314,11 @@ def test_c_isr_position_equalizer_mode_gate_and_wraparound():
             'int test_isr_behavior(void) {\n'
             '    uint32_t cfg[9] = { 0, 1, 2, 1, 1, 527, 31, 492, 0 };\n'
             '    command_config_tmc4671_sync(cfg);\n'
-            '    uint32_t start[4] = { 0, 0, 400000, (uint32_t)100 };\n'
+            '    // 1000 Hz at 480 MHz CPU -> rest_ticks = 480000 -> period_us = 1000\n'
+            '    uint32_t start[4] = { 0, 0, 480000, (uint32_t)100 };\n'
             '    command_tmc4671_sync_start(start);\n'
+            '    // Verify STM32H7 2x APB timer clock prescaler (240 MHz -> PSC = 239) & ARR = 999\n'
+            '    if (mock_tim6.PSC != 239 || mock_tim6.ARR != 999 || mock_tim6.EGR != TIM_EGR_UG || mock_tim6.CNT != 0) return 10;\n'
             '    // 1. Leader in mode=0 (stopped) with huge error -> must NOT write 0xE8 or shutdown\n'
             '    leader_mode = 0; leader_pos_tgt = 0x7FFFFFF0U; leader_pos_act = 0;\n'
             '    mock_tim6.SR = TIM_SR_UIF; TIM6_DAC_IRQHandler();\n'
@@ -310,13 +327,54 @@ def test_c_isr_position_equalizer_mode_gate_and_wraparound():
             '    leader_mode = 3; leader_pos_act = 0x7FFFFFF0U; follower_pos_act = 0x7FFFFFF0U + 100U;\n'
             '    mock_tim6.SR = TIM_SR_UIF; TIM6_DAC_IRQHandler();\n'
             '    if (follower_pos_write_count != 0 || shutdown_count != 0) return 2;\n'
-            '    // 3. Second valid mode=3 tick -> mirrors with 32-bit modular wrap across INT32_MAX\n'
+            '    // 3. Second valid mode=3 tick -> mirrors with 32-bit modular wrap across INT32_MAX (lead=0 on first active tick)\n'
             '    mock_tim6.SR = TIM_SR_UIF; TIM6_DAC_IRQHandler();\n'
             '    if (follower_pos_write_count != 1 || last_follower_pos_written != (0x7FFFFFF0U + 100U) || shutdown_count != 0) return 3;\n'
-            '    // 4. Following error == INT32_MIN (0x80000000) MUST trigger E-stop (no negation UB bypass)\n'
+            '    // 4. Third valid mode=3 tick with +200 count advance -> +100 count half-tick ZOH lead\n'
+            '    leader_pos_tgt += 200U; leader_pos_act = leader_pos_tgt; follower_pos_act = leader_pos_tgt + 200U;\n'
+            '    mock_tim6.SR = TIM_SR_UIF; TIM6_DAC_IRQHandler();\n'
+            '    if (follower_pos_write_count != 2 || last_follower_pos_written != (leader_pos_tgt + 100U + 100U)) return 11;\n'
+            '    // 5. Pause auto-resume guard: pause for max_pause_ticks (50 ticks @ 1 kHz) -> auto-resumes & tracks paused_count\n'
+            '    uint32_t oid_arg[1] = { 0 };\n'
+            '    command_tmc4671_sync_pause(oid_arg);\n'
+            '    for (int i = 0; i < 50; ++i) { mock_tim6.SR = TIM_SR_UIF; TIM6_DAC_IRQHandler(); }\n'
+            '    if (sync_global->paused != 0 || sync_global->paused_count != 50) return 12;\n'
+            '    // First tick after pause must NOT extrapolate multi-tick jump (lead == 0)\n'
+            '    leader_pos_tgt += 400U; leader_pos_act = leader_pos_tgt; follower_pos_act = leader_pos_tgt + 100U;\n'
+            '    mock_tim6.SR = TIM_SR_UIF; TIM6_DAC_IRQHandler();\n'
+            '    if (last_follower_pos_written != (leader_pos_tgt + 100U)) return 13;\n'
+            '    // 6. Following error == INT32_MIN (0x80000000) MUST trigger E-stop (no negation UB bypass)\n'
             '    leader_pos_act = leader_pos_tgt ^ 0x80000000U;\n'
             '    mock_tim6.SR = TIM_SR_UIF; TIM6_DAC_IRQHandler();\n'
             '    if (shutdown_count != 1) return 4;\n'
+            '    // 7. Shutdown handler stops TIM6\n'
+            '    tmc4671_sync_shutdown();\n'
+            '    if (mock_tim6.CR1 & TIM_CR1_CEN) return 14;\n'
+            '    return 0;\n'
+            '}\n'
+            'int test_torque_mirror_isr(void) {\n'
+            '    shutdown_count = 0; follower_tf_write_count = 0; leader_pos_write_count = 0;\n'
+            '    uint32_t cfg[9] = { 0, 1, 2, 1, 0, 0, 0, 0, 256 }; // torque_mirror + slosh=1.0\n'
+            '    command_config_tmc4671_sync(cfg);\n'
+            '    uint32_t start[4] = { 0, 0, 240000, 0 }; // 2 kHz @ 480 MHz\n'
+            '    command_tmc4671_sync_start(start);\n'
+            '    if (mock_tim6.PSC != 239 || mock_tim6.ARR != 499) return 20;\n'
+            '    // Non-zero leader position (STEP/DIR owned); mode=0 forces zero torque & no 0xE8 write\n'
+            '    leader_mode = 0; leader_tf = (1000U << 16) | 0x0005U;\n'
+            '    leader_pos_tgt = 50000U; leader_pos_act = 50000U;\n'
+            '    mock_tim6.SR = TIM_SR_UIF; TIM6_DAC_IRQHandler();\n'
+            '    if (last_follower_tf_written != 0 || leader_pos_write_count != 0 || shutdown_count != 0) return 21;\n'
+            '    // Two consecutive valid mode=3 ticks -> mirrors torque + slosh damping, preserves flux\n'
+            '    leader_mode = 3; leader_vel_act = 250; follower_vel_act = 100;\n'
+            '    mock_tim6.SR = TIM_SR_UIF; TIM6_DAC_IRQHandler(); // valid_mode_ticks=1 -> still zero\n'
+            '    if (last_follower_tf_written != 0) return 22;\n'
+            '    mock_tim6.SR = TIM_SR_UIF; TIM6_DAC_IRQHandler(); // valid_mode_ticks=2 -> 1000 + (250-100) = 1150\n'
+            '    if (last_follower_tf_written != ((1150U << 16) | 0x0005U)) return 23;\n'
+            '    if (leader_pos_write_count != 0 || shutdown_count != 0) return 24;\n'
+            '    // Following error > 16384 on STEP/DIR target triggers E-stop\n'
+            '    leader_pos_act = 50000U - 20000U;\n'
+            '    mock_tim6.SR = TIM_SR_UIF; TIM6_DAC_IRQHandler();\n'
+            '    if (shutdown_count != 1) return 25;\n'
             '    return 0;\n'
             '}\n'
         )
@@ -331,4 +389,340 @@ def test_c_isr_position_equalizer_mode_gate_and_wraparound():
         )
         lib = ctypes.CDLL(str(so_path))
         lib.test_isr_behavior.restype = ctypes.c_int
+        lib.test_torque_mirror_isr.restype = ctypes.c_int
         assert lib.test_isr_behavior() == 0
+        assert lib.test_torque_mirror_isr() == 0
+
+
+def test_biquad_register_subaddresses_and_wrapping():
+    """Verify TMC4671.enable_biquad writes (a1, a2, b0, b1, b2) to exact sub-addresses 1,2,4,5,6 via set_register."""
+    import sys
+    import types
+
+    tmc4671_path = pathlib.Path(__file__).parents[1] / "klippy" / "extras" / "tmc4671.py"
+    spec4671 = importlib.util.spec_from_file_location("tmc4671_under_test", tmc4671_path)
+    tmc4671_mod = importlib.util.module_from_spec(spec4671)
+
+    injected = {}
+    if "extras" not in sys.modules:
+        extras_pkg = types.ModuleType("extras")
+        extras_pkg.bus = types.ModuleType("extras.bus")
+        extras_pkg.tmc = types.ModuleType("extras.tmc")
+        extras_pkg.thermistor = types.ModuleType("extras.thermistor")
+        for mod_name, mod_obj in (
+            ("extras", extras_pkg),
+            ("extras.bus", extras_pkg.bus),
+            ("extras.tmc", extras_pkg.tmc),
+            ("extras.thermistor", extras_pkg.thermistor),
+        ):
+            sys.modules[mod_name] = mod_obj
+            injected[mod_name] = True
+    try:
+        spec4671.loader.exec_module(tmc4671_mod)
+    finally:
+        for mod_name in injected:
+            sys.modules.pop(mod_name, None)
+
+    writes = []
+
+    class FakeMcuTmc:
+        name_to_reg = tmc4671_mod.Registers
+
+        def set_register(self, reg_name, val, print_time=None):
+            writes.append((reg_name, self.name_to_reg[reg_name], val))
+
+    drv = object.__new__(tmc4671_mod.TMC4671)
+    drv.mcu_tmc = FakeMcuTmc()
+
+    coeffs = (100, -200, 300, -400, 500)
+    drv.enable_biquad("CONFIG_BIQUAD_T_ENABLE", *coeffs)
+
+    assert writes == [
+        ("CONFIG_BIQUAD_T_A_1", (0x4D, 17), 100),
+        ("CONFIG_BIQUAD_T_A_2", (0x4D, 18), (-200) & 0xFFFFFFFF),
+        ("CONFIG_BIQUAD_T_B_0", (0x4D, 20), 300),
+        ("CONFIG_BIQUAD_T_B_1", (0x4D, 21), (-400) & 0xFFFFFFFF),
+        ("CONFIG_BIQUAD_T_B_2", (0x4D, 22), 500),
+        ("CONFIG_BIQUAD_T_ENABLE", (0x4D, 23), 1),
+    ]
+    writes.clear()
+    drv.disable_biquad("CONFIG_BIQUAD_T_ENABLE")
+    assert writes == [("CONFIG_BIQUAD_T_ENABLE", (0x4D, 23), 0)]
+
+
+def test_host_sync_lifecycle_pause_scope_and_rollback():
+    """Verify wait_moves, on_restart stop, single-MCU guard, multiplexed-only pause, rollback, and disable auto-stop."""
+
+    class FakeCmd:
+        def __init__(self, log, name, response=None):
+            self.log = log
+            self.name = name
+            self.response = response
+
+        def send(self, args):
+            self.log.append((self.name, list(args)))
+            return self.response
+
+    class FakeSpi:
+        def __init__(self, mcu):
+            self._mcu = mcu
+
+        def get_mcu(self):
+            return self._mcu
+
+    class FakeMcu:
+        def __init__(self):
+            self.config_cmds = []
+            self.cmd_log = []
+            self._oid = 0
+
+        def create_oid(self):
+            self._oid += 1
+            return self._oid
+
+        def add_config_cmd(self, cmd, is_init=False, on_restart=False):
+            self.config_cmds.append((cmd, is_init, on_restart))
+
+        def lookup_query_command(self, req, resp, oid=None):
+            return FakeCmd(self.cmd_log, "status")
+
+        def lookup_command(self, fmt):
+            return FakeCmd(self.cmd_log, fmt.split()[0])
+
+        def get_query_slot(self, print_time):
+            return 1234
+
+        def estimated_print_time(self, monotonic):
+            return 1.0
+
+        def seconds_to_clock(self, secs):
+            return int(secs * 480_000_000)
+
+    class FakeMcuTmc:
+        name_to_reg = {
+            "STATUS_FLAGS": (0x7C, None),
+            "PID_POSITION_TARGET": (0x68, None),
+            "PID_POSITION_ACTUAL": (0x6B, None),
+            "CONFIG_BIQUAD_T_A_1": (0x4D, 17),
+        }
+
+        def __init__(self, mcu, pos_tgt=1000, pos_act=1050, fail_on_read=None):
+            self.tmc_spi = type("S", (), {"spi": FakeSpi(mcu)})()
+            self.regs = {
+                "STATUS_FLAGS": 0,
+                "PID_POSITION_TARGET": pos_tgt,
+                "PID_POSITION_ACTUAL": pos_act,
+                "CONFIG_BIQUAD_T_A_1": 0,
+            }
+            self.fields = {"PID_POSITION_I": 42, "PID_VELOCITY_I": 99, "MODE_MOTION": 3}
+            self.fail_on_read = fail_on_read
+
+        def get_register(self, reg_name):
+            if reg_name == self.fail_on_read:
+                raise RuntimeError("injected SPI failure")
+            return self.regs[reg_name]
+
+        def set_register(self, reg_name, val, print_time=None):
+            self.regs[reg_name] = val
+
+        def set_register_once(self, reg_name, val, print_time=None):
+            self.regs[reg_name] = val
+
+        def read_field(self, field):
+            return self.fields[field]
+
+        def write_field(self, field, val):
+            self.fields[field] = val
+
+    class FakeDriver:
+        def __init__(self, spi_oid, mcu_tmc):
+            self._oid = spi_oid
+            self.mcu_tmc = mcu_tmc
+
+        def get_spi_oid(self):
+            return self._oid
+
+    class FakeFollowerStepper:
+        def __init__(self, rot_dist=48.0):
+            self.engaged_history = []
+            self.stepper = type("St", (), {"get_rotation_distance": lambda _s: (rot_dist, 1)})()
+
+        def set_sync_engaged(self, engaged):
+            self.engaged_history.append(engaged)
+
+    class FakeEnableLine:
+        def __init__(self):
+            self.cbs = []
+
+        def register_state_callback(self, cb):
+            self.cbs.append(cb)
+
+        def trigger(self, is_enable):
+            for cb in self.cbs:
+                cb(0.0, is_enable)
+
+    class FakeToolhead:
+        def __init__(self):
+            self.wait_moves_calls = 0
+
+        def wait_moves(self):
+            self.wait_moves_calls += 1
+
+    class FakeReactor:
+        def monotonic(self):
+            return 1.0
+
+        def register_callback(self, cb):
+            cb(0.0)
+
+    class FakePrinter:
+        class command_error(Exception):
+            pass
+
+        def __init__(self, objs):
+            self.objs = objs
+            self.events = {}
+            self.reactor = FakeReactor()
+
+        def register_event_handler(self, name, fn):
+            self.events.setdefault(name, []).append(fn)
+
+        def lookup_object(self, name, default=None):
+            if name in self.objs:
+                return self.objs[name]
+            if default is not None:
+                return default
+            raise KeyError(name)
+
+        def get_reactor(self):
+            return self.reactor
+
+    class FakeGcode:
+        def register_command(self, name, fn, desc=""):
+            pass
+
+    class FakeGcmd:
+        def __init__(self):
+            self.msgs = []
+
+        def respond_info(self, msg):
+            self.msgs.append(msg)
+
+    class FakeConfig:
+        class error(Exception):
+            pass
+
+        def __init__(self, printer, name, values):
+            self._printer = printer
+            self._name = name
+            self._vals = values
+
+        def get_printer(self):
+            return self._printer
+
+        def get_name(self):
+            return self._name
+
+        def get(self, key, default=object()):
+            if key in self._vals:
+                return self._vals[key]
+            if default is not object():
+                return default
+            raise KeyError(key)
+
+        def getchoice(self, key, choices, default):
+            return choices[self._vals.get(key, default)]
+
+        def getint(self, key, default=None, minval=None, maxval=None):
+            return self._vals.get(key, default)
+
+        def getfloat(self, key, default=None, minval=None, maxval=None, above=None):
+            return self._vals.get(key, default)
+
+    mcu = FakeMcu()
+    leader_tmc = FakeMcuTmc(mcu, pos_tgt=1000, pos_act=1000)
+    follower_tmc = FakeMcuTmc(mcu, pos_tgt=0, pos_act=1050)
+    follower_stepper = FakeFollowerStepper(rot_dist=48.0)
+    toolhead = FakeToolhead()
+    leader_en = FakeEnableLine()
+    follower_en = FakeEnableLine()
+    stepper_enable = type(
+        "SE",
+        (),
+        {"lookup_enable": lambda _s, n: leader_en if n == "stepper_x" else follower_en},
+    )()
+
+    printer = FakePrinter({
+        "gcode": FakeGcode(),
+        "toolhead": toolhead,
+        "stepper_enable": stepper_enable,
+        "tmc4671 stepper_x": FakeDriver(1, leader_tmc),
+        "tmc4671 stepper_x1": FakeDriver(2, follower_tmc),
+        "kalico_follower_stepper stepper_x1": follower_stepper,
+    })
+
+    sync = tmc4671_sync.TMC4671Sync(
+        FakeConfig(
+            printer,
+            "tmc4671_sync awd_a",
+            {
+                "leader": "stepper_x",
+                "follower": "stepper_x1",
+                "follower_stepper": "stepper_x1",
+                "sync_mode": "position_equalizer",
+                "sync_rate": 1000,
+            },
+        )
+    )
+    sync.handle_mcu_identify()
+    sync.handle_connect()
+
+    # Auto-resolved 24T rotation_distance (48 mm) from follower_stepper -> 0.30 mm = 410 counts
+    assert sync.equalizer_rotation_distance == 48.0
+    assert sync.max_trim_counts == 410
+    # Restart-time stop command registered
+    assert any(cmd.startswith("tmc4671_sync_stop") and on_r for cmd, _, on_r in mcu.config_cmds)
+
+    # Second sync on the same MCU must be rejected
+    sync2 = tmc4671_sync.TMC4671Sync(
+        FakeConfig(printer, "tmc4671_sync awd_dup", {"leader": "stepper_x", "follower": "stepper_x1"})
+    )
+    with pytest.raises(FakePrinter.command_error):
+        sync2.handle_mcu_identify()
+
+    # SYNC_START waits for moves, syncs PID_POSITION_TARGET=ACTUAL, zeroes I gains, latches pos_offset=+50
+    gcmd = FakeGcmd()
+    sync.cmd_SYNC_START(gcmd)
+    assert toolhead.wait_moves_calls == 1
+    assert follower_tmc.regs["PID_POSITION_TARGET"] == 1050
+    assert follower_tmc.fields["PID_POSITION_I"] == 0
+    assert follower_tmc.fields["PID_VELOCITY_I"] == 0
+    assert ("tmc4671_sync_start", [sync.sync_oid, 1234, 480000, 50]) in mcu.cmd_log
+
+    # Direct register access (STATUS_FLAGS) must NOT send pause/resume; multiplexed sub-reg MUST
+    mcu.cmd_log.clear()
+    _ = sync.leader.mcu_tmc.get_register("STATUS_FLAGS")
+    assert mcu.cmd_log == []
+    sync.leader.mcu_tmc.set_register("CONFIG_BIQUAD_T_A_1", 123)
+    assert mcu.cmd_log == [
+        ("tmc4671_sync_pause", [sync.sync_oid]),
+        ("tmc4671_sync_resume", [sync.sync_oid]),
+    ]
+
+    # Motor disable auto-stops sync, restores I gains, and relinks follower trapq
+    mcu.cmd_log.clear()
+    leader_en.trigger(False)
+    assert not sync._is_sync_active
+    assert follower_tmc.fields["PID_POSITION_I"] == 42
+    assert follower_tmc.fields["PID_VELOCITY_I"] == 99
+    assert follower_stepper.engaged_history == [True, False]
+    assert ("tmc4671_sync_stop", [sync.sync_oid]) in mcu.cmd_log
+
+    # Rollback test: inject SPI failure on pos_offset read during SYNC_START
+    leader_tmc.fail_on_read = "PID_POSITION_TARGET"
+    with pytest.raises(RuntimeError):
+        sync.cmd_SYNC_START(FakeGcmd())
+    assert not sync._is_sync_active
+    assert follower_tmc.fields["PID_POSITION_I"] == 42
+    assert follower_tmc.fields["PID_VELOCITY_I"] == 99
+    assert follower_stepper.engaged_history[-1] is False
