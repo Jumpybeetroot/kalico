@@ -7,13 +7,31 @@
 # Copyright (C) 2018-2020  Kevin O'Connor <kevin@koconnor.net>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
+from __future__ import annotations
+from typing import Optional, Any, Callable
+import dataclasses
 import logging, collections
 import math
+import time
 from time import monotonic_ns
 from enum import IntEnum
-from typing import NamedTuple
-from statistics import median_low, mean
-from extras import bus, tmc, thermistor
+from statistics import mean, fmean
+from extras import bus, thermistor
+from .tmc4671_regs import (
+    Registers6100, Fields6100, Registers,
+    ADC_GPIO_FIELDS, Fields, FloatFields, SignedFields,
+    FieldFormatters, to_q4_12, from_q4_12, to_q8_8, from_q8_8,
+    to_q2_30, from_q2_30
+)
+from .tmc4671_biquad import (
+    BiquadFilter, BIQUAD_FILTER_TYPES, BIQUAD_FILTER_TARGETS,
+    BIQUAD_COEFF_REGISTERS,
+    biquad_lpf, biquad_notch, biquad_apf,
+    biquad_tmc
+)
+from .tmc4671_profiles import (
+    ConfigWithDefaults, BUILTIN_MOTORS, BUILTIN_BOARDS
+)
 
 # The 4671 has a 25 MHz external clock
 TMC_FREQUENCY=25000000.
@@ -28,792 +46,14 @@ class MotionMode(IntEnum):
     position_mode = 3
     uq_ud_ext_mode = 8
 
-class BiquadFilter(NamedTuple):
-    type: str
-    freq: int
-    slope: float
-
 # Tuple is the address followed by a value to put in the next higher address
 # to select that sub-register, or none to just go straight there.
 # Not used for 6100, but there to use the same code.
-
-######################################################################
-# Register map for the 6100 companion chip
-######################################################################
-
-
-Registers6100 = {
-    "GCONF": (0x00, None),
-    "GSTAT": (0x01, None),
-    "IOIN": (0x04, None),
-    "SHORT_CONF": (0x09, None),
-    "DRV_CONF": (0x0A, None)
-}
-
-Fields6100 = {}
-
-Fields6100["GCONF"] = {
-    "disable": 0x1, "singleline": 0x1 << 1,
-    "faultdirect": 0x1 << 2, "normal": 0x1 <<6,
-}
-
-Fields6100["GSTAT"] = {
-    "reset": 0x01,
-    "drv_otpw": 0x01 << 1,
-    "drv_ot": 0x01 << 2,
-    "uv_cp": 0x01 << 3,
-    "shortdet_u": 0x01 << 4,
-    "s2gu": 0x01 << 5,
-    "s2vsu": 0x01 << 6,
-    "shortdet_u": 0x01 << 8,
-    "s2gu": 0x01 << 9,
-    "s2vsu": 0x01 << 10,
-    "shortdet_u": 0x01 << 12,
-    "s2gu": 0x01 << 13,
-    "s2vsu": 0x01 << 14,
-}
-
-Fields6100["IOIN"] = {
-    "UL": 0x01,
-    "UH": 0x01 << 1,
-    "VL": 0x01 << 2,
-    "VH": 0x01 << 3,
-    "WL": 0x01 << 4,
-    "WH": 0x01 << 5,
-    "DRV_EN": 0x01 << 6,
-    "OTPW": 0x01 << 8,
-    "OT136C": 0x01 << 9,
-    "OT143C": 0x01 << 10,
-    "OT150C": 0x01 << 11,
-    "VERSION": 0xFF << 24,
-}
-
-# TODO: SHORT_CONF (defaults are reasonable)
-
-Fields6100["DRV_CONF"] = {
-    "BBMCLKS": 0x0F,
-    "OTSELECT": 0x03 << 16,
-    "DRVSTRENGTH": 0x03 << 19,
-}
 
 DumpGroups6100 = {
     "Default": ["GCONF", "GSTAT", "IOIN", "SHORT_CONF", "DRV_CONF",],
 }
 
-
-######################################################################
-# Register map for the 4671
-######################################################################
-
-
-Registers = {
-    "CHIPINFO_DATA": (0x00, None), # R,Test
-    "CHIPINFO_ADDR": (0x01, None), # RW,Test
-
-    "CHIPINFO_SI_TYPE": (0x00, 0),
-    "CHIPINFO_SI_VERSION": (0x00, 1),
-    "CHIPINFO_SI_DATE": (0x00, 2),
-    "CHIPINFO_SI_TIME": (0x00, 3),
-    "CHIPINFO_SI_VARIANT": (0x00, 4),
-    "CHIPINFO_SI_BUILD": (0x00, 5),
-
-    "ADC_RAW_DATA": (0x02, None), # R,Monitor
-    "ADC_RAW_ADDR": (0x03, None), # RW,Monitor
-
-    "ADC_I1_RAW_ADC_I0_RAW": (0x02, 0),
-    "ADC_AGPI_A_RAW_ADC_VM_RAW": (0x02, 1),
-    "ADC_AENC_UX_RAW_ADC_AGPI_B_RAW": (0x02, 2),
-    "ADC_AENC_WY_RAW_ADC_AENC_VN_RAW": (0x02, 3),
-
-    "DSADC_MCFG_B_MCFG_A": (0x04, None), # RW,Init
-    "DSADC_MCLK_A": (0x05, None), # RW,Init
-    "DSADC_MCLK_B": (0x06, None), # RW,Init
-    "DSADC_MDEC_B_MDEC_A": (0x07, None), # RW,Init
-    "ADC_I1_SCALE_OFFSET": (0x08, None), # RW,Init
-    "ADC_I0_SCALE_OFFSET": (0x09, None), # RW,Init
-    "ADC_I_SELECT": (0x0A, None), # RW,Init
-    "ADC_I1_I0_EXT": (0x0B, None), # RW,Test
-    "DS_ANALOG_INPUT_STAGE_CFG": (0x0C, None), # RW,Test
-
-    "AENC_0_SCALE_OFFSET": (0x0D, None), # RW,Init
-    "AENC_1_SCALE_OFFSET": (0x0E, None), # RW,Init
-    "AENC_2_SCALE_OFFSET": (0x0F, None), # RW,Init
-    "AENC_SELECT": (0x11, None), # RW,Init
-    "ADC_IWY_IUX": (0x12, None), # R,Monitor
-    "ADC_IV": (0x13, None), # R,Monitor
-    "AENC_WY_UX": (0x15, None), # R,Monitor
-    "AENC_VN": (0x16, None), # R,Monitor
-
-    "PWM_POLARITIES": (0x17, None), # RW,Init
-    "PWM_MAXCNT": (0x18, None), # RW,Init
-    "PWM_BBM_H_BBM_L": (0x19, None), # RW,Init
-    "PWM_SV_CHOP": (0x1A, None), # RW,Init
-    "MOTOR_TYPE_N_POLE_PAIRS": (0x1B, None), # RW,Init
-    "PHI_E_EXT": (0x1C, None), # RW,Test
-
-    "OPENLOOP_MODE": (0x1F, None), # RW,Init
-    "OPENLOOP_ACCELERATION": (0x20, None), # RW,Init
-    "OPENLOOP_VELOCITY_TARGET": (0x21, None), # RW,Init
-    "OPENLOOP_VELOCITY_ACTUAL": (0x22, None), # RW,Monitor
-    "OPENLOOP_PHI": (0x23, None), # RW,Monitor/Test
-
-    "UQ_UD_EXT": (0x24, None), # RW,Init/Test
-
-    "ABN_DECODER_MODE": (0x25, None), # RW,Init
-    "ABN_DECODER_PPR": (0x26, None), # RW,Init
-    "ABN_DECODER_COUNT": (0x27, None), # RW,Init/Test/Monitor
-    "ABN_DECODER_COUNT_N": (0x28, None), # RW,Init/Test/Monitor
-    "ABN_DECODER_PHI_E_PHI_M_OFFSET": (0x29, None), # RW,Init
-    "ABN_DECODER_PHI_E_PHI_M": (0x2A, None), # R,Monitor
-    "ABN_2_DECODER_MODE": (0x2C, None), # RW,Init
-    "ABN_2_DECODER_PPR": (0x2D, None), # RW,Init
-    "ABN_2_DECODER_COUNT": (0x2E, None), # RW,Init/Test/Monitor
-    "ABN_2_DECODER_COUNT_N": (0x2F, None), # RW,Init/Test/Monitor
-    "ABN_2_DECODER_PHI_M_OFFSET": (0x30, None), # RW,Init
-    "ABN_2_DECODER_PHI_M": (0x31, None), # R,Monitor
-    "HALL_MODE": (0x33, None), # RW,Init
-    "HALL_POSITION_060_000": (0x34, None), # RW,Init
-    "HALL_POSITION_180_120": (0x35, None), # RW,Init
-    "HALL_POSITION_300_240": (0x36, None), # RW,Init
-    "HALL_PHI_E_PHI_M_OFFSET": (0x37, None), # RW,Init
-    "HALL_DPHI_MAX": (0x38, None), # RW,Init
-    "HALL_PHI_E_INTERPOLATED_PHI_E": (0x39, None), # R,Monitor
-    "HALL_PHI_M": (0x3A, None), # R,Monitor
-    "AENC_DECODER_MODE": (0x3B, None), # RW,Init
-    "AENC_DECODER_N_THRESHOLD": (0x3C, None), # RW,Init
-    "AENC_DECODER_PHI_A_RAW": (0x3D, None), # R,Monitor
-    "AENC_DECODER_PHI_A_OFFSET": (0x3E, None), # RW,Init
-    "AENC_DECODER_PHI_A": (0x3F, None), # R,Monitor
-    "AENC_DECODER_PPR": (0x40, None), # RW,Init
-    "AENC_DECODER_COUNT": (0x41, None), # RW,Monitor
-    "AENC_DECODER_COUNT_N": (0x42, None), # RW,Monitor/Init
-    "AENC_DECODER_PHI_E_PHI_M_OFFSET": (0x45, None), # RW,Init
-    "AENC_DECODER_PHI_E_PHI_M": (0x46, None), # R,Monitor
-
-    "CONFIG_DATA": (0x4D, None), # RW,Init
-    "CONFIG_ADDR": (0x4E, None), # RW,Init
-
-    "CONFIG_BIQUAD_X_A_1": (0x4D, 1),
-    "CONFIG_BIQUAD_X_A_2": (0x4D, 2),
-    "CONFIG_BIQUAD_X_B_0": (0x4D, 4),
-    "CONFIG_BIQUAD_X_B_1": (0x4D, 5),
-    "CONFIG_BIQUAD_X_B_2": (0x4D, 6),
-    "CONFIG_BIQUAD_X_ENABLE": (0x4D, 7),
-    "CONFIG_BIQUAD_V_A_1": (0x4D, 9),
-    "CONFIG_BIQUAD_V_A_2": (0x4D, 10),
-    "CONFIG_BIQUAD_V_B_0": (0x4D, 12),
-    "CONFIG_BIQUAD_V_B_1": (0x4D, 13),
-    "CONFIG_BIQUAD_V_B_2": (0x4D, 14),
-    "CONFIG_BIQUAD_V_ENABLE": (0x4D, 15),
-    "CONFIG_BIQUAD_T_A_1": (0x4D, 17),
-    "CONFIG_BIQUAD_T_A_2": (0x4D, 18),
-    "CONFIG_BIQUAD_T_B_0": (0x4D, 20),
-    "CONFIG_BIQUAD_T_B_1": (0x4D, 21),
-    "CONFIG_BIQUAD_T_B_2": (0x4D, 22),
-    "CONFIG_BIQUAD_T_ENABLE": (0x4D, 23),
-    "CONFIG_BIQUAD_F_A_1": (0x4D, 25),
-    "CONFIG_BIQUAD_F_A_2": (0x4D, 26),
-    "CONFIG_BIQUAD_F_B_0": (0x4D, 28),
-    "CONFIG_BIQUAD_F_B_1": (0x4D, 29),
-    "CONFIG_BIQUAD_F_B_2": (0x4D, 30),
-    "CONFIG_BIQUAD_F_ENABLE": (0x4D, 31),
-
-    "FEED_FORWARD_VELOCITY_GAIN": (0x4D, 40),
-    "FEED_FORWARD_VELOCITY_FILTER_CONSTANT": (0x4D, 41),
-    "FEED_FORWARD_TORQUE_GAIN": (0x4D, 42),
-    "FEED_FORWARD_TORQUE_FILTER_CONSTANT": (0x4D, 43),
-
-    "CONFIG_REF_SWITCH_CONFIG": (0x4D, 51),
-    "CONFIG_SINGLE_PIN_IF_STATUS_CFG": (0x4D, 60),
-    "CONFIG_SINGLE_PIN_IF_SCALE_OFFSET": (0x4D, 61),
-
-    "CONFIG_ADVANCED_PI_REPRESENT": (0x4D, 62),
-    "VELOCITY_SELECTION": (0x50, None), # RW,Init
-    "POSITION_SELECTION": (0x51, None), # RW,Init
-    "PHI_E_SELECTION": (0x52, None), # RW,Init
-    "PHI_E": (0x53, None), # R,Monitor
-    "PID_FLUX_P_FLUX_I": (0x54, None), # RW,Init
-    "PID_TORQUE_P_TORQUE_I": (0x56, None), # RW,Init
-    "PID_VELOCITY_P_VELOCITY_I": (0x58, None), # RW,Init
-    "PID_POSITION_P_POSITION_I": (0x5A, None), # RW,Init
-    "PIDOUT_UQ_UD_LIMITS": (0x5D, None), # RW,Init
-    "PID_TORQUE_FLUX_LIMITS": (0x5E, None), # RW,Init
-    "PID_VELOCITY_LIMIT": (0x60, None), # RW,Init
-    "PID_POSITION_LIMIT_LOW": (0x61, None), # RW,Init
-    "PID_POSITION_LIMIT_HIGH": (0x62, None), # RW,Init
-    "MODE_RAMP_MODE_MOTION": (0x63, None), # RW,Init
-    "PID_TORQUE_FLUX_TARGET": (0x64, None), # RW,Control
-    "PID_TORQUE_FLUX_OFFSET": (0x65, None), # RW,Control
-    "PID_VELOCITY_TARGET": (0x66, None), # RW,Control
-    "PID_VELOCITY_OFFSET": (0x67, None), # RW,Control
-    "PID_POSITION_TARGET": (0x68, None), # RW,Control
-    "PID_TORQUE_FLUX_ACTUAL": (0x69, None), # R,Monitor
-    "PID_VELOCITY_ACTUAL": (0x6A, None), # R,Monitor
-    "PID_POSITION_ACTUAL": (0x6B, None), # RW,Monitor/Init
-    "PID_ERROR_DATA": (0x6C, None), # R,Test
-    "PID_ERROR_ADDR": (0x6D, None), # RW,Test
-
-    "PID_ERROR_PID_TORQUE_ERROR": (0x6C, 0),
-    "PID_ERROR_PID_FLUX_ERROR": (0x6C, 1),
-    "PID_ERROR_PID_VELOCITY_ERROR": (0x6C, 2),
-    "PID_ERROR_PID_POSITION_ERROR": (0x6C, 3),
-    "PID_ERROR_PID_TORQUE_ERROR_SUM": (0x6C, 4),
-    "PID_ERROR_PID_FLUX_ERROR_SUM": (0x6C, 5),
-    "PID_ERROR_PID_VELOCITY_ERROR_SUM": (0x6C, 6),
-    "PID_ERROR_PID_POSITION_ERROR_SUM": (0x6C, 7),
-
-    "INTERIM_DATA": (0x6E, None), # RW,Monitor
-    "INTERIM_ADDR": (0x6F, None), # RW,Monitor
-
-    "INTERIM_PIDIN_TARGET_TORQUE": (0x6E, 0),
-    "INTERIM_PIDIN_TARGET_FLUX": (0x6E, 1),
-    "INTERIM_PIDIN_TARGET_VELOCITY": (0x6E, 2),
-    "INTERIM_PIDIN_TARGET_POSITION": (0x6E, 3),
-    "INTERIM_PIDOUT_TARGET_TORQUE": (0x6E, 4),
-    "INTERIM_PIDOUT_TARGET_FLUX": (0x6E, 5),
-    "INTERIM_PIDOUT_TARGET_VELOCITY": (0x6E, 6),
-    "INTERIM_PIDOUT_TARGET_POSITION": (0x6E, 7),
-    "INTERIM_FOC_IWY_IUX": (0x6E, 8),
-    "INTERIM_FOC_IV": (0x6E, 9),
-    "INTERIM_FOC_IB_IA": (0x6E, 10),
-    "INTERIM_FOC_IQ_ID": (0x6E, 11),
-    "INTERIM_FOC_UQ_UD": (0x6E, 12),
-    "INTERIM_FOC_UQ_UD_LIMITED": (0x6E, 13),
-    "INTERIM_FOC_UB_UA": (0x6E, 14),
-    "INTERIM_FOC_UWY_UUX": (0x6E, 15),
-    "INTERIM_FOC_UV": (0x6E, 16),
-    "INTERIM_PWM_WY_UX": (0x6E, 17),
-    "INTERIM_PWM_UV": (0x6E, 18),
-    "INTERIM_ADC_I1_I0": (0x6E, 19),
-    "INTERIM_PID_TORQUE_TARGET_FLUX_TARGET_TORQUE_ACTUAL_FLUX_ACTUAL_DIV256": (0x6E, 20),
-    "INTERIM_PID_TORQUE_TARGET_TORQUE_ACTUAL": (0x6E, 21),
-    "INTERIM_PID_FLUX_TARGET_FLUX_ACTUAL": (0x6E, 22),
-    "INTERIM_PID_VELOCITY_TARGET_VELOCITY_ACTUAL_DIV256": (0x6E, 23),
-    "INTERIM_PID_VELOCITY_TARGET_VELOCITY_ACTUAL": (0x6E, 24),
-    "INTERIM_PID_POSITION_TARGET_POSITION_ACTUAL_DIV256": (0x6E, 25),
-    "INTERIM_PID_POSITION_TARGET_POSITION_ACTUAL": (0x6E, 26),
-    "INTERIM_FF_VELOCITY": (0x6E, 27),
-    "INTERIM_FF_TORQUE": (0x6E, 28),
-    "INTERIM_ACTUAL_VELOCITY_PPTM": (0x6E, 29),
-    "INTERIM_REF_SWITCH_STATUS": (0x6E, 30),
-    "INTERIM_HOME_POSITION": (0x6E, 31),
-    "INTERIM_LEFT_POSITION": (0x6E, 32),
-    "INTERIM_RIGHT_POSITION": (0x6E, 33),
-    "INTERIM_SINGLE_PIN_IF_PWM_DUTY_CYCLE_TORQUE_TARGET": (0x6E, 42),
-    "INTERIM_SINGLE_PIN_IF_VELOCITY_TARGET": (0x6E, 43),
-    "INTERIM_SINGLE_PIN_IF_POSITION_TARGET": (0x6E, 44),
-
-    "ADC_VM_LIMITS": (0x75, None), # RW,Init
-    "TMC4671_INPUTS_RAW": (0x76, None), # R,Test/Monitor
-    "TMC4671_OUTPUTS_RAW": (0x77, None), # R,Test/Monitor
-    "STEP_WIDTH": (0x78, None), # RW,Init
-    "UART_BPS": (0x79, None), # RW,Init
-    "GPIO_DSADCI_CONFIG": (0x7B, None), # RW,Init
-
-    "STATUS_FLAGS": (0x7C, None), # RW,Monitor
-    "STATUS_MASK": (0x7D, None), # RW,Monitor
-}
-
-# These are read-only
-ReadOnlyRegisters = {
-    "CHIPINFO_DATA", "ADC_RAW_DATA", "ADC_IWY_IUX", "ADC_IV", "AENC_WY_UX",
-    "AENC_VN", "ABN_DECODER_PHI_E_PHI_M", "ABN_2_DECODER_PHI_M",
-    "HALL_PHI_E_INTERPOLATED_PHI_E", "HALL_PHI_M", "AENC_DECODER_PHI_A_RAW",
-    "AENC_DECODER_PHI_A", "AENC_DECODER_PHI_E_PHI_M", "PHI_E",
-    "PID_TORQUE_FLUX_ACTUAL", "PID_VELOCITY_ACTUAL", "PID_ERROR_DATA",
-    "TMC4671_INPUTS_RAW", "TMC4671_OUTPUTS_RAW",
-    }
-
-ADC_GPIO_FIELDS = {
-    "AGPI_A": "ADC_AGPI_A_RAW",
-    "AGPI_B": "ADC_AGPI_B_RAW",
-    None: None
-}
-
-Fields = {}
-
-Fields["ADC_I1_RAW_ADC_I0_RAW"] = {
-    "ADC_I0_RAW": 0xffff, "ADC_I1_RAW": 0xffff << 16
-}
-Fields["ADC_AGPI_A_RAW_ADC_VM_RAW"] = {
-    "ADC_AGPI_A_RAW": 0xffff, "ADC_VM_RAW": 0xffff << 16
-}
-Fields["ADC_AENC_UX_RAW_ADC_AGPI_B_RAW"] = {
-    "ADC_AENC_UX_RAW": 0xffff, "ADC_AGPI_B_RAW": 0xffff << 16
-}
-Fields["ADC_AENC_WY_RAW_ADC_AENC_VN_RAW"] = {
-    "ADC_AENC_WY_RAW": 0xffff, "ADC_AENC_VN_RAW": 0xffff << 16
-}
-
-Fields["DSADC_MCFG_B_MCFG_A"] = {
-    "CFG_DSMODULATOR_A": 3,
-    "MCLK_POLARITY_A": 1 << 2,
-    "MDAT_POLARITY_A": 1 << 3,
-    "SEL_NCLK_MCLK_I_A": 1 << 4,
-    "CFG_DSMODULATOR_B": 3 <<16,
-    "MCLK_POLARITY_B": 1 << 18,
-    "MDAT_POLARITY_B": 1 << 19,
-    "SEL_NCLK_MCLK_I_B": 1 << 20
-}
-
-Fields["DSADC_MDEC_B_MDEC_A"] = {
-    "DSADC_MDEC_A": 0xffff,
-    "DSADC_MDEC_B": 0xffff << 16
-}
-
-Fields["ADC_I1_SCALE_OFFSET"] = {
-    "ADC_I1_OFFSET": 0xffff,
-    "ADC_I1_SCALE": 0xffff << 16
-}
-
-Fields["ADC_I0_SCALE_OFFSET"] = {
-    "ADC_I0_OFFSET": 0xffff,
-    "ADC_I0_SCALE": 0xffff << 16
-}
-
-Fields["ADC_I_SELECT"] = {
-    "ADC_I0_SELECT": 0xff,
-    "ADC_I1_SELECT": 0xff << 8,
-    "ADC_I_UX_SELECT": 0x3 << 24,
-    "ADC_I_V_SELECT": 0x3 << 26,
-    "ADC_I_WY_SELECT": 0x3 << 28,
-}
-
-Fields["ADC_I1_I0_EXT"] = {
-    "ADC_I0_EXT": 0xffff,
-    "ADC_I1_EXT": 0xffff << 16
-}
-
-
-Fields["DS_ANALOG_INPUT_STAGE_CFG"] = {
-    "CFG_ADC_I0": 0xf,
-    "CFG_ADC_I1": 0xf << 4,
-    "CFG_ADC_VM": 0xf << 8,
-    "CFG_ADC_AGPI_A": 0xf << 12,
-    "CFG_ADC_AGPI_B": 0xf << 16,
-    "CFG_ADC_AENC_UX": 0xf << 20,
-    "CFG_ADC_AENC_VN": 0xf << 24,
-    "CFG_ADC_AENC_WY": 0xf << 28,
-}
-
-Fields["AENC_0_SCALE_OFFSET"] = {
-    "AENC_0_OFFSET": 0xffff,
-    "AENC_0_SCALE": 0xffff << 16
-}
-
-Fields["AENC_1_SCALE_OFFSET"] = {
-    "AENC_1_OFFSET": 0xffff,
-    "AENC_1_SCALE": 0xffff << 16
-}
-
-Fields["AENC_2_SCALE_OFFSET"] = {
-    "AENC_2_OFFSET": 0xffff,
-    "AENC_2_SCALE": 0xffff << 16
-}
-
-Fields["AENC_SELECT"] = {
-    "AENC_0_SELECT": 0xff,
-    "AENC_1_SELECT": 0xff << 8,
-    "AENC_2_SELECT": 0xff << 16,
-}
-
-Fields["ADC_IWY_IUX"] = {
-    "ADC_IUX": 0xffff,
-    "ADC_IWY": 0xffff << 16
-}
-
-Fields["ADC_IV"] = {
-    "ADC_IV": 0xffff,
-}
-
-Fields["AENC_WY_UX"] = {
-    "AENC_UX": 0xffff,
-    "AENC_WY": 0xffff << 16
-}
-
-Fields["AENC_VN"] = {
-    "AENC_VN": 0xffff,
-}
-
-Fields["PWM_POLARITIES"] = {
-    "PWM_POLARITIES_0": 1,
-    "PWM_POLARITIES_1": 1 << 1,
-}
-
-Fields["PWM_BBM_H_BBM_L"] = {
-    "PWM_BBM_L": 0xff,
-    "PWM_BBM_H": 0xff << 8,
-}
-
-Fields["PWM_SV_CHOP"] = {
-    "PWM_CHOP": 0xff,
-    "PWM_SV": 1 << 8,
-}
-
-Fields["MOTOR_TYPE_N_POLE_PAIRS"] = {
-    "N_POLE_PAIRS": 0xffff,
-    "MOTOR_TYPE": 0xff << 16,
-}
-
-Fields["OPENLOOP_MODE"] = {
-    "OPENLOOP_PHI_DIRECTION": 0x1 << 12,
-}
-
-Fields["UQ_UD_EXT"] = {
-    "UD_EXT": 0xffff,
-    "UQ_EXT": 0xffff << 16
-}
-
-Fields["ABN_DECODER_MODE"] = {
-    "ABN_APOL": 1,
-    "ABN_BPOL": 1 << 1,
-    "ABN_NPOL": 1 << 2,
-    "ABN_USE_ABN_AS_N": 1 <<3,
-    "ABN_CLN": 1 << 8,
-    "ABN_DIRECTION": 1 << 12,
-}
-
-Fields["ABN_DECODER_PHI_E_PHI_M_OFFSET"] = {
-    "ABN_DECODER_PHI_M_OFFSET": 0xffff,
-    "ABN_DECODER_PHI_E_OFFSET": 0xffff << 16
-}
-
-Fields["ABN_DECODER_PHI_E_PHI_M"] = {
-    "ABN_DECODER_PHI_M": 0xffff,
-    "ABN_DECODER_PHI_E": 0xffff << 16
-}
-
-Fields["ABN_2_DECODER_MODE"] = {
-    "ABN_2_APOL": 1,
-    "ABN_2_BPOL": 1 << 1,
-    "ABN_2_NPOL": 1 << 2,
-    "ABN_2_USE_ABN_AS_N": 1 <<3,
-    "ABN_2_CLN": 1 << 8,
-    "ABN_2_DIRECTION": 1 << 12,
-}
-
-Fields["ABN_2_DECODER_PHI_E_PHI_M_OFFSET"] = {
-    "ABN_2_DECODER_PHI_M_OFFSET": 0xffff,
-    "ABN_2_DECODER_PHI_E_OFFSET": 0xffff << 16
-}
-
-Fields["ABN_2_DECODER_PHI_E_PHI_M"] = {
-    "ABN_2_DECODER_PHI_M": 0xffff,
-    "ABN_2_DECODER_PHI_E": 0xffff << 16
-}
-
-Fields["HALL_MODE"] = {
-    "HALL_POLARITY": 1,
-    "HALL_SYNC": 1 << 4,
-    "HALL_INTERP": 1 << 8,
-    "HALL_DIR": 1 << 12,
-    "HALL_BLANK": 0xfff << 16,
-}
-
-Fields["HALL_POSITION_060_000"] = {
-    "HALL_POSITION_000": 0xffff,
-    "HALL_POSITION_060": 0xffff << 16
-}
-
-Fields["HALL_POSITION_180_120"] = {
-    "HALL_POSITION_120": 0xffff,
-    "HALL_POSITION_180": 0xffff << 16
-}
-
-Fields["HALL_POSITION_300_240"] = {
-    "HALL_POSITION_240": 0xffff,
-    "HALL_POSITION_300": 0xffff << 16
-}
-
-Fields["HALL_PHI_E_PHI_M_OFFSET"] = {
-    "HALL_PHI_M_OFFSET": 0xffff,
-    "HALL_PHI_E_OFFSET": 0xffff << 16
-}
-
-Fields["HALL_PHI_E_INTERPOLATED_PHI_E"] = {
-    "HALL_PHI_E": 0xffff,
-    "HALL_PHI_E_INTERPOLATED": 0xffff << 16
-}
-
-Fields["AENC_DECODER_MODE"] = {
-    "AENC_DEG": 1,
-    "AENC_DIR": 1 << 12,
-}
-
-Fields["AENC_DECODER_PPR"] = {
-    "AENC_PPR": 0xffff,
-}
-
-Fields["AENC_DECODER_PHI_E_PHI_M_OFFSET"] = {
-    "AENC_DECODER_PHI_M_OFFSET": 0xffff,
-    "AENC_DECODER_PHI_E_OFFSET": 0xffff << 16
-}
-
-Fields["AENC_DECODER_PHI_E_PHI_M"] = {
-    "AENC_DECODER_PHI_M": 0xffff,
-    "AENC_DECODER_PHI_E": 0xffff << 16
-}
-
-# CONFIG_DATA changes layout depending on the selected address
-Fields["CONFIG_ADVANCED_PI_REPRESENT"] = {
-    "CURRENT_I_n": 1 << 0,
-    "CURRENT_P_n": 1 << 1,
-    "VELOCITY_I_n": 1 << 2,
-    "VELOCITY_P_n": 1 << 3,
-    "POSITION_I_n": 1 << 4,
-    "POSITION_P_n": 1 << 5,
-}
-
-Fields["VELOCITY_SELECTION"] = {
-    "VELOCITY_SELECTION": 0xff,
-    "VELOCITY_METER_SELECTION": 0xff << 8,
-}
-
-Fields["PID_FLUX_P_FLUX_I"] = {
-    "PID_FLUX_I": 0xffff,
-    "PID_FLUX_P": 0xffff << 16
-}
-
-Fields["PID_TORQUE_P_TORQUE_I"] = {
-    "PID_TORQUE_I": 0xffff,
-    "PID_TORQUE_P": 0xffff << 16
-}
-
-Fields["PID_VELOCITY_P_VELOCITY_I"] = {
-    "PID_VELOCITY_I": 0xffff,
-    "PID_VELOCITY_P": 0xffff << 16
-}
-
-Fields["PID_POSITION_P_POSITION_I"] = {
-    "PID_POSITION_I": 0xffff,
-    "PID_POSITION_P": 0xffff << 16
-}
-
-Fields["MODE_RAMP_MODE_MOTION"] = {
-    "MODE_MOTION": 0xff,
-    "MODE_PID_SMPL": 0x7f << 24,
-    "MODE_FF": 0xff << 16,
-    "MODE_PID_TYPE": 1 << 31
-}
-
-Fields["PID_TORQUE_FLUX_TARGET"] = {
-    "PID_FLUX_TARGET": 0xffff,
-    "PID_TORQUE_TARGET": 0xffff << 16
-}
-
-Fields["PID_TORQUE_FLUX_OFFSET"] = {
-    "PID_FLUX_OFFSET": 0xffff,
-    "PID_TORQUE_OFFSET": 0xffff << 16
-}
-
-Fields["PID_TORQUE_FLUX_ACTUAL"] = {
-    "PID_FLUX_ACTUAL": 0xffff,
-    "PID_TORQUE_ACTUAL": 0xffff << 16
-}
-
-Fields["INTERIM_PWM_WY_UX"] = {
-    "INTERIM_PWM_UX": 0xffff,
-    "INTERIM_PWM_WY": 0xffff << 16
-}
-
-
-Fields["ADC_VM_LIMITS"] = {
-    "ADC_VM_LIMIT_LOW": 0xffff,
-    "ADC_VM_LIMIT_HIGH": 0xffff << 16
-}
-
-Fields["STATUS_FLAGS"] = {
-    "PID_X_TARGET_LIMIT": 1 << 0,
-    "PID_X_ERRSUM_LIMIT": 1 << 2,
-    "PID_X_OUTPUT_LIMIT": 1 << 3,
-    "PID_V_TARGET_LIMIT": 1 << 4,
-    "PID_V_ERRSUM_LIMIT": 1 << 6,
-    "PID_V_OUTPUT_LIMIT": 1 << 7,
-    "PID_ID_TARGET_LIMIT": 1 << 8,
-    "PID_ID_ERRSUM_LIMIT": 1 << 10,
-    "PID_ID_OUTPUT_LIMIT": 1 << 11,
-    "PID_IQ_TARGET_LIMIT": 1 << 12,
-    "PID_IQ_ERRSUM_LIMIT": 1 << 14,
-    "PID_IQ_OUTPUT_LIMIT": 1 << 15,
-    "IPARK_CIRLIM_LIMIT_U_D": 1 << 16,
-    "IPARK_CIRLIM_LIMIT_U_Q": 1 << 17,
-    "IPARK_CIRLIM_LIMIT_U_R": 1 << 18,
-    "REF_SW_R": 1 << 20,
-    "REF_SW_H": 1 << 21,
-    "REF_SW_L": 1 << 22,
-    "PWM_MIN": 1 << 24,
-    "PWM_MAX": 1 << 25,
-    "ADC_I_CLIPPED": 1 << 26,
-    "AENC_CLIPPED": 1 << 27,
-    "ENC_N": 1 << 28,
-    "ENC_2_N": 1 << 29,
-    "AENC_N": 1 << 30,
-}
-
-# Mask has same structure as the status field
-FloatFields = {"PID_FLUX_I", "PID_FLUX_P",
-               "PID_TORQUE_I", "PID_TORQUE_P", "PID_VELOCITY_I",
-               "PID_VELOCITY_P", "PID_POSITION_I", "PID_POSITION_P",
-               "FEED_FORWARD_VELOCITY_GAIN",
-               "FEED_FORWARD_VELOCITY_FILTER_CONSTANT",
-               "FEED_FORWARD_TORQUE_GAIN",
-               "FEED_FORWARD_TORQUE_FILTER_CONSTANT",
-}
-SignedFields = {"ADC_I1_SCALE", "ADC_I0_SCALE", "AENC_0_SCALE", "AENC_1_SCALE",
-                "AENC_2_SCALE", "ADC_IUX", "ADC_IWY", "ADC_IV", "AENC_UX",
-                "AENC_WY", "AENC_VN", "PHI_E_EXT", "OPENLOOP_VELOCITY_TARGET",
-                "OPENLOOP_VELOCITY_ACTUAL", "OPENLOOP_PHI", "UD_EXT", "UQ_EXT",
-                "ABN_DECODER_PHI_M_OFFSET", "ABN_DECODER_PHI_E_OFFSET",
-                "ABN_DECODER_PHI_M", "ABN_DECODER_PHI_E",
-                "ABN_2_DECODER_PHI_M_OFFSET", "ABN_2_DECODER_PHI_M",
-                "HALL_POSITION_000", "HALL_POSITION_060", "HALL_POSITION_120",
-                "HALL_POSITION_180", "HALL_POSITION_240", "HALL_POSITION_300",
-                "HALL_PHI_M_OFFSET", "HALL_PHI_E_OFFSET", "HALL_PHI_E",
-                "HALL_PHI_E_INTERPOLATED", "HALL_PHI_M",
-                "AENC_DECODER_PHI_A_RAW", "AENC_DECODER_PHI_A_OFFSET",
-                "AENC_DECODER_PHI_A", "AENC_DECODER_PPR", "AENC_DECODER_COUNT",
-                "AENC_DECODER_COUNT_N", "AENC_DECODER_PHI_M_OFFSET",
-                "AENC_DECODER_PHI_E_OFFSET", "AENC_DECODER_PHI_M",
-                "AENC_DECODER_PHI_E", "PHI_E",
-                "PIDOUT_UQ_UD_LIMITS", "PID_POSITION_LIMIT_LOW",
-                "PID_POSITION_LIMIT_HIGH", "PID_FLUX_TARGET",
-                "PID_TORQUE_TARGET", "PID_FLUX_OFFSET", "PID_TORQUE_OFFSET",
-                "PID_VELOCITY_TARGET", "PID_VELOCITY_OFFSET",
-                "PID_POSITION_TARGET", "PID_FLUX_ACTUAL", "PID_TORQUE_ACTUAL",
-                "PID_VELOCITY_ACTUAL", "PID_POSITION_ACTUAL",
-                "PID_ERROR_PID_TORQUE_ERROR", "PID_ERROR_PID_FLUX_ERROR", "PID_ERROR_PID_VELOCITY_ERROR",
-                "PID_ERROR_PID_POSITION_ERROR", "PID_ERROR_PID_TORQUE_ERROR_SUM",
-                "PID_ERROR_PID_FLUX_ERROR_SUM", "PID_ERROR_PID_VELOCITY_ERROR_SUM",
-                "PID_ERROR_PID_POSITION_ERROR_SUM", "STEP_WIDTH",
-                "INTERIM_PIDIN_TARGET_TORQUE",
-                "INTERIM_PIDIN_TARGET_FLUX",
-                "INTERIM_PIDIN_TARGET_VELOCITY",
-                "INTERIM_PIDIN_TARGET_POSITION",
-                "INTERIM_PIDOUT_TARGET_TORQUE",
-                "INTERIM_PIDOUT_TARGET_FLUX",
-                "INTERIM_PIDOUT_TARGET_VELOCITY",
-                "INTERIM_PIDOUT_TARGET_POSITION",
-                "INTERIM_FOC_IWY_IUX",
-                "INTERIM_FOC_IV",
-                "INTERIM_FOC_IB_IA",
-                "INTERIM_FOC_IQ_ID",
-                "INTERIM_FOC_UQ_UD",
-                "INTERIM_FOC_UQ_UD_LIMITED",
-                "INTERIM_FOC_UB_UA",
-                "INTERIM_FOC_UWY_UUX",
-                "INTERIM_FOC_UV",
-                "INTERIM_PWM_WY_UX",
-                "INTERIM_PWM_UV",
-                "INTERIM_ADC_I1_I0",
-                "INTERIM_PID_TORQUE_TARGET_FLUX_TARGET_TORQUE_ACTUAL_FLUX_ACTUAL_DIV256",
-                "INTERIM_PID_TORQUE_TARGET_TORQUE_ACTUAL",
-                "INTERIM_PID_FLUX_TARGET_FLUX_ACTUAL",
-                "INTERIM_PID_VELOCITY_TARGET_VELOCITY_ACTUAL_DIV256",
-                "INTERIM_PID_VELOCITY_TARGET_VELOCITY_ACTUAL",
-                "INTERIM_PID_POSITION_TARGET_POSITION_ACTUAL_DIV256",
-                "INTERIM_PID_POSITION_TARGET_POSITION_ACTUAL",
-                "INTERIM_FF_VELOCITY",
-                "INTERIM_FF_TORQUE",
-                "INTERIM_ACTUAL_VELOCITY_PPTM",
-                "INTERIM_REF_SWITCH_STATUS",
-                "INTERIM_HOME_POSITION",
-                "INTERIM_LEFT_POSITION",
-                "INTERIM_RIGHT_POSITION",
-                "INTERIM_SINGLE_PIN_IF_PWM_DUTY_CYCLE_TORQUE_TARGET",
-                "INTERIM_SINGLE_PIN_IF_VELOCITY_TARGET",
-                "INTERIM_SINGLE_PIN_IF_POSITION_TARGET",
-                }
-
-def format_phi(val):
-    phi = (val * 360.0 / 65536.0)
-    if phi < 0.0:
-        phi += 360
-    return "%.3f" % (phi)
-
-def format_q4_12(val):
-    return "%.4f" % (val * 2**-12)
-
-def to_q4_12(val):
-    return round(val * 2**12) & 0xffff
-
-def from_q4_12(val):
-    return val * 2**-12
-
-def format_q0_15(val):
-    return "%.7f" % (val * 2**-15)
-
-def from_q8_8(val):
-    return val * 2**-8
-
-def format_q8_8(val):
-    return "%.3f" % (from_q8_8(val))
-
-def to_q8_8(val):
-    return round(val * 2**8) & 0xffff
-
-def format_q3_29(val):
-    return "%.9f" % (val * 2**-29)
-
-def to_q2_30(val):
-    return round(val * 2**30) & 0xffffffff
-
-def from_q2_30(val):
-    return val * 2**-30
-
-def format_q2_30(val):
-    return "%.9f" % (val * 2**-30)
-
-FieldFormatters = {
-    "CONFIG_BIQUAD_X_A_1": format_q3_29,
-    "CONFIG_BIQUAD_X_A_2": format_q3_29,
-    "CONFIG_BIQUAD_X_B_0": format_q3_29,
-    "CONFIG_BIQUAD_X_B_1": format_q3_29,
-    "CONFIG_BIQUAD_X_B_2": format_q3_29,
-    "CONFIG_BIQUAD_V_A_1": format_q3_29,
-    "CONFIG_BIQUAD_V_A_2": format_q3_29,
-    "CONFIG_BIQUAD_V_B_0": format_q3_29,
-    "CONFIG_BIQUAD_V_B_1": format_q3_29,
-    "CONFIG_BIQUAD_V_B_2": format_q3_29,
-    "CONFIG_BIQUAD_T_A_1": format_q3_29,
-    "CONFIG_BIQUAD_T_A_2": format_q3_29,
-    "CONFIG_BIQUAD_T_B_0": format_q3_29,
-    "CONFIG_BIQUAD_T_B_1": format_q3_29,
-    "CONFIG_BIQUAD_T_B_2": format_q3_29,
-    "CONFIG_BIQUAD_F_A_1": format_q3_29,
-    "CONFIG_BIQUAD_F_A_2": format_q3_29,
-    "CONFIG_BIQUAD_F_B_0": format_q3_29,
-    "CONFIG_BIQUAD_F_B_1": format_q3_29,
-    "CONFIG_BIQUAD_F_B_2": format_q3_29,
-    "FEED_FORWARD_VELOCITY_GAIN": format_q2_30,
-    "FEED_FORWARD_VELOCITY_FILTER_CONSTANT": format_q2_30,
-    "FEED_FORWARD_TORQUE_GAIN": format_q2_30,
-    "FEED_FORWARD_TORQUE_FILTER_CONSTANT": format_q2_30,
-    "HALL_POSITION_000": format_phi,
-    "HALL_POSITION_120": format_phi,
-    "HALL_POSITION_240": format_phi,
-    "HALL_POSITION_060": format_phi,
-    "HALL_POSITION_180": format_phi,
-    "HALL_POSITION_300": format_phi,
-    "HALL_PHI_E": format_phi,
-    "HALL_PHI_E_INTERPOLATED": format_phi,
-    "HALL_PHI_E_PHI_M_OFFSET": format_phi,
-    "HALL_PHI_M": format_phi,
-    "PHI_E": format_phi,
-    "HALL_PHI_E_OFFSET": format_phi,
-    "HALL_PHI_M_OFFSET": format_phi,
-    "ABN_DECODER_PHI_M": format_phi,
-    "ABN_DECODER_PHI_E": format_phi,
-    "ABN_DECODER_PHI_E_OFFSET": format_phi,
-    "ABN_DECODER_PHI_M_OFFSET": format_phi,
-    "PID_FLUX_P": format_q4_12,
-    "PID_FLUX_I": format_q4_12,
-    "PID_TORQUE_P": format_q4_12,
-    "PID_TORQUE_I": format_q4_12,
-    "PID_VELOCITY_P": format_q8_8,
-    "PID_VELOCITY_I": format_q4_12,
-    "PID_POSITION_P": format_q8_8,
-    "PID_POSITION_I": format_q4_12,
-}
 
 DumpGroups = {
     "default": ["CHIPINFO_SI_TYPE", "CHIPINFO_SI_VERSION",
@@ -880,124 +120,15 @@ DumpGroups = {
                 "CONFIG_BIQUAD_F_B_2", "CONFIG_BIQUAD_F_ENABLE",],
 }
 
-
 ######################################################################
-# Biquad filter utilities
+# PI controller utilities
 ######################################################################
-
-BIQUAD_FILTER_TYPES = ['lpf', 'notch', 'apf']
-BIQUAD_FILTER_TARGETS = {
-        'flux': 'CONFIG_BIQUAD_F_ENABLE',
-        'torque': 'CONFIG_BIQUAD_T_ENABLE',
-        'velocity': 'CONFIG_BIQUAD_V_ENABLE',
-        'position': 'CONFIG_BIQUAD_X_ENABLE',
-}
-BIQUAD_COEFF_REGISTERS = {
-        'CONFIG_BIQUAD_X_ENABLE': (
-            'CONFIG_BIQUAD_X_A_1', 'CONFIG_BIQUAD_X_A_2',
-            'CONFIG_BIQUAD_X_B_0', 'CONFIG_BIQUAD_X_B_1', 'CONFIG_BIQUAD_X_B_2',
-        ),
-        'CONFIG_BIQUAD_V_ENABLE': (
-            'CONFIG_BIQUAD_V_A_1', 'CONFIG_BIQUAD_V_A_2',
-            'CONFIG_BIQUAD_V_B_0', 'CONFIG_BIQUAD_V_B_1', 'CONFIG_BIQUAD_V_B_2',
-        ),
-        'CONFIG_BIQUAD_T_ENABLE': (
-            'CONFIG_BIQUAD_T_A_1', 'CONFIG_BIQUAD_T_A_2',
-            'CONFIG_BIQUAD_T_B_0', 'CONFIG_BIQUAD_T_B_1', 'CONFIG_BIQUAD_T_B_2',
-        ),
-        'CONFIG_BIQUAD_F_ENABLE': (
-            'CONFIG_BIQUAD_F_A_1', 'CONFIG_BIQUAD_F_A_2',
-            'CONFIG_BIQUAD_F_B_0', 'CONFIG_BIQUAD_F_B_1', 'CONFIG_BIQUAD_F_B_2',
-        ),
-}
-
-# Filter design formula from 4671 datasheet
-def biquad_lpf_tmc(fs, f, D):
-    w0 = 2.0 * math.pi * f / fs
-    b2 = b1 = 0.0
-    b0 = 1.0
-    a2 = 1.0 / (w0**2)
-    a1 = 2.0 * D / w0
-    a0 = 1.0
-    return b0, b1, b2, a0, a1, a2
-
-# Filter design formulae from https://www.w3.org/TR/audio-eq-cookbook/
-
-# Design a biquad low pass filter in canonical form
-def biquad_lpf(fs, f, Q):
-    w0 = 2.0 * math.pi * f / fs
-    cw0 = math.cos(w0)
-    sw0 = math.sin(w0)
-    alpha = 0.5 * sw0 / Q
-    b1 = 1.0 - cw0
-    b0 = b2 = b1 / 2.0
-    a0 = 1 + alpha
-    a1 = - 2.0 * cw0
-    a2 = 1 - alpha
-    return b0, b1, b2, a0, a1, a2
-
-# Design a biquad notch filter in canonical form
-def biquad_notch(fs, f, Q):
-    w0 = 2.0 * math.pi * f / fs
-    cw0 = math.cos(w0)
-    sw0 = math.sin(w0)
-    alpha = 0.5 * sw0 / Q
-    b1 = - 2.0 * cw0
-    b0 = b2 = 1.0
-    a0 = 1 + alpha
-    a1 = - 2.0 * cw0
-    a2 = 1 - alpha
-    return b0, b1, b2, a0, a1, a2
-
-# Design a biquad allpass filter in canonical form
-def biquad_apf(fs, f, Q):
-    w0 = 2.0 * math.pi * f / fs
-    cw0 = math.cos(w0)
-    sw0 = math.sin(w0)
-    alpha = 0.5 * sw0 / Q
-    b2 = 1 + alpha
-    b1 = - 2.0 * cw0
-    b0 = 1 - alpha
-    a0 = 1 + alpha
-    a1 = - 2.0 * cw0
-    a2 = 1 - alpha
-    return b0, b1, b2, a0, a1, a2
-
-# Z-transform and normalise a biquad filter, according to TMC
-def biquad_Z_tmc(T, b0, b1, b2, a0, a1, a2):
-    den = (T**2 - 2*a1 + 4*a2)
-    b2z = (b0*(T**2) + 2*b1*T + 4*b2) / den
-    b1z = (2*b0*(T**2) - 8*b2) / den
-    b0z = (b0*(T**2) - 2*b1*T + 4*b2) / den
-    a2z = (T**2 + 2*a1*T + 4*a2) / den
-    a1z = (2*(T**2) - 8*a2) / den
-    dcgain = 1.0
-    e29 = 2**29
-    b0 = round(b0z/(a0*dcgain) * e29)
-    b1 = round(b1z/(a0*dcgain) * e29)
-    b2 = round(b2z/(a0*dcgain) * e29)
-    a1 = round(-a1z/a0 * e29)
-    a2 = round(-a2z/a0 * e29)
-    # return in the same order as the config registers
-    return a1, a2, b0, b1, b2
-
-# Normalise a biquad filter, according to TMC
-def biquad_tmc(b0, b1, b2, a0, a1, a2):
-    dcgain = (b0 + b1 + b2) / (a0 + a1 + a2)
-    #dcgain = 1.0
-    e29 = 2**29
-    b0 = round(b0/(a0*dcgain) * e29)
-    b1 = round(b1/(a0*dcgain) * e29)
-    b2 = round(b2/(a0*dcgain) * e29)
-    a1 = round(-a1/a0 * e29)
-    a2 = round(-a2/a0 * e29)
-    # return in the same order as the config registers
-    return a1, a2, b0, b1, b2
 
 # S-IMC PI controller design, "Improved Method"
 # See https://folk.ntnu.no/skoge/publications/2012/skogestad-improved-simc-pid/PIDbook-chapter5.pdf
 # and http://npcw17.imm.dtu.dk/Proceedings/Session%207%20Control%20Theory/The%20improved%20SIMC%20method%20for%20PI%20controller%20tuning.pdf
-def simc(k, theta, tau1, tauc):
+def simc(k: float, theta: float, tau1: float, tauc: float) -> tuple[float, float]:
+    """S-IMC PI controller design, 'Improved Method'."""
     Kc = (1.0/k) * ((tau1 + theta / 3.0) / (tauc + theta))
     taui = min((tau1 + theta / 3.0), 4*(tauc + theta))
     return Kc, taui
@@ -1009,12 +140,14 @@ def simc(k, theta, tau1, tauc):
 
 
 # Return the position of the first bit set in a mask
-def ffs(mask):
+def ffs(mask: int) -> int:
+    """Return the position of the first bit set in a mask."""
     return (mask & -mask).bit_length() - 1
 
 class FieldHelper:
-    def __init__(self, all_fields, signed_fields=[], float_fields=[], field_formatters={}, field_setters={},
-                 registers=None, prefix="driver_"):
+    def __init__(self, all_fields: dict, signed_fields: list[str] = [], float_fields: list[str] = [], field_formatters: dict = {}, field_setters: dict = {},
+                 registers: dict = None, prefix: str = "driver_"):
+        """Initialize the FieldHelper with register and field information."""
         self.all_fields = all_fields
         self.signed_fields = {sf: 1 for sf in signed_fields}
         self.float_fields = {ff: 1 for ff in float_fields}
@@ -1026,12 +159,13 @@ class FieldHelper:
         self.field_to_register = { f: r for r, fields in self.all_fields.items()
                                    for f in fields }
         self.prefix = prefix
-    def lookup_register(self, field_name, default=None):
+    def lookup_register(self, field_name: str, default: Optional[str] = None) -> Optional[str]:
+        """Lookup a register name from a field name."""
         if field_name in Registers:
             return field_name
         return self.field_to_register.get(field_name, default)
-    def get_field(self, field_name, reg_value=None, reg_name=None):
-        # Returns value of the register field
+    def get_field(self, field_name: str, reg_value: Optional[int] = None, reg_name: Optional[str] = None) -> int:
+        """Returns the value of the register field."""
         if reg_name is None:
             reg_name = self.lookup_register(field_name)
         if reg_value is None:
@@ -1040,25 +174,48 @@ class FieldHelper:
             mask = 0xffffffff
         else:
             mask = self.all_fields[reg_name][field_name]
-        field_value = (reg_value & mask) >> ffs(mask)
-        if field_name in self.signed_fields and ((reg_value & mask)<<1) > mask:
-            field_value -= (1 << field_value.bit_length())
+            
+        shift = ffs(mask)
+        field_value = (reg_value & mask) >> shift
+        
+        if field_name in self.signed_fields:
+            # Determine bit-width of the field from mask
+            field_width = (mask >> shift).bit_length()
+            sign_bit = 1 << (field_width - 1)
+            
+            # If sign bit is set, subtract 2^field_width
+            if field_value & sign_bit:
+                field_value -= (1 << field_width)
+                
         return field_value
-    def set_field(self, field_name, field_value, reg_value=None, reg_name=None):
-        # Returns register value with field bits filled with supplied value
+    def set_field(self, field_name: str, field_value: int, reg_value: Optional[int] = None, reg_name: Optional[str] = None) -> int:
+        """Returns register value with field bits filled with supplied value."""
         if reg_name is None:
             reg_name = self.lookup_register(field_name)
         if reg_value is None:
             reg_value = self.registers.get(reg_name, 0)
-        if reg_name == field_name:
+
+        if reg_name not in self.all_fields:
             mask = 0xffffffff
         else:
             mask = self.all_fields[reg_name][field_name]
-        new_value = (reg_value & ~mask) | ((field_value << ffs(mask)) & mask)
+
+        shift = ffs(mask)
+
+        # Calculate the bit-width of the target field
+        field_width = (mask >> shift).bit_length()
+
+        # Truncate field_value to field_width bits (handles negative integers & overflow safely)
+        field_mask = (1 << field_width) - 1
+        sanitized_value = field_value & field_mask
+
+        # Clear target bits and merge sanitized value
+        new_value = (reg_value & ~mask) | ((sanitized_value << shift) & mask)
+
         self.registers[reg_name] = new_value
         return new_value
-    def set_config_field(self, config, field_name, default, convert=lambda x: x):
-        # Allow a field to be set from the config file
+    def set_config_field(self, config: Any, field_name: str, default: Any, convert: Callable[[Any], Any] = lambda x: x) -> int:
+        """Allow a field to be set from the config file."""
         config_name = self.prefix + field_name
         reg_name = self.lookup_register(field_name)
         if reg_name == field_name:
@@ -1077,8 +234,8 @@ class FieldHelper:
             val = config.getint(config_name, default, minval=0, maxval=maxval)
         self.field_setters[field_name] = convert
         return self.set_field(field_name, convert(val), reg_name=reg_name)
-    def pretty_format(self, reg_name, reg_value):
-        # Provide a string description of a register
+    def pretty_format(self, reg_name: str, reg_value: int) -> str:
+        """Provide a string description of a register."""
         reg_fields = self.all_fields.get(reg_name, {reg_name: 0xffffffff})
         reg_fields = sorted([(mask, name) for name, mask in reg_fields.items()])
         fields = []
@@ -1088,17 +245,235 @@ class FieldHelper:
             if sval and sval != "0":
                 fields.append(" %s=%s" % (field_name.lower(), sval))
         return "%-11s %08x%s" % (reg_name + ":", reg_value, "".join(fields))
-    def get_reg_fields(self, reg_name, reg_value):
-        # Provide fields found in a register
+    def get_reg_fields(self, reg_name: str, reg_value: int) -> dict[str, int]:
+        """Provide fields found in a register."""
         reg_fields = self.all_fields.get(reg_name, {reg_name: 0})
         return {field_name: self.get_field(field_name, reg_value, reg_name)
                 for field_name, mask in reg_fields.items()}
 
 
+######################################################################
+# Live field accessor: FieldProxy, SingleFieldAccessor, MultiFieldAccessor
+######################################################################
+
+
+@dataclasses.dataclass(frozen=True)
+class FieldDesc:
+    reg: int          # hardware SPI register address
+    addr: object      # mux selector value, or None for direct registers
+    mask: int         # bitmask for this field within the 32-bit register
+    shift: int        # ffs(mask) — precomputed
+
+
+def _build_field_descs(helper: 'FieldHelper', name_to_reg: dict[str, tuple[int, Any]]) -> dict[str, Any]:
+    """Build {name: FieldDesc | list[(name, FieldDesc)]} from FieldHelper + name_to_reg.
+
+    List values mean the key is a multi-field register exposed via MultiFieldAccessor.
+    FieldDesc values are single sub-fields or undivided whole-register entries.
+    """
+    descs = {}
+    for reg_name, (reg, addr) in name_to_reg.items():
+        reg_fields = helper.all_fields.get(reg_name)
+        if reg_fields and len(reg_fields) > 1:
+            field_list = []
+            for field_name, mask in reg_fields.items():
+                d = FieldDesc(reg=reg, addr=addr, mask=mask, shift=ffs(mask))
+                descs[field_name] = d
+                field_list.append((field_name, d))
+            descs[reg_name] = field_list
+        elif reg_fields and len(reg_fields) == 1:
+            field_name, mask = next(iter(reg_fields.items()))
+            d = FieldDesc(reg=reg, addr=addr, mask=mask, shift=ffs(mask))
+            descs[field_name] = d
+            descs[reg_name] = d
+        else:
+            d = FieldDesc(reg=reg, addr=addr, mask=0xffffffff, shift=0)
+            descs[reg_name] = d
+    return descs
+
+
+class SingleFieldAccessor:
+    __slots__ = ('_proxy', '_desc')
+
+    def __init__(self, proxy: 'FieldProxy', desc: 'FieldDesc'):
+        object.__setattr__(self, '_proxy', proxy)
+        object.__setattr__(self, '_desc', desc)
+
+    def read(self) -> int:
+        d = object.__getattribute__(self, '_desc')
+        p = object.__getattribute__(self, '_proxy')
+        raw = p._spi_read(d.reg, d.addr)
+        val = (raw & d.mask) >> d.shift
+        if p._name_for_desc(d) in p._signed:
+            bits = (d.mask >> d.shift).bit_length()
+            if val >= (1 << (bits - 1)):
+                val -= 1 << bits
+        return val
+
+    def write(self, val: int, *, verify: bool = False) -> None:
+        d = object.__getattribute__(self, '_desc')
+        p = object.__getattribute__(self, '_proxy')
+        if d.mask == 0xffffffff:
+            new_reg = int(val) & 0xffffffff
+        else:
+            current = p._shadow_get(d.reg, d.addr)
+            if current is None:
+                current = p._spi_read(d.reg, d.addr)
+            new_reg = (current & ~d.mask) | ((int(val) << d.shift) & d.mask)
+        p._spi_write(d.reg, d.addr, new_reg, verify=verify)
+
+
+class MultiFieldAccessor:
+    __slots__ = ('_proxy', '_reg_name', '_descs')
+
+    def __init__(self, proxy: 'FieldProxy', reg_name: str, descs: list[tuple[str, 'FieldDesc']]):
+        object.__setattr__(self, '_proxy', proxy)
+        object.__setattr__(self, '_reg_name', reg_name)
+        object.__setattr__(self, '_descs', descs)
+
+    def read(self) -> tuple[int, ...]:
+        """Read all fields in the multi-field register.
+
+        Returns a tuple of the current values for each field.
+        """
+        descs = object.__getattribute__(self, '_descs')
+        p = object.__getattribute__(self, '_proxy')
+        raw = p._spi_read(descs[0][1].reg, descs[0][1].addr)
+        return tuple((raw & d.mask) >> d.shift for _, d in descs)
+
+    def write(self, *values: Any, verify: bool = False) -> None:
+        """Write values to all fields in the multi-field register.
+
+        Args:
+            *values: The values to write to each field.
+            verify: Whether to verify the write.
+        """
+        descs = object.__getattribute__(self, '_descs')
+        reg_name = object.__getattribute__(self, '_reg_name')
+        p = object.__getattribute__(self, '_proxy')
+        if len(values) != len(descs):
+            field_names = ', '.join(n for n, _ in descs)
+            raise ValueError(
+                "%s.write() expects %d arguments (%s), got %d"
+                % (reg_name, len(descs), field_names, len(values)))
+        new_reg = 0
+        for val, (_, d) in zip(values, descs):
+            new_reg |= (int(val) << d.shift) & d.mask
+        d0 = descs[0][1]
+        p._spi_write(d0.reg, d0.addr, new_reg, verify=verify)
+
+
+class FieldProxy:
+
+    def __init__(self, helper: 'FieldHelper', mcu_tmc: 'MCU_TMC_SPI'):
+        """Initialize the FieldProxy.
+
+        Args:
+            helper: The FieldHelper used to look up fields.
+            mcu_tmc: The TMC SPI interface.
+        """
+        object.__setattr__(self, '_helper', helper)
+        object.__setattr__(self, '_mcu_tmc', mcu_tmc)
+        object.__setattr__(self, '_shadow', {})
+        descs = _build_field_descs(helper, mcu_tmc.name_to_reg)
+        object.__setattr__(self, '_descs', descs)
+        object.__setattr__(self, '_desc_to_name',
+                           {id(d): n for n, d in descs.items()
+                            if isinstance(d, FieldDesc)})
+        object.__setattr__(self, '_signed', helper.signed_fields)
+
+    @property
+    def all_fields(self) -> dict:
+        """Return all fields available in the driver."""
+        return object.__getattribute__(self, '_helper').all_fields
+
+    @property
+    def signed_fields(self) -> dict[str, int]:
+        """Return the set of signed fields."""
+        return object.__getattribute__(self, '_helper').signed_fields
+
+    @property
+    def registers(self) -> dict:
+        """Return the available registers."""
+        return object.__getattribute__(self, '_helper').registers
+
+    @property
+    def field_to_register(self) -> dict:
+        """Return the mapping from fields to registers."""
+        return object.__getattribute__(self, '_helper').field_to_register
+
+    @property
+    def field_setters(self) -> dict:
+        """Return the field setters (converters)."""
+        return object.__getattribute__(self, '_helper').field_setters
+
+    def lookup_register(self, field_name: str, default: Optional[str] = None) -> Optional[str]:
+        """Lookup a register name from a field name."""
+        return object.__getattribute__(self, '_helper').lookup_register(field_name, default)
+
+    def get_field(self, field_name: str, reg_value: Optional[int] = None, reg_name: Optional[str] = None) -> int:
+        """Returns the value of the register field."""
+        return object.__getattribute__(self, '_helper').get_field(field_name, reg_value, reg_name)
+
+    def set_field(self, field_name: str, field_value: int, reg_value: Optional[int] = None, reg_name: Optional[str] = None) -> int:
+        """Returns register value with field bits filled with supplied value."""
+        return object.__getattribute__(self, '_helper').set_field(field_name, field_value, reg_value, reg_name)
+
+    def set_config_field(self, config: Any, field_name: str, default: Any, convert: Callable[[Any], Any] = lambda x: x) -> int:
+        """Allow a field to be set from the config file."""
+        return object.__getattribute__(self, '_helper').set_config_field(config, field_name, default, convert)
+
+    def pretty_format(self, reg_name: str, reg_value: int) -> str:
+        """Provide a string description of a register."""
+        return object.__getattribute__(self, '_helper').pretty_format(reg_name, reg_value)
+
+    def get_reg_fields(self, reg_name: str, reg_value: int) -> dict[str, int]:
+        """Provide fields found in a register."""
+        return object.__getattribute__(self, '_helper').get_reg_fields(reg_name, reg_value)
+
+    def __getattr__(self, name: str) -> Any:
+        """Handle attribute access for fields and registers."""
+        descs = object.__getattribute__(self, '_descs')
+        entry = descs.get(name)
+        if entry is None:
+            raise AttributeError("TMC4671 has no field or register %r" % name)
+        if isinstance(entry, list):
+            return MultiFieldAccessor(self, name, entry)
+        return SingleFieldAccessor(self, entry)
+
+    def _name_for_desc(self, desc: 'FieldDesc') -> str:
+        """Get the name of a FieldDesc."""
+        return object.__getattribute__(self, '_desc_to_name').get(id(desc), "")
+
+    def _shadow_get(self, reg: int, addr: Any) -> Optional[int]:
+        """Get a value from the shadow register."""
+        return object.__getattribute__(self, '_shadow').get((reg, addr))
+
+    def _spi_read(self, reg: int, addr: Any) -> int:
+        """Perform a raw SPI read."""
+        return object.__getattribute__(self, '_mcu_tmc')._read_raw(reg, addr)
+
+    def _spi_write(self, reg: int, addr: Any, val: int, *, verify: bool = False) -> None:
+        """Perform a raw SPI write and update shadow register."""
+        object.__getattribute__(self, '_mcu_tmc')._write_raw(
+            reg, addr, val, verify=verify)
+        object.__getattribute__(self, '_shadow')[(reg, addr)] = val
+
+
 class PIDHelper:
-    def __init__(self, config, mcu_tmc, var, def_v, nvar, def_n):
+    def __init__(self, config: Any, mcu_tmc: 'MCU_TMC_SPI', var: str, def_v: float, nvar: str, def_n: float):
+        """Initialize the PIDHelper.
+
+        Args:
+            config: The Kalico config object.
+            mcu_tmc: The TMC SPI interface.
+            var: The name of the primary PID parameter (e.g., 'TORQUE').
+            def_v: The default value for the primary parameter.
+            nvar: The name of the secondary (integral) PID parameter.
+            def_n: The default value for the secondary parameter.
+        """
         self.mcu_tmc = mcu_tmc
-        self.fields = mcu_tmc.get_fields()
+        self.fields = FieldProxy(mcu_tmc.get_fields(), mcu_tmc)
         fvar = "PID_" + var
         logging.info("TMC: %s", ','.join((str(i) for i in [var, def_v, nvar, fvar])))
         set_config_field = self.fields.set_config_field
@@ -1113,9 +488,17 @@ class PIDHelper:
         set_config_field(config, fvar, def_v, convert=self.to_f)
 
 class FFHelper:
-    def __init__(self, config, mcu_tmc, var, def_v):
+    def __init__(self, config: Any, mcu_tmc: 'MCU_TMC_SPI', var: str, def_v: float):
+        """Initialize the FFHelper.
+
+        Args:
+            config: The Kalico config object.
+            mcu_tmc: The TMC SPI interface.
+            var: The name of the feed-forward parameter (e.g., 'VELOCITY').
+            def_v: The default value for the parameter.
+        """
         self.mcu_tmc = mcu_tmc
-        self.fields = mcu_tmc.get_fields()
+        self.fields = FieldProxy(mcu_tmc.get_fields(), mcu_tmc)
         logging.info("TMC: %s", ','.join((str(i) for i in [var, def_v])))
         set_config_field = self.fields.set_config_field
         self.to_f = to_q2_30
@@ -1131,66 +514,98 @@ class FFHelper:
 MAX_CURRENT = 10.000
 
 class CurrentHelper:
-    def __init__(self, config, mcu_tmc):
+    def __init__(self, config: Any, mcu_tmc: 'MCU_TMC_SPI'):
+        """Initialize the CurrentHelper.
+
+        Args:
+            config: The Kalico config object.
+            mcu_tmc: The TMC SPI interface.
+        """
         self.printer = config.get_printer()
         self.name = config.get_name().split()[-1]
         self.mcu_tmc = mcu_tmc
-        self.fields = mcu_tmc.get_fields()
-        self.run_current = config.getfloat('run_current',
-                                      above=0., maxval=MAX_CURRENT)
+        self.fields = FieldProxy(mcu_tmc.get_fields(), mcu_tmc)
+        rated_current = config.getfloat('rated_current', None, above=0.,
+                                        maxval=MAX_CURRENT)
+        if rated_current is not None:
+            default_run = rated_current * math.sqrt(2)
+            self.run_current = config.getfloat('run_current', default_run,
+                                               above=0., maxval=MAX_CURRENT)
+        else:
+            self.run_current = config.getfloat('run_current',
+                                               above=0., maxval=MAX_CURRENT)
         self.homing_current = config.getfloat('homing_current', above=0.,
-                                              maxval=MAX_CURRENT,
-                                              default=self.run_current)
+                                               maxval=MAX_CURRENT,
+                                               default=self.run_current)
         self.flux_current = config.getfloat('flux_current',
-                                              maxval=MAX_CURRENT,
-                                              default=0.)
+                                                maxval=MAX_CURRENT,
+                                                default=0.)
+        self.impedance_current_fraction = config.getfloat(
+            'impedance_current_fraction', 0.2, above=0., maxval=1.)
         self.current_scale = config.getfloat('current_scale_ma_lsb', 1.272,
-                                       above=0., maxval=10)
+                                        above=0., maxval=10)
         self.flux_limit = self._calc_flux_limit(self.run_current)
         self.fields.set_field("PID_TORQUE_FLUX_LIMITS", self.flux_limit)
         self.flux_limit = self._calc_flux_limit(self.flux_current)
         self.fields.set_field("PID_FLUX_OFFSET", self.flux_limit)
-    def _calc_flux_limit(self, current):
+    def _calc_flux_limit(self, current: float) -> int:
+        """Calculate the flux limit for a given current."""
         flux_limit = round(current * 1e3 / self.current_scale)
         return flux_limit
-    def convert_adc_current(self, adc):
+
+    def convert_adc_current(self, adc: float) -> float:
+        """Convert a raw ADC value to current in Amperes."""
         return adc * self.current_scale * 1e-3
-    def get_run_current(self):
+
+    def get_run_current(self) -> float:
+        """Get the configured run current."""
         return self.run_current
-    def get_homing_current(self):
+
+    def get_homing_current(self) -> float:
+        """Get the configured homing current."""
         return self.homing_current
-    def get_current(self):
-        # Lean path: return cached run_current and skip live ADC reads.
-        # ADC phase currents are available on demand via DUMP_TMC.
-        return self.run_current, MAX_CURRENT, None, None, None
-    def get_live_current(self):
+
+    def get_current(self) -> tuple[float, float, float, float, float]:
+        """Get the current readings: (control_current, max_current, iux, iv, iwy)."""
         c = self.convert_adc_current(self._read_field("PID_TORQUE_FLUX_LIMITS"))
         iux = self.convert_adc_current(self._read_field("ADC_IUX"))
         iv = self.convert_adc_current(self._read_field("ADC_IV"))
         iwy = self.convert_adc_current(self._read_field("ADC_IWY"))
         return c, MAX_CURRENT, iux, iv, iwy
-    def set_current(self, run_current):
+
+    def get_qd_current(self) -> tuple[float, float]:
+        """Get the current readings: (iq, id)."""
+        id = self.convert_adc_current(self._read_field("PID_FLUX_ACTUAL"))
+        iq = self.convert_adc_current(self._read_field("PID_TORQUE_ACTUAL"))
+        return iq, id
+
+    def set_current(self, run_current: float) -> float:
+        """Set the run current."""
         self.run_current = run_current
         self.flux_limit = self._calc_flux_limit(self.run_current)
         self._write_field("PID_TORQUE_FLUX_LIMITS", self.flux_limit)
         return self.flux_limit
-    def set_flux_current(self, current):
+
+    def apply_current_limit(self, current: float) -> float:
+        """Apply a current limit to the driver."""
+        flux_limit = self._calc_flux_limit(current)
+        self._write_field("PID_TORQUE_FLUX_LIMITS", flux_limit)
+        return flux_limit
+
+    def set_flux_current(self, current: float) -> float:
+        """Set the flux current."""
         self.flux_current = current
         self.flux_limit = self._calc_flux_limit(self.flux_current)
         self._write_field("PID_FLUX_OFFSET", self.flux_limit)
         return self.flux_limit
-    def _read_field(self, field):
-        reg_name = self.fields.lookup_register(field)
-        reg_value = self.mcu_tmc.get_register(reg_name)
-        return self.fields.get_field(field, reg_value=reg_value,
-                                     reg_name=reg_name)
-    def _write_field(self, field, val):
-        reg_name = self.fields.lookup_register(field)
-        reg_value = self.mcu_tmc.get_register(reg_name)
-        self.mcu_tmc.set_register(reg_name,
-                                  self.fields.set_field(field, val,
-                                                        reg_value=reg_value,
-                                                        reg_name=reg_name))
+
+    def _read_field(self, field: str) -> float:
+        """Read a field value from the FieldProxy."""
+        return float(getattr(self.fields, field).read())
+
+    def _write_field(self, field: str, val: float) -> None:
+        """Write a field value to the FieldProxy."""
+        getattr(self.fields, field).write(val)
 
 
 ######################################################################
@@ -1199,7 +614,7 @@ class CurrentHelper:
 
 
 def StepHelper(config, mcu_tmc):
-    fields = mcu_tmc.get_fields()
+    fields = FieldProxy(mcu_tmc.get_fields(), mcu_tmc)
     stepper_name = " ".join(config.get_name().split()[1:])
     follower_stepper_section = "kalico_follower_stepper %s" % (stepper_name,)
     if config.has_section(stepper_name):
@@ -1214,11 +629,21 @@ def StepHelper(config, mcu_tmc):
     steps = {1<<i: 1<<i for i in range(0, 16)}
     res = sconfig.getchoice('full_steps_per_rotation', steps, default=8)
     mres = sconfig.getchoice('microsteps', steps, default=256)
-    if res * mres > 65536:
+    # STEP_WIDTH is added to PID_POSITION_TARGET (in position-source counts)
+    # on each STEP pulse.  65536 counts = 1 revolution of the position source.
+    # With phi_m (POSITION_SELECTION 9-12) that is one mechanical revolution, so
+    # step_width = 65536 / (res * mres) is correct.  With phi_e (values 0-8),
+    # 65536 counts = 1 electrical revolution = 1/N_POLE_PAIRS mechanical
+    # revolutions, so step_width must be scaled up by N_POLE_PAIRS to keep the
+    # same physical step size.
+    pos_sel = config.getint('position_selection', default=9)
+    npp = config.getint('n_pole_pairs', default=4)
+    ppoles = 1 if pos_sel >= 9 else npp
+    if res * mres > 65536 * ppoles:
         raise config.error(
-            "Product of res and mres must not be more than 65536 for [%s]"
-            % (stepper_name,))
-    step_width = 65536 // (res * mres)
+            "Product of res and mres must not be more than %d for [%s]"
+            % (65536 * ppoles, stepper_name,))
+    step_width = (65536 * ppoles) // (res * mres)
     fields.set_field("STEP_WIDTH", step_width)
 
 
@@ -1228,13 +653,22 @@ def StepHelper(config, mcu_tmc):
 
 
 class TMCErrorCheck:
-    def __init__(self, config, mcu_tmc):
+    def __init__(self, config: Any, mcu_tmc: Any, current_helper: 'CurrentHelper'):
+        """Initialize the TMCErrorCheck monitor.
+
+        Args:
+            config: The Klipper configuration object.
+            mcu_tmc: The TMC SPI communication handler.
+            current_helper: The helper for managing and querying currents.
+        """
         self.printer = config.get_printer()
         name_parts = config.get_name().split()
         self.stepper_name = ' '.join(name_parts[1:])
         self.mcu_tmc = mcu_tmc
-        self.fields = mcu_tmc.get_fields()
+        self.fields = FieldProxy(mcu_tmc.get_fields(), mcu_tmc)
+        self.current_helper = current_helper
         self.check_timer = None
+        self.is_enabled = False
         self.status_warn_mask = self._make_mask(["PID_IQ_TARGET_LIMIT",
                                                  "PID_ID_TARGET_LIMIT",
                                                  "PID_V_OUTPUT_LIMIT",
@@ -1252,25 +686,49 @@ class TMCErrorCheck:
                              for reg_name in DumpGroups["monitor"]
                              for n in self.fields.get_reg_fields(reg_name, 0)
                              }
-        # Setup for temperature query
-        # Per the OpenFFBoard firmware source
-        #[thermistor ffboard]
-        #temperature1: 25
-        #resistance1: 10000
-        #beta: 4300
+        self.monitor_data.update({'current_ux': 0., 'current_v': 0.,
+                                  'current_wy': 0.})
+        # Setup for temperature query via AGPI_A or AGPI_B
         self.adc_temp = None
         self.adc_temp_reg = config.getchoice("adc_temp_reg",
                                              ADC_GPIO_FIELDS,
                                              default=None)
+        self._thermistor = None
+        self.temp_callback = None
+        self.last_temp = 0.
+        self.temp_minmax = (0., 999.)
         if self.adc_temp_reg is not None:
-            pheaters = self.printer.load_object(config, 'heaters')
-            pheaters.register_monitor(config)
-    def _make_mask(self, entries):
+            pullup = config.getfloat("adc_temp_pullup_resistor", 1500.,
+                                     above=0.)
+            t1 = config.getfloat("adc_temp_t1", 25.)
+            r1 = config.getfloat("adc_temp_r1", 10000., above=0.)
+            beta = config.getfloat("adc_temp_beta", 4300., above=0.)
+            self._thermistor = thermistor.Thermistor(pullup, 0.)
+            self._thermistor.setup_coefficients_beta(t1, r1, beta)
+            # Register this object by name so tmc4671_temperature_sensor
+            # sections can look it up at connect time, regardless of section
+            # ordering in the config file.
+            obj_name = "tmc4671_agpi %s" % (self.stepper_name,)
+            self.printer.add_object(obj_name, self)
+    def _make_mask(self, entries: list[str]) -> int:
+        """Create a bitmask from a list of field names.
+
+        Args:
+            entries: List of field names to include in the mask.
+
+        Returns:
+            The computed bitmask.
+        """
         mask = 0
         for f in entries:
             mask = self.fields.set_field(f, 1, mask, "STATUS_FLAGS")
         return mask
-    def _query_status(self):
+    def _query_status(self) -> None:
+        """Query the TMC 4671 status flags.
+
+        Checks for warning and error flags. If an error is detected,
+        raises a command error.
+        """
         status = self.mcu_tmc.get_register("STATUS_FLAGS")
         # fmt = self.fields.pretty_format("STATUS_FLAGS", status)
         # logging.info("TMC 4671 '%s' raw %s", self.stepper_name, fmt)
@@ -1284,65 +742,130 @@ class TMCErrorCheck:
             fmt = self.fields.pretty_format("STATUS_FLAGS", status)
             raise self.printer.command_error("TMC 4671 '%s' reports error: %s"
                                              % (self.stepper_name, fmt))
-        #for reg_name in DumpGroups["monitor"]:
-        #    val = self.mcu_tmc.get_register(reg_name)
-        #    self.monitor_data.update(self.fields.get_reg_fields(reg_name, val))
-        #    logging.info("TMC 4671 '%s' %s: %s", self.stepper_name,
-        #                 reg_name, self.fields.pretty_format(reg_name, val))
-    def _query_temperature(self):
-        try:
-            if self.adc_temp_reg is not None:
-                self.adc_temp = self.mcu_tmc.read_field(self.adc_temp_reg)
-                # TODO: remove this, just temp logging
-                self._convert_temp(self.adc_temp)
-        except self.printer.command_error as e:
-            # Ignore comms error for temperature
-            self.adc_temp = None
+    def _query_temperature(self, eventtime: float) -> None:
+        """Query the AGPI temperature sensor.
+
+        Updates self.adc_temp and self.last_temp if successful.
+        """
+        if self.adc_temp_reg is None:
             return
-    def _do_periodic_check(self, eventtime):
         try:
-            self._query_status()
-            # self._query_temperature()
+            self.adc_temp = getattr(self.fields, self.adc_temp_reg).read()
+            temp = self._convert_temp(self.adc_temp)
+            if temp is not None:
+                self.last_temp = temp
+                if self.temp_callback is not None:
+                    self.temp_callback(eventtime, temp)
+        except self.printer.command_error:
+            self.adc_temp = None
+    def _do_periodic_check(self, eventtime: float) -> float:
+        """Perform periodic monitoring of status, temperature, and currents.
+
+        Args:
+            eventtime: The current time from the reactor.
+
+        Returns:
+            The time at which the next check should be scheduled.
+        """
+        try:
+            if self.is_enabled:
+                self._query_status()
+            self._query_temperature(eventtime)
+            if self.is_enabled:
+                ch = self.current_helper
+                self.monitor_data['current_ux'] = ch.convert_adc_current(
+                    ch._read_field("ADC_IUX"))
+                self.monitor_data['current_v'] = ch.convert_adc_current(
+                    ch._read_field("ADC_IV"))
+                self.monitor_data['current_wy'] = ch.convert_adc_current(
+                    ch._read_field("ADC_IWY"))
         except self.printer.command_error as e:
             self.printer.invoke_shutdown(str(e))
             return self.printer.get_reactor().NEVER
         return eventtime + 1.
-    def stop_checks(self):
-        if self.check_timer is None:
-            return
-        self.printer.get_reactor().unregister_timer(self.check_timer)
-        self.check_timer = None
-    def start_checks(self):
+    def stop_checks(self) -> None:
+        """Disable full status and current monitoring.
+
+        The temperature query timer continues to run.
+        """
+        self.is_enabled = False
+    def start_monitoring(self) -> None:
+        """Start the periodic monitoring timer.
+
+        The timer will call `_do_periodic_check` once per second.
+        """
         if self.check_timer is not None:
-            self.stop_checks()
+            return
         reactor = self.printer.get_reactor()
         curtime = reactor.monotonic()
         self.check_timer = reactor.register_timer(self._do_periodic_check,
                                                   curtime + 1.)
+    def start_checks(self) -> bool:
+        """Enable monitoring and start the timer.
+
+        Returns:
+            True if successful.
+        """
+        self.is_enabled = True
+        self.start_monitoring()
         return True
-    def _convert_temp(self, adc):
-        v = adc - 0x7fff
-        if v < 0:
-            temp = 0.0
-        else:
-            #temp = 1500.0 * 43252.0 / float(v)
-            #temp = 64878000.0 / float(v)
-            temp = 129756000.0 / float(v)
-            #temp = (1.0/298.15) + math.log(temp / 10000.0) / 4300.0
-            temp = (0.003354016) + math.log(temp / 10000.0) / 4300.0
-            temp = 1.0 / temp
-            temp -= 273.15
-        logging.info("TMC %s temp: %g", self.stepper_name, temp)
-    def get_status(self, eventtime=None):
+    def _convert_temp(self, adc_raw: int) -> Optional[float]:
+        """Convert raw ADC value to temperature.
+
+        Args:
+            adc_raw: Raw ADC reading.
+
+        Returns:
+            The temperature in Celsius, or None if the reading is invalid.
+        """
+        # ADC u16: midscale 0x8000 = 0 V, full range ±2.5 V (single-ended,
+        # INN tied to GNDA). adc_fraction = V_AGPI / 2.5 V.
+        # Circuit: thermistor on high side, pullup on low side → flip fraction.
+        v = adc_raw - 32768
+        if v <= 0:
+            logging.debug("TMC %s AGPI raw=%d (v=%d ≤ 0, no positive voltage)",
+                          self.stepper_name, adc_raw, v)
+            return None
+        adc_fraction = v / 32767.0
+        return self._thermistor.calc_temp(1.0 - adc_fraction)
+    def setup_minmax(self, min_temp: float, max_temp: float) -> None:
+        """Set the temperature min/max bounds for reporting.
+
+        Args:
+            min_temp: The minimum temperature.
+            max_temp: The maximum temperature.
+        """
+        self.temp_minmax = (min_temp, max_temp)
+    def setup_callback(self, temperature_callback: Callable[[float, float], None]) -> None:
+        """Set the callback for temperature updates.
+
+        The callback is called with (eventtime, temperature).
+        """
+        self.temp_callback = temperature_callback
+    def get_report_time_delta(self) -> float:
+        """Return the period at which status/temperature are queried.
+
+        Returns:
+            The period in seconds.
+        """
+        return 1.
+    def get_status(self, eventtime: Optional[float] = None) -> dict[str, Any]:
+        """Return the current monitoring report.
+
+        Args:
+            eventtime: The time at which the report is requested.
+
+        Returns:
+            A dictionary containing the current status and monitor data.
+        """
         res = {'drv_status': None, 'temperature': None}
-        res.update(self.monitor_data)
+        if self.is_enabled:
+            res.update(self.monitor_data)
         if self.check_timer is None:
             return res
-        temp = None
-        if self.adc_temp is not None:
-            # Convert it to temp here
-            temp = self._convert_temp(self.adc_temp)
-        res['temperature'] = temp
+        if self.adc_temp_reg is not None:
+            res['temperature'] = self.last_temp
+            res['adc_temp_raw'] = self.adc_temp
         return res
 
 
@@ -1352,27 +875,36 @@ class TMCErrorCheck:
 
 
 class TMCVirtualPinHelper:
-    def __init__(self, config, mcu_tmc, current_helper):
+    def __init__(self, config: Any, mcu_tmc: Any, current_helper: 'CurrentHelper'):
+        """Initialize the TMC virtual pin helper.
+
+        This helper handles the virtual endstop for sensorless homing.
+        """
         self.printer = config.get_printer()
         self.mcu_tmc = mcu_tmc
-        self.fields = mcu_tmc.get_fields()
+        self.fields = FieldProxy(mcu_tmc.get_fields(), mcu_tmc)
         self.current_helper = current_helper
         self.diag_pin = config.get('diag_pin', None)
         self.mcu_endstop = None
         self.en_pwm = False
-        # Stalls show up as either IQ_ERRSUM or V_OUTPUT.
-        # Include the reference switches so can connect endstops
-        # to driver boards.
+        self._saved_velocity_limit = 0x10000000
+        # PID_V_OUTPUT_LIMIT fires during position-mode homing acceleration
+        # (position PID immediately saturates on large position error, velocity
+        # I-term winds up before the motor reaches the hard stop), causing false
+        # triggers.  PID_IQ_TARGET_LIMIT is the reliable indicator: we set
+        # PID_VELOCITY_LIMIT to 0x7fffffff during the homing move so the
+        # velocity PID output can grow until it exceeds PID_TORQUE_FLUX_LIMITS
+        # (homing current limit), firing within ~1 PWM cycle at true stall.
         self.status_mask_entries = config.getlist("homing_mask",
                                                   ["PID_IQ_OUTPUT_LIMIT",
                                                    "PID_ID_OUTPUT_LIMIT",
                                                    "PID_X_ERRSUM_LIMIT",
                                                    #"PID_IQ_ERRSUM_LIMIT",
                                                    #"PID_ID_ERRSUM_LIMIT",
-                                                   #"PID_IQ_TARGET_LIMIT",
+                                                   "PID_IQ_TARGET_LIMIT",
                                                    "PID_ID_TARGET_LIMIT",
                                                    #"PID_X_OUTPUT_LIMIT",
-                                                   "PID_V_OUTPUT_LIMIT",
+                                                   #"PID_V_OUTPUT_LIMIT",
                                                    "REF_SW_R",
                                                    "REF_SW_L"])
         self.status_mask = 0
@@ -1386,8 +918,11 @@ class TMCVirtualPinHelper:
         logging.info("TMC virtual endstop %s, mask is %x", self.name, self.status_mask)
         ppins = self.printer.lookup_object("pins")
         ppins.register_chip("%s" % (self.name), self)
-    def setup_pin(self, pin_type, pin_params):
-        # Validate pin
+        self.printer.register_event_handler("homing:homing_move_begin",
+                                            self.handle_homing_move_begin)
+        self.printer.register_event_handler("homing:homing_move_end",
+                                            self.handle_homing_move_end)
+    def setup_pin(self, pin_type: str, pin_params: dict) -> Any:
         ppins = self.printer.lookup_object('pins')
         if pin_type != 'endstop' or pin_params['pin'] != 'virtual_endstop':
             raise ppins.error("tmc virtual endstop only useful as endstop")
@@ -1395,36 +930,46 @@ class TMCVirtualPinHelper:
             raise ppins.error("Can not pullup/invert tmc virtual pin")
         if self.diag_pin is None:
             raise ppins.error("tmc virtual endstop requires diag pin config")
-        # Setup for sensorless homing
-        self.printer.register_event_handler("homing:homing_move_begin",
-                                            self.handle_homing_move_begin)
-        self.printer.register_event_handler("homing:homing_move_end",
-                                            self.handle_homing_move_end)
         self.mcu_endstop = ppins.setup_pin('endstop', self.diag_pin)
         return self.mcu_endstop
-    def handle_homing_move_begin(self, hmove):
-        if self.mcu_endstop not in hmove.get_mcu_endstops():
-            return
-        #self.mcu_tmc.write_field("PID_VELOCITY_LIMIT", 3000)
-        self.current_helper.set_current(self.current_helper.get_homing_current())
+    def handle_homing_move_begin(self, hmove: Any) -> None:
+        """Handle the beginning of a homing move.
+
+        Sets the STATUS_MASK and logs the status. It also increases the 
+        PID_VELOCITY_LIMIT to allow for larger position errors during 
+        homing and applies the homing current.
+        """
+        # Always observe: set STATUS_MASK and log flags for any homing move on this axis.
+        # Homing current change is only applied when this is the active (virtual) endstop.
         self.mcu_tmc.set_register_once("STATUS_FLAGS", 0)
         self.printer.lookup_object('toolhead').dwell(0.005)
-        self.mcu_tmc.write_field("STATUS_MASK", self.status_mask)
+        self.fields.STATUS_MASK.write(self.status_mask)
         self.mcu_tmc.set_register_once("STATUS_FLAGS", 0)
         status = self.mcu_tmc.get_register("STATUS_FLAGS")
         fmt = self.fields.pretty_format("STATUS_FLAGS", status)
         logging.info("TMC 4671 '%s' status at homing start %s", self.name, fmt)
-    def handle_homing_move_end(self, hmove):
+        if self.mcu_endstop not in hmove.get_mcu_endstops():
+            return
+        self._saved_velocity_limit = self.mcu_tmc.get_register("PID_VELOCITY_LIMIT")
+        self.fields.PID_VELOCITY_LIMIT.write(0x7fffffff)
+        self.current_helper.apply_current_limit(self.current_helper.get_homing_current())
+    def handle_homing_move_end(self, hmove: Any) -> None:
+        """Handle the end of a homing move.
+
+        Clears the STATUS_MASK and restores the PID_VELOCITY_LIMIT 
+        and the run current.
+        """
         status = self.mcu_tmc.get_register("STATUS_FLAGS")
         fmt = self.fields.pretty_format("STATUS_FLAGS", status)
         logging.info("TMC 4671 '%s' status at homing end %s", self.name, fmt)
+        # Always: clear STATUS_MASK after any homing move on this axis.
+        self.mcu_tmc.set_register_once("STATUS_FLAGS", 0)
+        self.fields.STATUS_MASK.write(0)
+        self.mcu_tmc.set_register_once("STATUS_FLAGS", 0)
         if self.mcu_endstop not in hmove.get_mcu_endstops():
             return
-        #self.mcu_tmc.write_field("PID_VELOCITY_LIMIT", 0x300000)
-        self.mcu_tmc.set_register_once("STATUS_FLAGS", 0)
-        self.current_helper.set_current(self.current_helper.get_run_current())
-        self.mcu_tmc.write_field("STATUS_MASK", 0)
-        self.mcu_tmc.set_register_once("STATUS_FLAGS", 0)
+        self.fields.PID_VELOCITY_LIMIT.write(self._saved_velocity_limit)
+        self.current_helper.apply_current_limit(self.current_helper.get_run_current())
 
 
 ######################################################################
@@ -1446,6 +991,13 @@ class MCU_TMC_SPI_simple:
         params = self.spi.spi_transfer(cmd)
         pr = bytearray(params['response'])
         return (pr[1] << 24) | (pr[2] << 16) | (pr[3] << 8) | pr[4]
+    def reg_write_noread(self, reg, val, print_time=None):
+        minclock = 0
+        if print_time is not None:
+            minclock = self.spi.get_mcu().print_time_to_clock(print_time)
+        data = [(reg | 0x80) & 0xff, (val >> 24) & 0xff, (val >> 16) & 0xff,
+                (val >> 8) & 0xff, val & 0xff]
+        self.spi.spi_send(data, minclock)
     def reg_write(self, reg, val, print_time=None):
         minclock = 0
         if print_time is not None:
@@ -1501,12 +1053,19 @@ class MCU_TMC_SPI:
                 else:
                     raise self.printer.command_error(
                         "Unable to write tmc spi '%s' address register %s (last read %x)" % (self.name, reg_name, v))
+            
+            # Certain registers contain highly dynamic fields (e.g., OPENLOOP_PHI in 0x23, or
+            # OPENLOOP_VELOCITY_ACTUAL in 0x22) that are constantly updated by the internal DDS
+            # and change on every PWM clock cycle. Bypassing verification for these is mandatory
+            # to prevent spurious write-verification failures during startup/operation.
+            bypass_verify = reg_name in ["OPENLOOP_VELOCITY_ACTUAL", "OPENLOOP_PHI"]
+            
             for retry in range(5):
                 v = self.tmc_spi.reg_write(reg, val, print_time)
-                if v == val:
+                if bypass_verify or v == val:
                     return
         raise self.printer.command_error(
-            "Unable to write tmc spi '%s' register %s (last read %x)" % (self.name, reg_name, v))
+            "Unable to write tmc spi '%s' address register %s (last read %x)" % (self.name, reg_name, v))
     def get_tmc_frequency(self):
         return self.tmc_frequency
     def read_field(self, field):
@@ -1523,6 +1082,70 @@ class MCU_TMC_SPI:
                                                 val,
                                                 reg_value=reg_value,
                                                 reg_name=reg_name))
+    def _read_raw(self, reg, addr):
+        with self.mutex:
+            if addr is not None:
+                for retry in range(5):
+                    v = self.tmc_spi.reg_write(reg + 1, addr)
+                    if v == addr:
+                        break
+                else:
+                    raise self.printer.command_error(
+                        "Unable to write tmc spi '%s' address selector "
+                        "(last read %x)" % (self.name, v))
+            return self.tmc_spi.reg_read(reg)
+    def _write_raw(self, reg, addr, val, *, verify=False):
+        with self.mutex:
+            if addr is not None:
+                for retry in range(5):
+                    v = self.tmc_spi.reg_write(reg + 1, addr)
+                    if v == addr:
+                        break
+                else:
+                    raise self.printer.command_error(
+                        "Unable to write tmc spi '%s' address selector "
+                        "(last read %x)" % (self.name, v))
+            if not verify:
+                self.tmc_spi.reg_write_noread(reg, val)
+                return
+            for retry in range(5):
+                v = self.tmc_spi.reg_write(reg, val)
+                if v == val:
+                    return
+        raise self.printer.command_error(
+            "Unable to write tmc spi '%s' register %x "
+            "(last read %x)" % (self.name, reg, v))
+
+######################################################################
+# Profile resolution helper
+######################################################################
+
+
+def _resolve_profile(printer, config, key, builtin_db, section_prefix):
+    """Look up a named motor or board profile and return its values dict.
+
+    Resolution order:
+      1. A ``[<section_prefix> <name>]`` config section present in printer.cfg
+         (registered as a printer object by foc_motor.py / tmc4671_board.py).
+      2. An entry in *builtin_db* (e.g. ``BUILTIN_BOARDS['OpenFFBoard']``).
+
+    Returns an empty dict when *key* is not present in the instance config.
+    """
+    name = config.get(key, None)
+    if name is None:
+        return {}
+    section_name = "%s %s" % (section_prefix, name)
+    obj = printer.lookup_object(section_name, None)
+    if obj is not None:
+        return obj.get_values()
+    if name in builtin_db:
+        return builtin_db[name]
+    raise config.error(
+        "Profile '%s' not found for [%s]. "
+        "Available built-in profiles: %s"
+        % (name, config.get_name(),
+           ', '.join(builtin_db.keys()) or '(none)'))
+
 
 ######################################################################
 # Main driver class
@@ -1534,6 +1157,19 @@ class TMC4671:
         self.printer = config.get_printer()
         self.stepper_name = ' '.join(config.get_name().split()[1:])
         self.name = config.get_name().split()[-1]
+        # Resolve motor and board profiles before any other config reads so
+        # that ConfigWithDefaults can inject profile defaults transparently.
+        motor_values = _resolve_profile(
+            self.printer, config, 'motor_profile', BUILTIN_MOTORS, 'foc_motor')
+        board_values = _resolve_profile(
+            self.printer, config, 'board_profile', BUILTIN_BOARDS, 'tmc4671_board')
+        overlap = set(motor_values) & set(board_values)
+        if overlap:
+            raise config.error(
+                "Motor and board profiles both define: %s in [%s]"
+                % (', '.join(sorted(overlap)), config.get_name()))
+        if motor_values or board_values:
+            config = ConfigWithDefaults(config, motor_values, board_values)
         self.mutex = self.printer.get_reactor().mutex()
         self.init_done = False
         self.alignment_done = False
@@ -1542,6 +1178,7 @@ class TMC4671:
                                   float_fields=FloatFields,
                                   field_formatters=FieldFormatters,
                                   prefix="foc_")
+        field_meta = self.fields
         # 6100 is optional for boards without one.
         gcode = self.printer.lookup_object("gcode")
         if config.get("drv_cs_pin", None) is not None:
@@ -1556,30 +1193,94 @@ class TMC4671:
             self.mcu_tmc6100 = None
         # These will be calibrated later, but this is roughly correct
         self.vm_offset = 32768
-        self.vm_range = round(32767/1.25)
+        self.vm_range = round(32767/2.5)
         # Correct for the OpenFFBoard
-        self.voltage_scale = config.getfloat('voltage_scale_ratio', 43.64,
-                                        above=0.)
+        self.voltage_scale = config.getfloat('voltage_scale_ratio', 40.875,
+                                       above=0.)
         self.allow_no_motor_current = config.getboolean(
             'allow_no_motor_current', False)
-        self.mcu_tmc = MCU_TMC_SPI(config, Registers, self.fields,
+        self.motor_r = 0.0
+        self.motor_l = 0.0
+        self.motor_ld = 0.0
+        self.motor_lq = 0.0
+        self.motor_saliency = 1.0
+        self.dead_time_v = 0.0
+        self.jmotor = config.getfloat('jmotor', 8.45e-6, above=0.)
+        self.jload  = config.getfloat('jload',  5e-5,    above=0.)
+        # If load_mass is provided, compute the reflected inertia of a linear
+        # load driven by a lead-screw or belt.  rotation_distance (mm/rev) is
+        # read from the stepper section and converted to m/rev; gear_ratio
+        # (same format as the Kalico stepper config: "N:D" pairs) reduces the
+        # effective pitch so the formula becomes:
+        #   J_load = m * (pitch_m / 2π)²   where pitch_m = rotation_distance_m / gear_ratio
+        load_mass = config.getfloat('load_mass', None, minval=0.)
+        if load_mass is not None:
+            follower_section = "kalico_follower_stepper %s" % (self.stepper_name,)
+            if config.has_section(self.stepper_name):
+                sconfig = config.getsection(self.stepper_name)
+            else:
+                sconfig = config.getsection(follower_section)
+            rotation_distance_m = sconfig.getfloat('rotation_distance') / 1000.0
+            gr_pairs = sconfig.getlists('gear_ratio', (), seps=(':', ','),
+                                        count=2, parser=float)
+            gear_ratio = 1.0
+            for n, d in gr_pairs:
+                gear_ratio *= n / d
+            effective_pitch_m = rotation_distance_m / gear_ratio
+            self.jload = load_mass * (effective_pitch_m / (2.0 * math.pi)) ** 2
+        self.motor_kt = config.getfloat('motor_kt', 0.0156, above=0.)
+        # If holding_current and holding_torque are both provided, derive
+        # motor_kt (Kt = torque / current, N·m/A).  Both must be specified
+        # together.
+        holding_current = config.getfloat('holding_current', None, above=0.)
+        holding_torque  = config.getfloat('holding_torque',  None, above=0.)
+        if (holding_current is None) != (holding_torque is None):
+            raise config.error(
+                "Both 'holding_current' and 'holding_torque' must be "
+                "specified together in [%s]" % (config.get_name(),))
+        if holding_current is not None:
+            self.motor_kt = holding_torque / holding_current
+        self.velocity_alpha = config.getfloat('velocity_alpha', 0.35,
+                                              minval=0., maxval=1.)
+        self.current_bandwidth = config.getfloat('current_bandwidth', 1200.0,
+                                                  above=0.)
+        self.flux_bandwidth = config.getfloat('flux_bandwidth',
+                                               self.current_bandwidth, above=0.)
+        self.torque_bandwidth = config.getfloat('torque_bandwidth',
+                                                 self.current_bandwidth, above=0.)
+        self.velocity_bandwidth = config.getfloat('velocity_bandwidth', 450.0,
+                                                   above=0.)
+        self.position_bandwidth = config.getfloat('position_bandwidth', 100.0,
+                                                    above=0.)
+        self.bandwidth_filter_ratio = config.getfloat('bandwidth_filter_ratio',
+                                                      3.0, above=2.0)
+        self.current_filter_ratio = config.getfloat('current_filter_ratio',
+                                                    0.4, above=0.0)
+        if self.current_filter_ratio > 0.5:
+            raise self.printer.config_error(
+                'current_filter_ratio must not exceed 0.5')
+        self.mcu_tmc = MCU_TMC_SPI(config, Registers, field_meta,
                                    TMC_FREQUENCY, pin_option="cs_pin")
+        self.fields = FieldProxy(field_meta, self.mcu_tmc)
         self.read_translate = None
         self.read_registers = Registers.keys()
         self.printer.register_event_handler("klippy:connect",
                                             self._handle_connect)
-        self.printer.register_event_handler("klippy:ready",
-                                            self._handle_ready)
         #self.printer.register_event_handler("idle_timeout:ready",
-        #                                    self._handle_ready)
+        #                                    self._handle_connect)
         self.stepper = None
         self.stepper_enable = self.printer.load_object(config, "stepper_enable")
         self.printer.register_event_handler("klippy:mcu_identify",
                                             self._handle_mcu_identify)
+        self.printer.register_event_handler("klippy:disconnect",
+                                            self._handle_disconnect)
+        self.printer.register_event_handler("homing:home_rails_begin",
+                                            self._handle_home_rails_begin)
         # Register commands
         self.step_helper = StepHelper(config, self.mcu_tmc)
         self.current_helper = CurrentHelper(config, self.mcu_tmc)
-        self.error_helper = TMCErrorCheck(config, self.mcu_tmc)
+        self.error_helper = TMCErrorCheck(config, self.mcu_tmc,
+                                          self.current_helper)
         TMCVirtualPinHelper(config, self.mcu_tmc, self.current_helper)
         gcode.register_mux_command("SET_TMC_FIELD", "STEPPER", self.name,
                                    self.cmd_SET_TMC_FIELD,
@@ -1609,6 +1310,41 @@ class TMC4671:
             self.cmd_SET_TMC_BIQUAD_FILTER,
             desc=self.cmd_SET_TMC_BIQUAD_FILTER_help,
         )
+        gcode.register_mux_command(
+            "TMC_DEBUG_VOLTAGE",
+            "STEPPER",
+            self.name,
+            self.cmd_TMC_DEBUG_VOLTAGE,
+            desc=self.cmd_TMC_DEBUG_VOLTAGE_help,
+        )
+        gcode.register_mux_command(
+            "TMC_DEBUG_CURRENT",
+            "STEPPER",
+            self.name,
+            self.cmd_TMC_DEBUG_CURRENT,
+            desc=self.cmd_TMC_DEBUG_CURRENT_help,
+        )
+        gcode.register_mux_command(
+            "TMC_DEBUG_MOTOR",
+            "STEPPER",
+            self.name,
+            self.cmd_TMC_DEBUG_MOTOR,
+            desc=self.cmd_TMC_DEBUG_MOTOR_help,
+        )
+        gcode.register_mux_command(
+            "TMC_DEBUG_TUNING",
+            "STEPPER",
+            self.name,
+            self.cmd_TMC_DEBUG_TUNING,
+            desc=self.cmd_TMC_DEBUG_TUNING_help,
+        )
+        gcode.register_mux_command(
+            "TMC_MEASURE_IMPEDANCE",
+            "STEPPER",
+            self.name,
+            self.cmd_TMC_MEASURE_IMPEDANCE,
+            desc=self.cmd_TMC_MEASURE_IMPEDANCE_help,
+        )
         # Allow other registers to be set from the config
         set_config_field = self.fields.set_config_field
         if self.fields6100 is not None:
@@ -1619,7 +1355,7 @@ class TMC4671:
             set_config6100_field(config, "DRVSTRENGTH", 0)
             set_config6100_field(config, "BBMCLKS", 10)
         self.pwm_freq_target = config.getfloat('pwm_freq_target',
-                                               default=142857,
+                                               default=24414,
                                                minval=10e3, maxval=150e3)
         maxcnt = int((4.0 * TMC_FREQUENCY / self.pwm_freq_target) - 1)
         set_config_field(config, "PWM_MAXCNT", maxcnt)
@@ -1634,7 +1370,7 @@ class TMC4671:
         set_config_field(config, "PWM_BBM_H", 10)
         set_config_field(config, "PWM_CHOP", 7)
         set_config_field(config, "PWM_SV", 1)
-        set_config_field(config, "MOTOR_TYPE", 3)
+        set_config_field(config, "MOTOR_TYPE", 2)
         set_config_field(config, "N_POLE_PAIRS", 4)
         set_config_field(config, "ADC_I_UX_SELECT", 0)
         set_config_field(config, "ADC_I_V_SELECT", 2)
@@ -1669,7 +1405,8 @@ class TMC4671:
         set_config_field(config, "VELOCITY_METER_SELECTION", 1) # PWM frequency velocity meter
         set_config_field(config, "MODE_PID_SMPL", 0) # Advanced PID samples position at fPWM
         set_config_field(config, "MODE_PID_TYPE", 1) # Advanced PID mode
-        set_config_field(config, "PIDOUT_UQ_UD_LIMITS", 31500) # Voltage limit, 32768 = Vm
+        # This also acts as anti-windup protection, and needs some headroom
+        set_config_field(config, "PIDOUT_UQ_UD_LIMITS", 29000) # Voltage limit, 32768 = Vm
         # TODO: get this from the size of the printer
         set_config_field(config, "PID_POSITION_LIMIT_LOW", -0x10000000)
         set_config_field(config, "PID_POSITION_LIMIT_HIGH", 0x10000000)
@@ -1680,7 +1417,7 @@ class TMC4671:
             ("FLUX_I", 0.087, "CURRENT_I_n", 1),
             ("TORQUE_P", 9.4, "CURRENT_P_n", 0),
             ("TORQUE_I", 0.087, "CURRENT_I_n", 1),
-            ("VELOCITY_P", 4.5, "VELOCITY_P_n", 0),
+            ("VELOCITY_P", 4.5, "VELOCITY_P_n", 1),
             ("VELOCITY_I", 0.0, "VELOCITY_I_n", 1),
             ("POSITION_P", 2.5, "POSITION_P_n", 0),
             ("POSITION_I", 0.0, "POSITION_I_n", 1)
@@ -1703,6 +1440,10 @@ class TMC4671:
                              for n in self.fields.get_reg_fields(reg_name, 0)
                              }
 
+        self.brake_enable = config.getboolean('brake_enable', False)
+        self.tune_current_pid = config.getboolean('tune_current_pid', False)
+        self.tune_motion_pid = config.getboolean('tune_motion_pid', False)
+
         self.biquad_filters = {}
         for target in BIQUAD_FILTER_TARGETS.keys():
             filter_type = config.getchoice(
@@ -1710,10 +1451,16 @@ class TMC4671:
                 BIQUAD_FILTER_TYPES,
                 default="lpf",
             )
-            freq = config.getint(
+            freq_kwargs = {}
+            if target == 'position' or \
+               (self.tune_current_pid and target in ('flux', 'torque')) or \
+               (self.tune_motion_pid and target == 'velocity'):
+                freq_kwargs['default'] = 0.0
+            freq = config.getfloat(
                 f"biquad_{target}_frequency",
                 minval=0,
                 maxval=4.0 * TMC_FREQUENCY,
+                **freq_kwargs
             )
             slope = config.getfloat(
                 f"biquad_{target}_slope",
@@ -1726,41 +1473,36 @@ class TMC4671:
                 slope=slope,
             )
 
-    def _read_field(self, field):
-        reg_name = self.fields.lookup_register(field)
-        reg_value = self.mcu_tmc.get_register(reg_name)
-        return self.fields.get_field(field, reg_value=reg_value,
-                                     reg_name=reg_name)
-
-    def _write_field(self, field, val):
-        reg_name = self.fields.lookup_register(field)
-        reg_value = self.mcu_tmc.get_register(reg_name)
-        self.mcu_tmc.set_register(reg_name,
-                                  self.fields.set_field(field, val,
-                                                        reg_value=reg_value,
-                                                        reg_name=reg_name))
-
     def enable_biquad(self, enable_field, *biquad):
         coeff_regs = BIQUAD_COEFF_REGISTERS[enable_field]
-        if len(biquad) != len(coeff_regs):
+        # Accept either 5-tuple (a1, a2, b0, b1, b2) or upstream 6-tuple
+        # (a1, a2, reserved_0, b0, b1, b2), skipping the reserved offset-3 gap.
+        if len(biquad) == 6:
+            coeffs = (biquad[0], biquad[1], biquad[3], biquad[4], biquad[5])
+        elif len(biquad) == 5:
+            coeffs = biquad
+        else:
             raise ValueError(
-                f"Expected {len(coeff_regs)} biquad coefficients for {enable_field}, got {len(biquad)}"
+                f"Expected 5 or 6 biquad coefficients for {enable_field}, got {len(biquad)}"
             )
-        for reg_name, val in zip(coeff_regs, biquad):
+        for reg_name, val in zip(coeff_regs, coeffs):
             self.mcu_tmc.set_register(reg_name, int(val) & 0xFFFFFFFF)
         self.mcu_tmc.set_register(enable_field, 1)
 
     def disable_biquad(self, enable_field):
         self.mcu_tmc.set_register(enable_field, 0)
 
+    def get_spi_oid(self):
+        return getattr(self.mcu_tmc.tmc_spi.spi, 'oid', None)
+
     def _do_enable(self, print_time):
         try:
             with self.mutex:
-                # If we were manually moved, we don't want any motion now
-                self._write_field("PID_POSITION_TARGET",
-                                  self._read_field("PID_POSITION_ACTUAL"))
+                self.fields.PID_POSITION_TARGET.write(
+                    self.fields.PID_POSITION_ACTUAL.read(), verify=True)
                 self.error_helper.start_checks()
-                self._write_field("MODE_MOTION", MotionMode.position_mode)
+                self.fields.MODE_MOTION.write(MotionMode.position_mode,
+                                              verify=True)
         except self.printer.command_error as e:
             self.printer.invoke_shutdown(str(e))
 
@@ -1768,9 +1510,8 @@ class TMC4671:
         try:
             with self.mutex:
                 self.error_helper.stop_checks()
-                # Switching off the enable line will turn off the drivers
-                # but, belt and braces, stop the controller as well.
-                self._write_field("MODE_MOTION", MotionMode.stopped_mode)
+                self.fields.MODE_MOTION.write(MotionMode.stopped_mode,
+                                              verify=True)
         except self.printer.command_error as e:
             self.printer.invoke_shutdown(str(e))
 
@@ -1789,258 +1530,695 @@ class TMC4671:
         self.printer.get_reactor().register_callback(cb)
 
     def _handle_connect(self):
-        print_time = self.printer.lookup_object('toolhead').get_last_move_time()
-        # Check for soft stepper enable/disable
         enable_line = self.stepper_enable.lookup_enable(self.stepper_name)
-        # Send init
         try:
             self._init_registers()
         except self.printer.command_error as e:
             logging.info("TMC %s failed to init: %s", self.name, str(e))
-        enable_line.register_state_callback(self._handle_stepper_enable)
-        # Let the MCU command queue fully drain before the next
-        # driver instance starts its own _handle_connect burst.
-        reactor = self.printer.get_reactor()
-        reactor.pause(reactor.monotonic() + 0.250)
-
-    def _handle_ready(self, print_time=None):
-        # klippy:ready handlers are limited in what they may do. Communicating with a MCU
-        # will pause the reactor and is thus forbidden. That code has to run outside of the event handler.
-        self.printer.reactor.register_callback((lambda ev: self._handle_ready_deferred(print_time)))
-
-    def _handle_ready_deferred(self, print_time=None):
+        # Grab a fresh print_time *after* _init_registers() finishes: that function
+        # internally runs ~0.5 s of toolhead dwell for ADC calibration, so any
+        # print_time captured before it would translate to an MCU clock value
+        # already in the past, triggering "Timer too close" on motor_enable.
+        print_time = self.printer.lookup_object('toolhead').get_last_move_time()
         with self.mutex:
-            reactor = self.printer.get_reactor()
-            if print_time is None:
-                print_time = self.printer.lookup_object('toolhead').get_last_move_time()
-            # Set these before setting enable to avoid yeeting the toolhead
-            self._write_field("MODE_MOTION", MotionMode.stopped_mode)
-            self._write_field("STATUS_MASK", 0)
-            self._write_field("PID_FLUX_TARGET", 0)
-            self._write_field("PID_TORQUE_TARGET", 0)
-            self._write_field("PID_VELOCITY_TARGET", 0)
-            self._write_field("ABN_DECODER_COUNT", 0)
-            self._write_field("PID_POSITION_TARGET", 0)
-            # Drain before motor enable + PID tuning
-            reactor.pause(reactor.monotonic() + 0.100)
-            # Now enable 6100
+            self.fields.MODE_MOTION.write(MotionMode.stopped_mode)
+            self.fields.STATUS_MASK.write(0)
+            self.fields.PID_TORQUE_FLUX_TARGET.write(0, 0)
+            self.fields.PID_VELOCITY_TARGET.write(0)
+            self.fields.PID_POSITION_TARGET.write(0)
             if self.fields6100 is not None:
                 self.mcu_tmc6100.set_register("GCONF",
                                               self.fields6100.set_field("disable", 0),
                                               print_time)
-            enable_line = self.stepper_enable.lookup_enable(self.stepper_name)
             enable_line.motor_enable(print_time)
-            # Just test the PID, as it also sets up the encoder offsets
-            P, I = self._tune_flux_pid(True, 1.0, print_time)
-            # Let the MCU command queue drain after PID tuning burst
-            reactor.pause(reactor.monotonic() + 0.250)
-            self._write_field("ABN_DECODER_COUNT", 0)
-            self._write_field("PID_POSITION_TARGET", 0)
+            try:
+                # _init_registers() already ran _calibrate_adc(); skip it here.
+                self._align_and_measure(True, print_time)
+                self.fields.ABN_DECODER_COUNT.write(0)
+                self.fields.PID_POSITION_TARGET.write(0)
+                self.alignment_done = True
+            except self.printer.command_error as e:
+                logging.error("TMC %s: startup calibration failed: %s",
+                              self.name, str(e))
             print_time = self.printer.lookup_object('toolhead').get_last_move_time()
             enable_line.motor_disable(print_time)
-            self.alignment_done = True
-            self._write_field("STATUS_MASK", 0)
-            self._write_field("PID_FLUX_TARGET", 0)
-            self._write_field("PID_TORQUE_TARGET", 0)
-            self._write_field("PID_VELOCITY_TARGET", 0)
-            self._write_field("ABN_DECODER_COUNT", 0)
-            self._write_field("PID_POSITION_TARGET", 0)
-            self._write_field("MODE_MOTION", MotionMode.stopped_mode)
+            self.fields.STATUS_MASK.write(0)
+            self.fields.PID_TORQUE_FLUX_TARGET.write(0, 0)
+            self.fields.PID_VELOCITY_TARGET.write(0)
+            self.fields.ABN_DECODER_COUNT.write(0)
+            self.fields.PID_POSITION_TARGET.write(0)
+            self.fields.MODE_MOTION.write(MotionMode.stopped_mode)
+            if self.tune_current_pid:
+                try:
+                    self._apply_current_pid(self.flux_bandwidth,
+                                            self.torque_bandwidth)
+                    logging.info("TMC %s: startup current PID tuning complete",
+                                 self.name)
+                except self.printer.command_error as e:
+                    logging.error("TMC %s: startup current PID tuning failed: %s",
+                                  self.name, str(e))
+            if self.tune_motion_pid:
+                try:
+                    self._apply_motion_pid(self.velocity_bandwidth,
+                                           self.position_bandwidth)
+                    logging.info("TMC %s: startup motion PID tuning complete",
+                                 self.name)
+                except self.printer.command_error as e:
+                    logging.error("TMC %s: startup motion PID tuning failed: %s",
+                                  self.name, str(e))
             self.init_done = True
-            # Final drain so the next driver's ready phase doesn't
-            # collide with our tail commands.
-            reactor.pause(reactor.monotonic() + 0.250)
+        self.error_helper.start_monitoring()
+        enable_line.register_state_callback(self._handle_stepper_enable)
+        # Let the MCU command queue fully drain before the next driver
+        # instance starts its own _handle_connect burst on dual-driver boards.
+        reactor = self.printer.get_reactor()
+        reactor.pause(reactor.monotonic() + 0.250)
+
+    def _handle_disconnect(self):
+        if self.fields6100 is not None:
+            try:
+                self.mcu_tmc6100.set_register(
+                    "GCONF", self.fields6100.set_field("disable", 1), None)
+            except Exception:
+                pass
+
+    def _handle_home_rails_begin(self, homing_state, rails):
+        if self.init_done:
+            return
+        for rail in rails:
+            for stepper in rail.get_steppers():
+                if stepper.get_name() == self.stepper_name:
+                    raise self.printer.command_error(
+                        "Cannot home '%s': TMC4671 startup initialisation "
+                        "has not completed. Wait for calibration to finish "
+                        "or run FIRMWARE_RESTART if it failed."
+                        % (self.stepper_name,)
+                    )
 
     def _calibrate_adc(self, print_time):
-        self._write_field("PWM_CHOP", 0)
-        self._write_field("CFG_ADC_I0", 0)
-        self._write_field("CFG_ADC_I1", 0)
+        self.fields.PWM_CHOP.write(0)
+        self.fields.CFG_ADC_I0.write(0)
+        self.fields.CFG_ADC_I1.write(0)
         i0_off, i1_off = self._sample_adc("ADC_I1_RAW_ADC_I0_RAW")
         # Following code would calibrate the scalers as well.
         # However, not doing that makes things simpler, and the
         # calibration result is always +- 1 from nominal.
-        #self._write_field("CFG_ADC_I0", 2)
-        #self._write_field("CFG_ADC_I1", 2)
+        #self.fields.CFG_ADC_I0.write(2)
+        #self.fields.CFG_ADC_I1.write(2)
         #i0_l, i1_l = self._sample_adc("ADC_I1_RAW_ADC_I0_RAW")
-        #self._write_field("CFG_ADC_I0", 3)
-        #self._write_field("CFG_ADC_I1", 3)
+        #self.fields.CFG_ADC_I0.write(3)
+        #self.fields.CFG_ADC_I1.write(3)
         #i0_h, i1_h = self._sample_adc("ADC_I1_RAW_ADC_I0_RAW")
-        #self._write_field("CFG_ADC_I0", 0)
-        #self._write_field("CFG_ADC_I1", 0)
-        #self._write_field("ADC_I1_SCALE", (256*(i1_h-i1_l))//32768)
-        #self._write_field("ADC_I0_SCALE", (256*(i0_h-i0_l))//32768)
-        self._write_field("ADC_I1_SCALE", 256)
-        self._write_field("ADC_I0_SCALE", 256)
-        self._write_field("ADC_I1_OFFSET", i1_off)
-        self._write_field("ADC_I0_OFFSET", i0_off)
+        #self.fields.CFG_ADC_I0.write(0)
+        #self.fields.CFG_ADC_I1.write(0)
+        #self.fields.ADC_I1_SCALE.write((256*(i1_h-i1_l))//32768)
+        #self.fields.ADC_I0_SCALE.write((256*(i0_h-i0_l))//32768)
+        self.fields.ADC_I1_SCALE.write(256)
+        self.fields.ADC_I0_SCALE.write(256)
+        self.fields.ADC_I1_OFFSET.write(i1_off)
+        self.fields.ADC_I0_OFFSET.write(i0_off)
         # Calibrate for VM measurement
-        # Chip errata? This doesn't work.
-        #self._write_field("CFG_ADC_VM", 5)
-        #vml, vmh = self._sample_vm()
-        #self.vm_offset = round(mean((vml, vmh)))
-        #self._write_field("CFG_ADC_VM", 7)
-        #vml, vmh = self._sample_vm()
-        #self.vm_range = self.vm_offset - round(mean((vml, vmh)))
-        #self._write_field("CFG_ADC_VM", 4)
+        self.fields.CFG_ADC_VM.write(2)
+        vml, vmh, _ = self._sample_vm()
+        logging.info("TMC 4671 %s ADC_VM mode 2 %d %d", self.name, vml, vmh)
+        self.fields.CFG_ADC_VM.write(5)
+        vml, vmh, self.vm_offset = self._sample_vm()
+        logging.info("TMC 4671 %s ADC_VM mode 5 %d %d", self.name, vml, vmh)
+        self.fields.CFG_ADC_VM.write(3)
+        vml, vmh, vmm = self._sample_vm()
+        logging.info("TMC 4671 %s ADC_VM mode 3 %d %d", self.name, vml, vmh)
+        self.vm_range = vmm - self.vm_offset
+        # logging.info("TMC 4671 %s VM offsets vm_offset=%d vm_range=%d", self.name, self.vm_offset, self.vm_range)
+        self.fields.CFG_ADC_VM.write(4)
         logging.info("TMC 4671 %s ADC offsets I0=%d I1=%d", self.name, i0_off, i1_off)
-        #logging.info("TMC 4671 %s ADC VM offset=%d range=%s VM=%g", self.name,
-        #             self.vm_offset, self.vm_range, self._read_vm())
+        logging.info("TMC 4671 %s ADC VM offset=%d range=%s VM=%g", self.name,
+                    self.vm_offset, self.vm_range, self._read_vm())
         # Now calibrate for brake chopper
-        vml, vmh = self._sample_vm()
+        vml, vmh, _ = self._sample_vm()
         vmr = abs(vmh - vml)
         logging.info("TMC 4671 %s VM samples low=%d high=%d", self.name, vml, vmh)
-        high = math.ceil(0.05*self.voltage_scale) + vmr//2 + vmh
-        if high < 65536:
-            self._write_field("ADC_VM_LIMIT_HIGH", high)
-            self._write_field("ADC_VM_LIMIT_LOW", vmr//2 + vmh)
+        high = math.ceil(0.05 * vmr) + vmr // 2 + vmh
+        if self.brake_enable and high < 65536:
+            self.fields.ADC_VM_LIMIT_LOW.write(vmr//2 + vmh)
+            self.fields.ADC_VM_LIMIT_HIGH.write(high)
             logging.info("TMC 4671 %s brake thresholds low=%d(%g V) high=%d(%g V)", self.name,
                          vmr//2+vmh, self._convert_vm(vmr//2+vmh),
                          high, self._convert_vm(high))
         else:
             # What else can we do but turn the brake off?
-            self._write_field("ADC_VM_LIMIT_HIGH", 0)
-            self._write_field("ADC_VM_LIMIT_LOW", 0)
-        self._write_field("PWM_CHOP", 7)
+            # This is not what the datasheet says, but it is how to do this safely.
+            self.fields.ADC_VM_LIMIT_LOW.write(0xffff)
+            self.fields.ADC_VM_LIMIT_HIGH.write(0xffff)
+        self.fields.PWM_CHOP.write(7)
 
     def _sample_adc(self, reg_name):
         self.printer.lookup_object('toolhead').dwell(0.2)
         reg, addr = self.mcu_tmc.name_to_reg[reg_name]
-        self.mcu_tmc.tmc_spi.reg_write(reg+1, addr)
         i1 = []
         i0 = []
         n = 100
-        for i in range(n):
-            v = self.fields.get_reg_fields(reg_name,
-                                           self.mcu_tmc.tmc_spi.reg_read(reg))
-            i1.append(v["ADC_I1_RAW"])
-            i0.append(v["ADC_I0_RAW"])
-            self.printer.lookup_object('toolhead').dwell(0.0005)
-        return median_low(i0), median_low(i1)
+        with self.mcu_tmc.tmc_spi.mutex:
+            self.mcu_tmc.tmc_spi.reg_write(reg+1, addr)
+            for i in range(n):
+                v = self.fields.get_reg_fields(reg_name,
+                                               self.mcu_tmc.tmc_spi.reg_read(reg))
+                i1.append(v["ADC_I1_RAW"])
+                i0.append(v["ADC_I0_RAW"])
+                self.printer.lookup_object('toolhead').dwell(0.0005)
+        return int(round(fmean(i0))), int(round(fmean(i1)))
 
     def _sample_vm(self):
         self.printer.lookup_object('toolhead').dwell(0.2)
         vm = []
         n = 100
         for i in range(n):
-            vm.append(self._read_field("ADC_VM_RAW"))
+            vm.append(self.fields.ADC_VM_RAW.read())
             self.printer.lookup_object('toolhead').dwell(0.0005)
-        return min(vm), max(vm)
+        return min(vm), max(vm), mean(vm)
 
     def _convert_vm(self, val):
-        return ((val - self.vm_offset) / float(self.vm_range)) * self.voltage_scale
+        # Multiply the ratio by 1.25V (the ADC reference voltage)
+        pin_voltage = ((val - self.vm_offset) / float(self.vm_range)) * 1.25
+        return pin_voltage * self.voltage_scale
 
     def _read_vm(self):
-        return self._convert_vm(self._read_field("ADC_VM_RAW"))
+        return self._convert_vm(self.fields.ADC_VM_RAW.read())
+
+    def _reset_targets(self):
+        self.fields.PID_TORQUE_TARGET.write(0)
+        self.fields.PID_VELOCITY_TARGET.write(0)
+        self.fields.PID_POSITION_TARGET.write(0)
+        self.fields.PID_POSITION_ACTUAL.write(0)
+
+    def _average_currents(self, samples=20, interval=0.005):
+        dwell = self.printer.lookup_object('toolhead').dwell
+        iux_samples = []
+        iwy_samples = []
+        c = 0
+        for i in range(samples):
+            c, MAX_I, tmp_iux, iv, tmp_iwy = self.current_helper.get_current()
+            iux_samples.append(tmp_iux)
+            iwy_samples.append(tmp_iwy)
+            dwell(interval)
+        return sum(iux_samples) / float(samples), sum(iwy_samples) / float(samples), c
 
     def _tune_flux_pid(self, test_existing, derate, print_time):
-        return self._tune_pid("FLUX", 2.5, derate, True, test_existing, print_time)
+        return self._tune_pid("FLUX", 2.5, derate, test_existing, print_time)
 
     def _tune_torque_pid(self, test_existing, derate, print_time):
-        return self._tune_pid("TORQUE", 1.0, derate, True, test_existing, print_time)
+        return self._tune_pid("TORQUE", 1.0, derate, test_existing, print_time)
 
-    # Align motors and tune PID via a setpoint change experiment
-    # See https://folk.ntnu.no/skoge/publications/2012/skogestad-improved-simc-pid/PIDbook-chapter5.pdf
-    def _tune_pid(self, X, Kc, derate, offsets, test_existing, print_time):
-        ch = self.current_helper
+    def _tune_current_pid(self, current_bandwidth, motor_r=None, motor_l=None):
+        if motor_r is None:
+            motor_r = self.motor_r
+        if motor_l is None:
+            motor_l = self.motor_l
+        # 1. Calculate continuous physical gains
+        omega_bw = 2.0 * math.pi * current_bandwidth
+        Kp_physical = omega_bw * motor_l
+
+        # 2. Extract hardware loop scaling factors
+        # current_scale is in mA/LSB, convert to A/LSB
+        amps_per_adc_count = self.current_helper.current_scale * 1e-3
+        vm_voltage = self._read_vm()
+
+        hardware_loop_gain = (amps_per_adc_count * 32768.0) / max(vm_voltage, 0.001)
+
+        # 3. Apply loop gain to P
+        P = Kp_physical * hardware_loop_gain
+
+        # 4. Calculate I as an analytical plant ratio for Advanced Mode (Serial structure)
+        # I = R / (L * f_pwm)
+        I = motor_r / (motor_l * self.pwmfreq)
+        return P, I
+
+    def vpoles(self):
+        """Return the velocity pole-pair scale factor.
+
+        VELOCITY_SELECTION values 9-12 select a mechanical angle source
+        (phi_m_abn, phi_m_abn_2, phi_m_aenc, phi_m_hal), meaning velocity
+        registers are in mechanical RPM and no pole-pair conversion is needed,
+        so this returns 1.  Values 0-8 select an electrical angle source
+        (phi_e_*), meaning velocity registers are in electrical RPM, so this
+        returns N_POLE_PAIRS.
+        """
+        if self.fields.VELOCITY_SELECTION.read() >= 9:
+            return 1
+        return self.fields.N_POLE_PAIRS.read()
+
+    def ppoles(self):
+        """Return the position pole-pair scale factor.
+
+        POSITION_SELECTION values 9-12 select a mechanical angle source
+        (phi_m_abn, phi_m_abn_2, phi_m_aenc, phi_m_hal), meaning position
+        registers are in mechanical angle units and no pole-pair conversion
+        is needed, so this returns 1.  Values 0-8 select an electrical angle
+        source (phi_e_*), meaning position registers are in electrical angle
+        units, so this returns N_POLE_PAIRS.
+        """
+        if self.fields.POSITION_SELECTION.read() >= 9:
+            return 1
+        return self.fields.N_POLE_PAIRS.read()
+
+    def _tune_motion_pid(self, Kt, l_v, l_p):
+        Kadc = self.current_helper.current_scale * 1e-3
+        NPP = self.vpoles()
+        t_d = 1.
+
+        k_v = Kadc / (Kt * math.pi)
+        t_iv = 2.*l_v + t_d
+        p_v = t_iv / (k_v * (l_v + t_d) ** 2)
+        i_v = 1. / t_iv
+
+        k_p = NPP / (256. * 50.)
+        t_ip = 2.*l_p + t_d
+        p_p = t_ip / (k_p * (l_p + t_d) ** 2)
+        i_p = 1. / t_ip
+
+        return p_v, i_v, p_p, i_p, k_v, k_p
+
+    def _calc_velocity_pid(self, bandwidth):
+        omega_bw = 2.0 * math.pi * bandwidth
+        npoles = self.vpoles()
+        j_total = self.jmotor + self.jload
+        # velocity_p units: the TMC4671 applies PID_VELOCITY_P directly to the
+        # ERPM error value with no implicit unit conversion.  omega_bw already
+        # converts the bandwidth spec to rad/s; introducing a further 2π/60
+        # RPM→rad/s factor here would make the gain ~10× too small.
+        velocity_p = omega_bw * j_total / (npoles * self.motor_kt)
+        nsmpl = self.fields.MODE_PID_SMPL.read()
+        f_loop = self.pwmfreq / (nsmpl + 1)
+        velocity_i = (1.0 - self.velocity_alpha) * omega_bw / (4.0 * f_loop)
+        return velocity_p, velocity_i
+
+    def _calc_position_pid(self, position_bandwidth):
+        # The position controller output is a velocity command (in RPM of whatever
+        # type VELOCITY_SELECTION uses).  ERROR_POSITION is in angle counts where
+        # 65536 counts = one revolution of the *selected position source*:
+        #   phi_m sources (POSITION_SELECTION 9-12): 65536 = one mechanical rev
+        #   phi_e sources (POSITION_SELECTION 0-8):  65536 = one electrical rev
+        #                                             = 1/N_POLE_PAIRS mech rev
+        #
+        # Each revolution of the selected position source carries 65536 angle
+        # counts; each second carries 60 minutes of velocity command.  The
+        # original formula computes a per-revolution value; multiply by 60/65536
+        # to convert that to RPM per count.  vpoles()/ppoles() still account
+        # for mechanical vs. electrical angle sources.
+        position_p = (2.0 * math.pi * position_bandwidth
+                      * self.vpoles() / self.ppoles())
+        position_p *= 60.0 / 65536.0
+        return position_p
+
+    def _apply_current_pid(self, flux_bw, torque_bw):
+        flux_l = self.motor_ld if self.motor_ld != 0.0 else self.motor_l
+        torque_l = self.motor_lq if self.motor_lq != 0.0 else self.motor_l
+        if flux_l == 0.0 or torque_l == 0.0:
+            raise self.printer.command_error(
+                "Motor inductance not measured. Run "
+                "FIRMWARE_RESTART to trigger startup calibration first.")
+        P_flux, I_flux = self._tune_current_pid(flux_bw, motor_l=flux_l)
+        P_torque, I_torque = self._tune_current_pid(torque_bw, motor_l=torque_l)
+        for target, bw in (('flux', flux_bw), ('torque', torque_bw)):
+            bf = BiquadFilter(
+                type='lpf', freq=round(self.pwmfreq * self.current_filter_ratio),
+                slope=self.biquad_filters[target].slope)
+            self.biquad_filters[target] = bf
+            self._setup_filter(BIQUAD_FILTER_TARGETS[target], bf)
+        self.fields.PID_FLUX_P.write(self.pid_helpers["FLUX_P"].to_f(P_flux))
+        self.fields.PID_FLUX_I.write(self.pid_helpers["FLUX_I"].to_f(I_flux))
+        self.fields.PID_TORQUE_P.write(self.pid_helpers["TORQUE_P"].to_f(P_torque))
+        self.fields.PID_TORQUE_I.write(self.pid_helpers["TORQUE_I"].to_f(I_torque))
+        cfgname = "tmc4671 %s" % (self.name,)
+        configfile = self.printer.lookup_object('configfile')
+        configfile.set(cfgname, 'foc_PID_FLUX_P', "%.3f" % (P_flux,))
+        configfile.set(cfgname, 'foc_PID_FLUX_I', "%.3f" % (I_flux,))
+        configfile.set(cfgname, 'foc_PID_TORQUE_P', "%.3f" % (P_torque,))
+        configfile.set(cfgname, 'foc_PID_TORQUE_I', "%.3f" % (I_torque,))
+        for target in ('flux', 'torque'):
+            bf = self.biquad_filters[target]
+            configfile.set(cfgname, 'biquad_%s_filter' % (target,), bf.type)
+            configfile.set(cfgname, 'biquad_%s_frequency' % (target,),
+                           "%.6g" % (bf.freq,))
+            configfile.set(cfgname, 'biquad_%s_slope' % (target,),
+                           "%.6g" % (bf.slope,))
+        return P_flux, I_flux, P_torque, I_torque
+
+    def _apply_motion_pid(self, v_bw, p_bw):
+        p_v, i_v = self._calc_velocity_pid(v_bw)
+        p_p = self._calc_position_pid(p_bw)
+        i_p = 0.0
+        v_bw = v_bw * self.bandwidth_filter_ratio
+        vel_filter = BiquadFilter(
+            type='lpf', freq=round(v_bw),
+            slope=self.biquad_filters['velocity'].slope)
+        self.biquad_filters['velocity'] = vel_filter
+        self._setup_filter(BIQUAD_FILTER_TARGETS['velocity'], vel_filter)
+        self.fields.PID_VELOCITY_P.write(self.pid_helpers["VELOCITY_P"].to_f(p_v))
+        self.fields.PID_VELOCITY_I.write(self.pid_helpers["VELOCITY_I"].to_f(i_v))
+        self.fields.PID_POSITION_P.write(self.pid_helpers["POSITION_P"].to_f(p_p))
+        self.fields.PID_POSITION_I.write(self.pid_helpers["POSITION_I"].to_f(i_p))
+        cfgname = "tmc4671 %s" % (self.name,)
+        configfile = self.printer.lookup_object('configfile')
+        configfile.set(cfgname, 'foc_PID_VELOCITY_P', "%.3f" % (p_v,))
+        configfile.set(cfgname, 'foc_PID_VELOCITY_I', "%.3f" % (i_v,))
+        configfile.set(cfgname, 'foc_PID_POSITION_P', "%.3f" % (p_p,))
+        configfile.set(cfgname, 'foc_PID_POSITION_I', "%.3f" % (i_p,))
+        bf = self.biquad_filters['velocity']
+        configfile.set(cfgname, 'biquad_velocity_filter', bf.type)
+        configfile.set(cfgname, 'biquad_velocity_frequency', "%.6g" % (bf.freq,))
+        configfile.set(cfgname, 'biquad_velocity_slope', "%.6g" % (bf.slope,))
+        return p_v, i_v, p_p, i_p
+
+    def _prepare_for_alignment(self):
+        """Stop the motor and restore motion-mode and external-input registers to
+        their power-on defaults prior to running _align_and_measure.
+
+        _align_and_measure was designed to run from the chip's hardware-reset
+        state.  After a normal klippy:ready initialisation the following
+        registers may hold stale values that cause the procedure to misbehave:
+
+        * MODE_MOTION          – may be position_mode or velocity_mode from a
+                                 prior motor-enable or motion command
+        * PWM_CHOP             – gate driver left enabled from a prior run
+        * UQ_UD_EXT            – residual external voltage command
+        * PHI_E_EXT            – residual external angle
+        * OPENLOOP_VELOCITY_TARGET / ACCELERATION / VELOCITY_ACTUAL / PHI
+                               – residual DDS state from a previous inductance
+                                 measurement.  VELOCITY_ACTUAL must be written
+                                 explicitly: the DDS counter does not track
+                                 TARGET when ACCELERATION is 0.  PHI holds the
+                                 DDS accumulated phase angle, which persists
+                                 after VELOCITY_ACTUAL is zeroed.
+        * STATUS_MASK          – interrupt mask left set from a prior run
+        * PID_TORQUE_FLUX_TARGET / PID_VELOCITY_TARGET / PID_POSITION_TARGET
+                               – residual PID setpoints from a prior motor-
+                               enable sequence (_handle_connect)
+        * ABN_DECODER_COUNT    – residual encoder position from a prior run
+        """
+        self.fields.MODE_MOTION.write(MotionMode.stopped_mode)
+        self.fields.STATUS_MASK.write(0)
+        self.fields.PWM_CHOP.write(0)
+        self.fields.UQ_UD_EXT.write(0, 0)
+        self.fields.PHI_E_EXT.write(0)
+        self.fields.PID_TORQUE_FLUX_TARGET.write(0, 0)
+        self.fields.PID_VELOCITY_TARGET.write(0)
+        self.fields.PID_POSITION_TARGET.write(0)
+        self.fields.ABN_DECODER_COUNT.write(0)
+        self.fields.OPENLOOP_VELOCITY_TARGET.write(0)
+        self.fields.OPENLOOP_ACCELERATION.write(0)
+        self.fields.OPENLOOP_VELOCITY_ACTUAL.write(0)
+        self.fields.OPENLOOP_PHI.write(0)
+
+    # Align motor and measure resistance and inductance on startup
+    def _align_and_measure(self, offsets, print_time):
+        self._prepare_for_alignment()
         dwell = self.printer.lookup_object('toolhead').dwell
-        old_mode = self._read_field("MODE_MOTION")
-        old_phi_e_selection = self._read_field("PHI_E_SELECTION")
-        self._write_field("MODE_MOTION", MotionMode.stopped_mode)
-        limit_cur = self._read_field("PID_TORQUE_FLUX_LIMITS")
-        old_flux_offset = self._read_field("PID_FLUX_OFFSET")
-        self._write_field("PHI_E_EXT", 0) # and, set this to be PHI_E = 0
-        self._write_field("PHI_E_SELECTION", 1) # external mode, so it won't change.
-        # Start at some low voltage and see if we can read a current
-        test_U = round(self.vm_range/self.voltage_scale) # Should be about 1V
-        self._write_field("UQ_EXT", 0)
-        self._write_field("UD_EXT", test_U)
-        self._write_field("PID_TORQUE_TARGET", 0)
-        self._write_field("PID_VELOCITY_TARGET", 0)
-        self._write_field("PID_POSITION_TARGET", 0)
-        self._write_field("PID_POSITION_ACTUAL", 0)
-        self._write_field("MODE_MOTION", MotionMode.uq_ud_ext_mode)
-        # Turn on the chopper and wait a bit to measure the resistance
-        self._write_field("PWM_CHOP", 7)
+        old_phi_e_selection = self.fields.PHI_E_SELECTION.read()
+
+        # Temporarily disable biquad filters during measurement to prevent attenuation of the 1 kHz signal
+        for register in BIQUAD_FILTER_TARGETS.values():
+            self.disable_biquad(register)
+
+        self.fields.MODE_MOTION.write(MotionMode.stopped_mode)
+        self.fields.PHI_E_SELECTION.write(1) # external mode, so PHI_E won't change.
+        self.fields.PHI_E_EXT.write(0) # and, set this to be PHI_E = 0
+        # Start at some low voltage and see if we can read a current.
+        # Read VM once; physical motor voltage = (UD_EXT / 32767) * vm.
+        vm = self._read_vm()
+        test_U = round(32767.0 / vm)
+        # Gently pre-align the motor to angle 0 before the measurement. Without
+        # this, a motor displaced from angle 0 after normal printing snaps hard
+        # and rings at its natural frequency (~30-40 Hz); the oscillation may not
+        # decay within the 300 ms measurement dwell and biases the averaged
+        # current, leading to wrong R → wrong test2_U → wrong L.
+        pre_align_U = max(1, test_U // 4)
+        self.fields.UQ_UD_EXT.write(pre_align_U, 0)
+        self._reset_targets()
+        self.fields.MODE_MOTION.write(MotionMode.uq_ud_ext_mode)
+        self.fields.PWM_CHOP.write(7)
+        dwell(2.0)
+        self.fields.PWM_CHOP.write(0)
+        self.fields.MODE_MOTION.write(MotionMode.stopped_mode)
         dwell(0.1)
-        current = self.current_helper.get_live_current()
-        c, MAX_I, iux, iv, iwy = current
-        self._write_field("PWM_CHOP", 0)
-        logging.info("TMC 4671 '%s' initial I %s",
-                     self.stepper_name, str(current))
-        if max(abs(iux), abs(iwy)) < 1e-6:
+        self.fields.UQ_UD_EXT.write(test_U, 0)
+        self._reset_targets()
+        self.fields.MODE_MOTION.write(MotionMode.uq_ud_ext_mode)
+        # Turn on the chopper and wait a bit to measure the resistance
+        self.fields.PWM_CHOP.write(7)
+        dwell(0.3)
+        # Average current readings to filter noise and ripple
+        iux_first, iwy_first, c = self._average_currents(20, 0.005)
+        self.fields.PWM_CHOP.write(0)
+        logging.info("TMC 4671 '%s' initial averaged I: Ux=%0.4fA, Wy=%0.4fA", self.stepper_name, iux_first, iwy_first)
+        I1 = max(abs(iux_first), abs(iwy_first))
+        if I1 < 1e-6:
             if not self.allow_no_motor_current:
                 raise self.printer.command_error(
                     "TMC 4671 is seeing no motor current. Check wiring.")
             logging.warning(
-                "TMC 4671 '%s' saw no motor current; bypassing because "
+                "TMC 4671 '%s' saw no motor current; bypassing alignment because "
                 "allow_no_motor_current is set.", self.stepper_name)
-            test2_U = 100
-        else:
-            # Calculate a voltage that gives roughly half the current limit.
-            test2_U = round((c / 2.0) * test_U / max(abs(iux), abs(iwy)))
+            self.fields.PHI_E_SELECTION.write(old_phi_e_selection)
+            self.fields.MODE_MOTION.write(MotionMode.stopped_mode)
+            self._setup_filters()
+            return
+        # Ok, calculate a voltage that will give us about a third of the configured current limit
+        test2_U = round((c / 2.0) * test_U / I1)
         logging.info("TMC 4671 '%s' test U %g %g", self.stepper_name, test_U, test2_U)
-        # Switch back on, and this time motor should self-align smoothly.
-        self._write_field("UD_EXT", 0)
-        self._write_field("PWM_CHOP", 7)
+        # Switch back on, and this time motor should self-align
+        self.fields.UD_EXT.write(test2_U)
+        self.fields.PWM_CHOP.write(7)
+        dwell(0.5)
+        # Average current readings to filter mechanical ringing and noise
+        iux_second, iwy_second, _ = self._average_currents(20, 0.005)
+        logging.info("TMC 4671 '%s' alignment averaged I: Ux=%0.4fA, Wy=%0.4fA", self.stepper_name, iux_second, iwy_second)
+        I2 = max(abs(iux_second), abs(iwy_second))
 
-        # Smooth 1000ms ramp up to test2_U to pull belts taut without snapping.
-        ramp_steps = 50
-        ramp_time = 1.0
-        for i in range(1, ramp_steps + 1):
-            self._write_field("UD_EXT", round((i / float(ramp_steps)) * test2_U))
-            dwell(ramp_time / ramp_steps)
+        # Two-point differential measurement to exclude inverter dead-time
+        V1 = (test_U  / 32767.0) * vm
+        V2 = (test2_U / 32767.0) * vm
 
-        current = self.current_helper.get_live_current()
-        c, MAX_I, iux, iv, iwy = current
-        logging.info("TMC 4671 '%s' alignment I %s",
-                     self.stepper_name, str(current))
-        max_i = max(abs(iux), abs(iwy))
-        if max_i < 1e-6:
-            R = 0
+        delta_V = V2 - V1
+        delta_I = I2 - I1
+
+        if delta_I > 0.01:
+            R = delta_V / delta_I
+            self.dead_time_v = max(0.0, V2 - I2 * R)
+            logging.info("TMC 4671 '%s' differential calculation: R=%g Ω, V_dead=%g V",
+                         self.stepper_name, R, self.dead_time_v)
         else:
-            R = test2_U * self.voltage_scale / (self.vm_range * max_i)
-        logging.info("TMC 4671 '%s' est. motor R=%g", self.stepper_name, R)
-        # Give it some time to settle fully at the final voltage.
-        dwell(0.2)
+            R = V2 / I2
+            self.dead_time_v = 0.0
+            logging.warning("TMC 4671 '%s' differential current delta too small (%g A). "
+                            "Falling back to single-point R=%g Ω.",
+                            self.stepper_name, delta_I, R)
+        self.motor_r = R
+        logging.info("TMC 4671 '%s' est. motor R=%g Ω", self.stepper_name, R)
+
+        # Inductance Measurement Procedure
+        # Step 1: Magnetic Alignment (DC)
+        # Keep PHI_E_SELECTION=1 (external angle, fixed at PHI_E_EXT=0) here.  Switching to
+        # open-loop DDS mode (2) would expose the DC step to residual DDS velocity from a
+        # previous run: the chip ignores writes to OPENLOOP_VELOCITY_ACTUAL when
+        # ACCELERATION=0, so the DDS keeps spinning at the prior injection frequency.
+        # A fixed external angle is completely immune to that state.
+        self.fields.PWM_CHOP.write(0)
+        self.fields.OPENLOOP_VELOCITY_TARGET.write(0)
+        self.fields.OPENLOOP_VELOCITY_ACTUAL.write(0)  # Best-effort; may be ignored when ACCELERATION=0
+        self.fields.UQ_EXT.write(0)
+        self.fields.PWM_CHOP.write(7) # Re-enable the gate driver (crucial to apply AC voltage)
+
+        # Automated AC Voltage Calculation
+        I_target_A = self.current_helper.get_run_current() * \
+                     self.current_helper.impedance_current_fraction
+        V_req = (I_target_A * self.motor_r * 2.0) + 1.2
+        vm = self._read_vm()
+        # Per-phase voltage budget from helper (FOC mode-aware + pidout scaling)
+        v_max_phase = self._get_per_phase_voltage_budget()
+        if v_max_phase is None:
+            v_max_phase = vm
+
+        if V_req > v_max_phase:
+            ac_U = 32767
+        else:
+            ac_U = int(32767.0 * (V_req / v_max_phase))
+        ac_U = max(ac_U, 500)
+
+        # Apply the exact same voltage for both tests to calibrate out dead-time
+        self.fields.UD_EXT.write(ac_U)
+        dwell(0.75)  # 750 ms mechanical settling delay
+
+        # --- Measure True DC Current Magnitude AND Raw Averages ---
+        dc_raw_qd_pairs = []
+        for i in range(10):
+            dc_raw_qd_pairs.append(self.current_helper.get_qd_current())
+            dwell(0.001)
+
+        dc_mag_samples = []
+        id_dc_raw_samples = []
+        iq_dc_raw_samples = []
+        for iq, id in dc_raw_qd_pairs:
+            dc_mag_samples.append(math.sqrt(id**2 + iq**2))
+            id_dc_raw_samples.append(id)
+            iq_dc_raw_samples.append(iq)
+
+        I_DC_MAG = mean(dc_mag_samples)
+        I_DC_RAW_D = mean(id_dc_raw_samples)
+        I_DC_RAW_Q = mean(iq_dc_raw_samples)
+
+        # Step 2: High-Frequency AC Injection
+        # We inject a sine wave from the open-loop generator. This is high enough that the rotor stays
+        # completely stationary.
+        # The register value is an angle added to phi_e every cycle, angle units are 2^16 counts/revolution.
+        # However, it's also a Q16.16 fixed-point value, so use 2^32.
+        f_test = 1000
+        dds_value = int(f_test * (2**32) / self.pwmfreq)
+
+        self.fields.PHI_E_SELECTION.write(2)  # Open Loop (DDS) — only needed for AC injection
+        self.fields.OPENLOOP_ACCELERATION.write(dds_value)  # We want snap acceleration for this test
+        self.fields.OPENLOOP_VELOCITY_TARGET.write(dds_value)
+        dwell(1.0)  # 1.0 s electrical settling delay (increased from 200 ms to ensure stability)
+
+        # Step 3: Read Currents
+        # --- Measure True AC Current Magnitude AND Raw Averages ---
+        ac_raw_qd_pairs = []
+        t_start = time.time()
+        for i in range(100):
+            t0 = time.time()
+            qd = self.current_helper.get_qd_current()
+            t1 = time.time()
+            ac_raw_qd_pairs.append((qd, t0, t1))
+            dwell(0.001)
+
+        ac_mag_samples = []
+        id_ac_raw_samples = []
+        iq_ac_raw_samples = []
+        ac_samples_with_time = []
+        for qd, t0, t1 in ac_raw_qd_pairs:
+            iq, id = qd
+            mag = math.sqrt(id**2 + iq**2)
+            ac_mag_samples.append(mag)
+            id_ac_raw_samples.append(id)
+            iq_ac_raw_samples.append(iq)
+            t_mid = (t0 + t1) / 2.0 - t_start
+            ac_samples_with_time.append((mag, t_mid))
+
+        I_AC_MAG = mean(ac_mag_samples)
+        I_AC_RAW_D = mean(id_ac_raw_samples)
+        I_AC_RAW_Q = mean(iq_ac_raw_samples)
+
+        # Step 4: Cleanup and Re-alignment
+        self.fields.UQ_UD_EXT.write(0, 0)
+        self.fields.OPENLOOP_VELOCITY_TARGET.write(0)
+        self.fields.OPENLOOP_ACCELERATION.write(0)
+        self.fields.OPENLOOP_VELOCITY_ACTUAL.write(0)  # Stop DDS; ACTUAL does not follow TARGET when ACCELERATION=0
+
+        # CRITICAL: Since the motor was spun electrically, we MUST re-align and magnetically
+        # lock the rotor back to the electrical zero position (PHI_E_EXT = 0) before continuing,
+        # otherwise the subsequent encoder calibration will be misaligned, causing a runaway ("yeeting the toolhead").
+        self.fields.PHI_E_EXT.write(0)
+        self.fields.PHI_E_SELECTION.write(1)  # External angle mode
+        self.fields.UD_EXT.write(test2_U)
+        dwell(0.75)  # Let the rotor settle completely back to the aligned position
         # Now we should be mechanically aligned
+
         if offsets:
             # While we're here, set the offsets
-            self._write_field("HALL_PHI_E_OFFSET", -self._read_field("HALL_PHI_E")%65536)
-            self._write_field("ABN_DECODER_COUNT", 0)
-            self._write_field("ABN_DECODER_PHI_E_OFFSET", 0)
-        self._write_field("MODE_MOTION", MotionMode.stopped_mode)
-        # Give it some time to settle
-        dwell(0.1)
-        self._write_field("MODE_MOTION", MotionMode.torque_mode)
-        test_cur = limit_cur #// 2
-        old_cur = self._read_field("PID_%s_ACTUAL"%X)
-        dwell(0.1)
+            self.fields.HALL_PHI_E_OFFSET.write(-self.fields.HALL_PHI_E.read() % 65536)
+            self.fields.ABN_DECODER_COUNT.write(0)
+            self.fields.ABN_DECODER_PHI_E_OFFSET.write(0)
+        # Put motion config back how it was / safe stopped state
+        self.fields.UQ_UD_EXT.write(0, 0)
+        self._reset_targets()
+        self.fields.MODE_MOTION.write(MotionMode.stopped_mode)
+        self.fields.PHI_E_SELECTION.write(old_phi_e_selection)
+
+        # Re-enable the configured biquad filters
+        self._setup_filters()
+
+        # =================================================================
+        # Step 4: Hardware-Agnostic Impedance Math
+        # =================================================================
+
+        # Calculate the true voltage passing through the MOSFETs using the DC pulse
+        # V_true = I * R
+        V_true = I_DC_MAG * self.motor_r
+
+        omega = 2.0 * math.pi * f_test
+
+        if I_AC_MAG > 0 and V_true > 0:
+            # Calculate total AC Impedance
+            Z = V_true / I_AC_MAG
+
+            # Isolate the Inductive Reactance (Z^2 = R^2 + X_L^2)
+            Z_sq = Z**2
+            R_sq = self.motor_r**2
+
+            if Z_sq > R_sq:
+                self.motor_l = math.sqrt(Z_sq - R_sq) / omega
+            else:
+                self.motor_l = 0.0
+        else:
+            self.motor_l = 0.0
+
+        if I_AC_MAG > 0 and V_true > 0 and self.motor_l > 0.0:
+            I_ripple_fit, Ld_fit, Lq_fit, sal_fit = self._calculate_impedance_method_b(
+                ac_samples_with_time, I_AC_MAG, f_test, V_true, omega, self.motor_r
+            )
+            self.motor_ld = Ld_fit
+            self.motor_lq = Lq_fit
+            self.motor_saliency = sal_fit
+        else:
+            self.motor_ld = 0.0
+            self.motor_lq = 0.0
+            self.motor_saliency = 1.0
+
+        logging.info("TMC 4671 '%s' L=%g H (ac_U=%d, Vm=%.1f)",
+                     self.stepper_name, self.motor_l, ac_U, vm)
+        logging.info("TMC 4671 '%s' Method B startup: Ld=%g H, Lq=%g H, saliency=%g",
+                     self.stepper_name, self.motor_ld, self.motor_lq, self.motor_saliency)
+        logging.info("   -> DC: Mag=%.3f A (Raw ID=%.3f, IQ=%.3f)",
+                     I_DC_MAG, I_DC_RAW_D, I_DC_RAW_Q)
+        logging.info("   -> AC: Mag=%.3f A (Raw ID=%.3f, IQ=%.3f)",
+                     I_AC_MAG, I_AC_RAW_D, I_AC_RAW_Q)
+
+    # Tune PID via a setpoint change experiment
+    # See https://folk.ntnu.no/skoge/publications/2012/skogestad-improved-simc-pid/PIDbook-chapter5.pdf
+    def _tune_pid(self, X, Kc, derate, test_existing, print_time):
+        ch = self.current_helper
+        dwell = self.printer.lookup_object('toolhead').dwell
+        old_mode = self.fields.MODE_MOTION.read()
+        self.fields.MODE_MOTION.write(MotionMode.stopped_mode)
+        limit_cur = self.fields.PID_TORQUE_FLUX_LIMITS.read()
+        old_flux_offset = self.fields.PID_FLUX_OFFSET.read()
+        self._reset_targets()
+
+        # Switch to torque mode for the setpoint change experiment
+        self.fields.MODE_MOTION.write(MotionMode.torque_mode)
+        test_cur = limit_cur
+        dwell(0.2)
         if not test_existing:
             Kc0 = Kc
-            self._write_field("PID_%s_P"%X, self.pid_helpers["%s_P"%X].to_f(Kc0))
-            self._write_field("PID_%s_I"%X, self.pid_helpers["%s_I"%X].to_f(0.0))
+            getattr(self.fields, "PID_%s_P"%X).write(self.pid_helpers["%s_P"%X].to_f(Kc0))
+            getattr(self.fields, "PID_%s_I"%X).write(self.pid_helpers["%s_I"%X].to_f(0.0))
         else:
-            Kc0 = from_q4_12(self._read_field("PID_%s_P"%X))
+            Kc0 = from_q4_12(getattr(self.fields, "PID_%s_P"%X).read())
+
         # Do a setpoint change experiment
-        self._write_field("PID_%s_TARGET"%X, 0)
+        getattr(self.fields, "PID_%s_TARGET"%X).write(0)
         logging.info("test_cur = %d"%test_cur)
         n = 100
         c = self._dump_pid(n, X)
-        self._write_field("PID_%s_TARGET"%X, test_cur)
+        getattr(self.fields, "PID_%s_TARGET"%X).write(test_cur)
         c += self._dump_pid(n, X)
-        # Experiment over, switch off
-        self._write_field("PID_%s_TARGET"%X, 0)
-        # Put motion config back how it was
-        self._write_field("PID_TORQUE_TARGET", 0)
-        self._write_field("PID_VELOCITY_TARGET", 0)
-        self._write_field("PID_POSITION_TARGET", 0)
-        self._write_field("PID_POSITION_ACTUAL", 0)
-        self._write_field("MODE_MOTION", old_mode)
-        self._write_field("PID_FLUX_OFFSET", old_flux_offset)
-        self._write_field("PHI_E_SELECTION", old_phi_e_selection)
-        # Analysis and logging
-        #for r in c:
-        #    logging.info("%g,%s"%(float(r[0]-c[0][0])/1e9,','.join(map(str, r[1:]))))
+
+        # Experiment over, switch off target and restore motion settings
+        getattr(self.fields, "PID_%s_TARGET"%X).write(0)
+        self._reset_targets()
+        self.fields.MODE_MOTION.write(old_mode)
+        self.fields.PID_FLUX_OFFSET.write(old_flux_offset)
+
+        # Analysis and logging of setpoint change experiment results
         # At this point we can determine system model
         y0 = sum(float(a[1]) for a in c[0:n])/float(n)
         yinf = sum(float(a[1]) for a in c[3*n//2:2*n])/float(2*n - 3*n//2) - y0
@@ -2056,7 +2234,6 @@ class TMC4671:
             yp, tp = ypt, tpt
         yp -= y0
         # It is better to overestimate tp than under.
-        #tp -= float(c[n][0] + c[n+1][0])/2.0
         tp -= c[n][0]
         tp *= 1e-9 # it was in nanoseconds, we want seconds
         D = (yp - yinf) / yinf
@@ -2073,28 +2250,17 @@ class TMC4671:
         Kc *= 2.0
         Ki = 2.0*Kc/(taui*self.pwmfreq)
         logging.info("TMC 4671 %s %s PID coefficients Kc=%g, Ti=%g (Ki=%g)"%(self.name, X, Kc, taui, Ki))
-        if not test_existing:
-            self._write_field("PID_%s_P"%X, self.pid_helpers["%s_P"%X].to_f(Kc))
-            self._write_field("PID_%s_I"%X, self.pid_helpers["%s_I"%X].to_f(Ki))
-            # Store results for SAVE_CONFIG
-            cfgname = "tmc4671 %s" % (self.name,)
-            configfile = self.printer.lookup_object('configfile')
-            configfile.set(cfgname, 'foc_PID_FLUX_P', "%.3f" % (Kc,))
-            configfile.set(cfgname, 'foc_PID_FLUX_I', "%.3f" % (Ki,))
-            configfile.set(cfgname, 'foc_PID_TORQUE_P', "%.3f" % (Kc,))
-            configfile.set(cfgname, 'foc_PID_TORQUE_I', "%.3f" % (Ki,))
         return Kc, Ki
 
     def _dump_pid(self, n, X):
         f = "PID_%s_ACTUAL"%X
         c = [(0,0)]*(n)
+        dwell = self.printer.lookup_object('toolhead').dwell
         for i in range(n):
-            cur = self._read_field(f)
+            cur = getattr(self.fields, f).read()
             c[i]=(monotonic_ns(), cur,)
+            dwell(0.005)
         return c
-
-    def get_spi_oid(self):
-        return getattr(self.mcu_tmc.tmc_spi.spi, 'oid', None)
 
     def _init_registers(self, print_time=None):
         with self.mutex:
@@ -2103,7 +2269,9 @@ class TMC4671:
             ping = self.mcu_tmc.get_register("CHIPINFO_SI_TYPE")
             if ping != 0x34363731:
                 if ping == 0:
-                    logging.warning("TMC 4671 not identified (returned 0). Continuing in simulator bypass mode.")
+                    logging.warning(
+                        "TMC 4671 not identified (returned 0). Continuing in simulator bypass mode."
+                    )
                 else:
                     raise self.printer.command_error(
                         "TMC 4671 not identified, identification register returned %x" % (ping,))
@@ -2117,11 +2285,10 @@ class TMC4671:
                                               print_time)
             self.mcu_tmc.set_register_once("STATUS_FLAGS", 0)
             # Set torque and current in 4671 to zero
-            self._write_field("PID_FLUX_TARGET", 0)
-            self._write_field("PID_TORQUE_TARGET", 0)
-            self._write_field("PID_VELOCITY_TARGET", 0)
-            self._write_field("PID_POSITION_TARGET", 0)
-            self._write_field("PWM_CHOP", 7)
+            self.fields.PID_TORQUE_FLUX_TARGET.write(0, 0)
+            self.fields.PID_VELOCITY_TARGET.write(0)
+            self.fields.PID_POSITION_TARGET.write(0)
+            self.fields.PWM_CHOP.write(7)
             # Send registers, 6100 first if configured then 4671
             if self.fields6100 is not None:
                 for reg_name in list(self.fields6100.registers.keys()):
@@ -2132,18 +2299,19 @@ class TMC4671:
                     continue
                 val = self.fields.registers[reg_name] # Val may change during loop
                 self.mcu_tmc.set_register(reg_name, val, print_time)
-            # Pause to let the MCU command queue drain after the bulk
-            # register dump.  Without this, dual-driver setups overflow
-            # the scheduler's 1ms timing budget.
+            # Drain MCU command queue after bulk register init on dual-driver boards
             reactor = self.printer.get_reactor()
             reactor.pause(reactor.monotonic() + 0.100)
             self._calibrate_adc(print_time)
-            # Another drain pause after ADC calibration
             reactor.pause(reactor.monotonic() + 0.100)
             self._setup_filters()
 
     def _setup_filter(self, register: str, biquad_filter: BiquadFilter) -> None:
         enabled = int(biquad_filter.freq > 0)
+        if not enabled:
+            self.disable_biquad(register)
+            return
+
         params = None
 
         logging.info(
@@ -2155,7 +2323,7 @@ class TMC4671:
 
         freq_s = self.pwmfreq
         if register == "CONFIG_BIQUAD_X_ENABLE":
-            freq_s = self.pwmfreq/(self._read_field("MODE_PID_SMPL")+1.0)
+            freq_s = self.pwmfreq/(self.fields.MODE_PID_SMPL.read()+1.0)
 
         if biquad_filter.type == "lpf":
             params = biquad_lpf(freq_s, biquad_filter.freq, biquad_filter.slope)
@@ -2167,19 +2335,298 @@ class TMC4671:
         if enabled and params is not None:
             self.enable_biquad(register, *biquad_tmc(*params))
 
-        self._write_field(register, enabled)
 
     def _setup_filters(self) -> None:
         for target, biquad_filter in self.biquad_filters.items():
             register = BIQUAD_FILTER_TARGETS[target]
             self._setup_filter(register, biquad_filter)
 
+    # ------------------------------------------------------------------
+    # Kinematics helpers: torque, acceleration, and SCV limits
+    # ------------------------------------------------------------------
+
+    def get_available_torque(self) -> float:
+        """Return the maximum available steady-state torque (N·m).
+
+        Uses the configured ``run_current`` from :class:`CurrentHelper` and
+        the resolved ``motor_kt``.  This is the torque that can be *sustained*
+        by the PI controller stack without clipping at ``PID_TORQUE_FLUX_LIMITS``.
+
+        :returns: torque in newton-metres (N·m)
+        """
+        run_i = self.current_helper.get_run_current()
+        if run_i <= 0 or self.motor_kt <= 0:
+            return 0.0
+        # TMC4671 run_current is peak phase current; Kt in profiles is typically
+        # defined relative to RMS current. Scale by 1/sqrt(2) for physical torque.
+        i_rms = run_i / math.sqrt(2.0)
+        return i_rms * self.motor_kt
+
+    def get_available_acceleration(self, linear: bool = False) -> float:
+        """Return the maximum sustainable acceleration (rad/s² or m/s²).
+
+        Computes ``available_torque / total_inertia`` using the same
+        ``run_current`` basis as :meth:`get_available_torque`.
+
+        If *linear* is ``True``, converts angular acceleration to linear
+        acceleration via the effective pitch.  The effective pitch is derived
+        from ``rotation_distance`` divided by any gear ratio, matching how
+        ``jload`` is computed in :meth:`~TMC4671.__init__`.
+
+        :param linear: if True, return m/s²; otherwise rad/s².
+        :returns: acceleration value
+        """
+        torque = self.get_available_torque()
+        if torque <= 0 or self.jmotor + self.jload <= 0:
+            return 0.0
+
+        accel_rad = torque / (self.jmotor + self.jload)
+
+        if not linear:
+            return accel_rad
+
+        # Convert angular acceleration (rad/s²) to linear (mm/s²)
+        rot_dist = self._get_rotation_distance_mm()
+        if rot_dist <= 0:
+            return None
+        return accel_rad * rot_dist / (2.0 * math.pi)
+
+    def get_scv_limits(self, junction_deviation_mm: float = 0.001,
+                           max_tracking_error_mm: float = 0.05) -> dict:
+            """Return Square Corner Velocity limits (Torque and Error boundaries).
+
+            Two limits are returned:
+
+            * **torque** — the absolute SCV physical ceiling before the motor
+              saturates its q-axis current (stalls/clips). Calculated using available
+              torque, system inertia, and a standard kinematic junction deviation.
+
+            * **tracking_error** — the SCV quality ceiling. The maximum cornering 
+              speed before the closed-loop following error exceeds the specified 
+              tolerance (e.g., 0.05mm), causing visible print artifacts.
+
+            Both limits are in m/s (linear).
+
+            :param junction_deviation_mm: Kinematic tolerance (default 1 micron).
+            :param max_tracking_error_mm: Acceptable physical deviation (default 50 microns).
+            :returns: dict with keys ``torque`` and ``tracking_error`` (in m/s).
+            """
+            # Calculate maximum available linear acceleration
+            torque = self.get_available_torque()
+            if torque <= 0 or (self.jmotor + self.jload) <= 0:
+                return {'torque': None, 'tracking_error': None}
+
+            accel_rad = torque / (self.jmotor + self.jload)
+            rot_dist = self._get_rotation_distance_mm()
+            pitch_m = rot_dist / 1000.0 if rot_dist > 0 else 0.0
+            
+            accel_linear = accel_rad * pitch_m / (2.0 * math.pi) if pitch_m > 0 else accel_rad
+
+            # --- 1. Torque Limit (Physical Ceiling) ---
+            # SCV² = d × a_max / (√2 − 1)
+            jd_m = junction_deviation_mm / 1000.0
+            scv_sq = jd_m * accel_linear / (math.sqrt(2.0) - 1.0)
+            torque_limit = math.sqrt(max(scv_sq, 0.0))
+
+            # --- 2. Tracking Error Limit (Quality Ceiling) ---
+            # Assuming position loop bandwidth is ~1/4 of velocity bandwidth 
+            # (standard cascaded tuning stability rule of thumb).
+            if self.position_bandwidth <= 0:
+                error_limit = None
+            else:
+                bw_p = self.position_bandwidth
+                wp = 2.0 * math.pi * bw_p  # Position loop stiffness in rad/s
+                
+                # SCV = (Error * wp) / √2
+                error_m = max_tracking_error_mm / 1000.0
+                error_limit = (error_m * wp) / math.sqrt(2.0)
+
+            return {
+                'torque': torque_limit,
+                'tracking_error': error_limit,
+            }
+
+    def _get_rotation_distance_mm(self) -> float:
+        """Return effective rotation distance in mm (with gear ratio applied).
+
+        Tries :meth:`Stepper.get_rotation_distance` first, then falls back
+        to ``rotation_distance / gear_ratio`` from the configfile.
+        """
+        rotation_dist = 0.0
+
+        # Try the stepper method first (standard Kalico/Klipper API)
+        if self.stepper is not None:
+            try:
+                rotation_dist, _steps_per_rev = self.stepper.get_rotation_distance()
+            except Exception:
+                pass
+
+        # Fallback to configfile gear_ratio and rotation_distance
+        if rotation_dist <= 0 and hasattr(self, 'stepper_name'):
+            try:
+                gr_pairs = self.printer.lookup_object('configfile').getsection(
+                    self.stepper_name).getlists(
+                    'gear_ratio', (), seps=(':', ','), count=2, parser=float)
+                effective_gear_ratio = 1.0
+                for n, d in gr_pairs:
+                    effective_gear_ratio *= n / d
+
+                rotation_dist = self.printer.lookup_object('configfile').getsection(
+                    self.stepper_name).getfloat('rotation_distance', 0.0) / effective_gear_ratio
+            except Exception:
+                pass
+
+        return rotation_dist
+
+    def _get_per_phase_voltage_budget(self) -> Optional[float]:
+        """Return the effective per-phase voltage budget (V).
+
+        Reads V_bus from the chip, applies the ``pidout_uq_ud_limits``
+        scaling (32768 = V_bus), then converts to the d-q per-axis limit
+        appropriate for the active FOC mode:
+
+        - **FOC3** (3-phase, SVPWM): per-axis budget = V_bus_scaled × √3 / 2
+        - **FOC2** (2-phase stepper): per-axis budget = V_bus_scaled
+
+        :returns: per-phase voltage budget in volts, or ``None`` if V_bus
+                  is unavailable.
+        """
+        try:
+            vm = self._read_vm()
+            if vm <= 0:
+                return None
+
+            # pidout_uq_ud_limits scales the voltage: 32768 = V_bus
+            pidout_limits = self.fields.PIDOUT_UQ_UD_LIMITS.read()
+            if pidout_limits <= 0:
+                pidout_limits = 32768
+            v_scaled = vm * pidout_limits / 32768.0
+
+            # Per-axis limit depends on FOC mode
+            if self.fields.MOTOR_TYPE.read() == 3:
+                # FOC3 (3-phase, SVPWM): per-axis voltage = V_bus × √3 / 2
+                return v_scaled * math.sqrt(3.0) / 2.0
+            else:
+                # FOC2 (2-phase stepper): per-axis voltage = V_bus
+                return v_scaled
+        except Exception:
+            return None
+
+    def get_limiting_velocity(self, target_accel: float = 0.0) -> Optional[float]:
+        """Return the maximum linear velocity (mm/s) before voltage saturation.
+
+        Uses the simplified linear approximation from
+        ``docs/limiting-velocity.md`` with ``I_d = 0`` and an optional
+        acceleration term. The per-phase voltage budget is computed by
+        :meth:`_get_per_phase_voltage_budget`, which applies the
+        ``pidout_uq_ud_limits`` scaling and uses the correct FOC mode:
+
+        - **FOC3** (3-phase, SVPWM): per-axis budget = V_bus_scaled × √3 / 4
+        - **FOC2** (2-phase stepper): per-axis budget = V_bus_scaled / 2
+
+        .. math::
+
+            \\omega_{max} \\approx \\frac{\\sqrt{V_{phase}^2 -
+            (R_s I_q)^2} - \\alpha L_q I_q}{K_e}
+
+        Motor ``K_t`` (Nm/A) equals ``K_e`` (V·s/mech-radian) in SI, so
+        ``V / K_t`` already yields **mechanical** rad/s — no pole-pairs
+        conversion is needed.
+
+        :param target_accel: mechanical acceleration rad/s² (default 0 = steady state).
+        :returns: limiting velocity in mm/s, or ``None`` if insufficient data.
+        """
+        try:
+            run_i = self.current_helper.get_run_current()
+            if run_i <= 0 or self.motor_r <= 0 or self.motor_kt <= 0:
+                return None
+
+            # Per-phase voltage budget from helper (FOC mode-aware + pidout scaling)
+            v_budget = self._get_per_phase_voltage_budget()
+            if v_budget is None:
+                return None
+
+            # Simplified steady-state formula (steady-state: alpha=0)
+            # v_budget is the d-q per-axis voltage limit for the active FOC mode.
+            # Kt ≈ Ke in SI (Nm/A ≡ V·s/mech-rad), so V/K_t = ω_mech.
+            v_backemf_sq = v_budget * v_budget - self.motor_r * self.motor_r
+
+            if v_backemf_sq <= 0:
+                # Bus voltage too low to overcome resistive drop
+                return 0.0
+
+            # ω_mech = √(V_backemf²) / K_t  (V/K_t → mech rad/s, NOT elec)
+            omega_m = math.sqrt(v_backemf_sq) / self.motor_kt
+
+            # Apply acceleration term if non-zero target
+            if target_accel > 0 and hasattr(self, 'motor_lq'):
+                accel_term = target_accel * self.motor_lq * run_i
+                omega_m = (math.sqrt(v_backemf_sq) - accel_term) / self.motor_kt
+                if omega_m <= 0:
+                    return 0.0
+
+            # Convert mechanical rad/s to linear mm/s:
+            # v = ω_mech × (rotation_distance / 2π)
+            rot_dist = self._get_rotation_distance_mm()
+            if rot_dist <= 0:
+                return None
+
+            return omega_m * rot_dist / (2.0 * math.pi)
+
+        except Exception:
+            return None
+
+    def get_corner_velocity(self) -> Optional[float]:
+        """Return the corner velocity — the transition speed where acceleration
+        starts to degrade due to back-EMF.
+
+        This is the steady-state velocity at which the back-EMF (with the motor
+        at zero current) alone consumes the full per-phase voltage budget.
+        Beyond this point there is no voltage headroom for torque-producing
+        current, so acceleration inevitably drops.
+
+        Uses :meth:`_get_per_phase_voltage_budget` for the per-axis voltage
+        limit (FOC mode-aware + ``pidout_uq_ud_limits`` scaling) with
+        ``I_d = 0`` and ``I_q = 0``.
+
+        .. math::
+
+            \\omega_{corner} \\approx \\frac{V_{phase}}{K_e}
+
+        Motor ``K_t`` (Nm/A) equals ``K_e`` (V·s/mech-radian) in SI, so
+        ``V / K_t`` yields **mechanical** rad/s — no pole-pairs conversion
+        is needed.
+
+        :returns: corner velocity in mm/s, or ``None`` if insufficient data.
+        """
+        try:
+            # Per-phase voltage budget from helper (FOC mode-aware + pidout scaling)
+            v_budget = self._get_per_phase_voltage_budget()
+            if v_budget is None:
+                return None
+
+            # v_budget is the d-q per-axis voltage limit (back-EMF at I_q=0).
+            v_per_phase = v_budget
+
+            # ω_mech = V_phase / K_t  (V/K_t → mech rad/s)
+            omega_corner = v_per_phase / self.motor_kt
+
+            # Convert mechanical rad/s to linear mm/s
+            rot_dist = self._get_rotation_distance_mm()
+            if rot_dist <= 0:
+                return None
+
+            return omega_corner * rot_dist / (2.0 * math.pi)
+
+        except Exception:
+            return None
+
     def get_status(self, eventtime=None):
         if not self.init_done:
             return {}
-        # Lean: no SPI on the status poll path. run_current is cached;
-        # live phase currents and monitor regs are available via DUMP_TMC.
-        res = {'run_current': self.current_helper.get_run_current()}
+        # run_current is cached; phase currents come from error_helper's
+        # periodic timer callback (_query_status) which may safely do SPI reads
+        res = {'run_current': self.current_helper.run_current}
         res.update(self.monitor_data)
         res.update(self.error_helper.get_status(eventtime))
         return res
@@ -2190,68 +2637,125 @@ class TMC4671:
         print_time = self.printer.lookup_object('toolhead').get_last_move_time()
         self._init_registers(print_time)
 
-    cmd_TMC_TUNE_MOTION_PID_help = "Tune the current and torque PID coefficients"
+    cmd_TMC_TUNE_MOTION_PID_help = "Tune velocity and position PID coefficients"
     def cmd_TMC_TUNE_MOTION_PID(self, gcmd):
-        l_v = gcmd.get_float('LAMBDA_V', 100)
-        l_p = gcmd.get_float('LAMBDA_P', 400)
+        v_bw = gcmd.get_float('VELOCITY_BANDWIDTH', self.velocity_bandwidth,
+                              above=0.)
+        p_bw = gcmd.get_float('POSITION_BANDWIDTH', self.position_bandwidth,
+                              above=0.)
+        l_v = gcmd.get_float('LAMBDA_V', None)
+        l_p = gcmd.get_float('LAMBDA_P', None)
         I_h = gcmd.get_float('HOLDING_CURRENT', None)
         T_h = gcmd.get_float('HOLDING_TORQUE', None)
         Kt = gcmd.get_float('KT', None)
-        if Kt is None:
-            if (I_h is None or T_h is None):
-                gcmd.respond_info("Must supply KT or both HOLDING_TORQUE and HOLDING_CURRENT.")
-                return
+        if Kt is None and I_h is not None and T_h is not None:
             Kt = T_h / I_h
-        Kadc = self.current_helper.current_scale * 1e-3
-        NPP = self._read_field("N_POLE_PAIRS")
-        rotation_distance, _ = self.stepper.get_rotation_distance()
-        t_d = 1.
 
-        k_v = Kadc / (Kt * math.pi)
-        t_iv = 2.*l_v + t_d
-        p_v = t_iv / (k_v * (l_v + t_d) ** 2)
-        i_v = 1. / t_iv
+        if Kt is not None:
+            l_v = l_v if l_v is not None else 100.0
+            l_p = l_p if l_p is not None else 400.0
+            p_v, i_v, p_p, i_p, k_v, k_p = self._tune_motion_pid(Kt, l_v, l_p)
+            vel_filter_freq = round(3.0 * self.pwmfreq / l_v)
+            vel_filter = BiquadFilter(
+                type='lpf', freq=vel_filter_freq,
+                slope=self.biquad_filters['velocity'].slope)
+            self.biquad_filters['velocity'] = vel_filter
+            self._setup_filter(BIQUAD_FILTER_TARGETS['velocity'], vel_filter)
+            self.fields.PID_VELOCITY_P.write(
+                self.pid_helpers["VELOCITY_P"].to_f(p_v))
+            self.fields.PID_VELOCITY_I.write(
+                self.pid_helpers["VELOCITY_I"].to_f(i_v))
+            self.fields.PID_POSITION_P.write(
+                self.pid_helpers["POSITION_P"].to_f(p_p))
+            self.fields.PID_POSITION_I.write(
+                self.pid_helpers["POSITION_I"].to_f(i_p))
+            cfgname = "tmc4671 %s" % (self.name,)
+            configfile = self.printer.lookup_object('configfile')
+            configfile.set(cfgname, 'foc_PID_VELOCITY_P', "%.3f" % (p_v,))
+            configfile.set(cfgname, 'foc_PID_VELOCITY_I', "%.3f" % (i_v,))
+            configfile.set(cfgname, 'foc_PID_POSITION_P', "%.3f" % (p_p,))
+            configfile.set(cfgname, 'foc_PID_POSITION_I', "%.3f" % (i_p,))
+            bf = self.biquad_filters['velocity']
+            configfile.set(cfgname, 'biquad_velocity_filter', bf.type)
+            configfile.set(cfgname, 'biquad_velocity_frequency',
+                           "%.6g" % (bf.freq,))
+            configfile.set(cfgname, 'biquad_velocity_slope',
+                           "%.6g" % (bf.slope,))
+            msg = (
+                "Motion PID %s (SIMC/lambda).\n"
+                "k_v=%.5f  k_p=%.5f  KT=%.5f\n"
+                "Velocity P=%.5f  I=%.5f\n"
+                "Position  P=%.5f  I=%.5f\n"
+                "Velocity biquad LPF set to %d Hz\n"
+                "SAVE_CONFIG will write these values and restart."
+                % (self.name, k_v, k_p, Kt, p_v, i_v, p_p, i_p, vel_filter_freq)
+            )
+        else:
+            p_v, i_v, p_p, i_p = self._apply_motion_pid(v_bw, p_bw)
+            msg = (
+                "Motion PID %s (bandwidth).\n"
+                "Velocity bandwidth=%.1f Hz  Position bandwidth=%.1f Hz\n"
+                "Velocity P=%.5f  I=%.5f\n"
+                "Position  P=%.5f  I=%.5f\n"
+                "Velocity biquad LPF set to %d Hz\n"
+                "SAVE_CONFIG will write these values and restart."
+                % (self.name, v_bw, p_bw, p_v, i_v, p_p, i_p, round(v_bw))
+            )
 
-        k_p = NPP / (256. * 50.)
-        t_ip = 2.*l_p + t_d
-        p_p = t_ip / (k_p * (l_p + t_d) ** 2)
-        i_p = 1. / t_ip
-
-        self._write_field("PID_VELOCITY_P", self.pid_helpers["VELOCITY_P"].to_f(p_v))
-        self._write_field("PID_VELOCITY_I", self.pid_helpers["VELOCITY_I"].to_f(i_v))
-        self._write_field("PID_POSITION_P", self.pid_helpers["POSITION_P"].to_f(p_p))
-        self._write_field("PID_POSITION_I", self.pid_helpers["POSITION_I"].to_f(i_p))
-        # Store results for SAVE_CONFIG
-        cfgname = "tmc4671 %s" % (self.name,)
-        configfile = self.printer.lookup_object('configfile')
-        configfile.set(cfgname, 'foc_PID_VELOCITY_P', "%.3f" % (p_v,))
-        configfile.set(cfgname, 'foc_PID_VELOCITY_I', "%.3f" % (i_v,))
-        configfile.set(cfgname, 'foc_PID_POSITION_P', "%.3f" % (p_p,))
-        configfile.set(cfgname, 'foc_PID_POSITION_I', "%.3f" % (i_p,))
-
-        gcmd.respond_info(
-            "PID %s parameters calculated.\n"
-            "k_v=%.5f k_p=%.5f\n KT=%.5f\n"
-            "p_v=%.5f i_v=%.5f p_p=%.5f i_p=%.5f\n"
-            "The SAVE_CONFIG command will update the printer config file\n"
-            "with these parameters and restart the printer.\n"
-            "Suggested torque and velocity filter frequency: %d\n"
-            % (self.name, k_v, k_p, Kt, p_v, i_v, p_p, i_p, 3.0*self.pwmfreq / l_v))
+        gcmd.respond_info(msg)
 
     cmd_TMC_TUNE_PID_help = "Tune the current and torque PID coefficients"
     def cmd_TMC_TUNE_PID(self, gcmd):
         test_existing = gcmd.get_int('CHECK', 0)
         derate = gcmd.get_float('DERATE', 1.6)
-        logging.info("TMC_TUNE_PID %s", self.name)
+        simc_flag = gcmd.get_int('SIMC', 0)
+        current_bandwidth = gcmd.get_float('CURRENT_BANDWIDTH',
+                                            self.current_bandwidth)
+        flux_bandwidth = gcmd.get_float('FLUX_BANDWIDTH', self.flux_bandwidth)
+        torque_bandwidth = gcmd.get_float('TORQUE_BANDWIDTH',
+                                           self.torque_bandwidth)
+        logging.info("TMC_TUNE_PID %s (SIMC=%d, flux_bw=%.1f, torque_bw=%.1f)",
+                     self.name, simc_flag, flux_bandwidth, torque_bandwidth)
         print_time = self.printer.lookup_object('toolhead').get_last_move_time()
         with self.mutex:
-            P, I = self._tune_flux_pid(test_existing, derate, print_time)
-            self._write_field("PID_TORQUE_P", self.pid_helpers["TORQUE_P"].to_f(P))
-            self._write_field("PID_TORQUE_I", self.pid_helpers["TORQUE_I"].to_f(I))
+            if simc_flag:
+                P_flux, I_flux = self._tune_flux_pid(test_existing, derate,
+                                                     print_time)
+                P_torque, I_torque = self._tune_torque_pid(test_existing,
+                                                           derate, print_time)
+                self.fields.PID_FLUX_P.write(
+                    self.pid_helpers["FLUX_P"].to_f(P_flux))
+                self.fields.PID_FLUX_I.write(
+                    self.pid_helpers["FLUX_I"].to_f(I_flux))
+                self.fields.PID_TORQUE_P.write(
+                    self.pid_helpers["TORQUE_P"].to_f(P_torque))
+                self.fields.PID_TORQUE_I.write(
+                    self.pid_helpers["TORQUE_I"].to_f(I_torque))
+                cfgname = "tmc4671 %s" % (self.name,)
+                configfile = self.printer.lookup_object('configfile')
+                configfile.set(cfgname, 'foc_PID_FLUX_P', "%.3f" % (P_flux,))
+                configfile.set(cfgname, 'foc_PID_FLUX_I', "%.3f" % (I_flux,))
+                configfile.set(cfgname, 'foc_PID_TORQUE_P',
+                               "%.3f" % (P_torque,))
+                configfile.set(cfgname, 'foc_PID_TORQUE_I',
+                               "%.3f" % (I_torque,))
+            else:
+                P_flux, I_flux, P_torque, I_torque = \
+                    self._apply_current_pid(flux_bandwidth, torque_bandwidth)
+
+        biquad_msg = ""
+        if not simc_flag:
+            biquad_msg = (
+                "\n  Flux biquad LPF: %d Hz"
+                "\n  Torque biquad LPF: %d Hz"
+                % (round(flux_bandwidth), round(torque_bandwidth)))
         gcmd.respond_info(
-            "PID %s parameters: Kc=%.2f Ki=%.3f\n"
+            "PID %s parameters:%s\n"
+            "  Flux:   Kc=%.4f Ki=%.4f\n"
+            "  Torque: Kc=%.4f Ki=%.4f\n"
             "The SAVE_CONFIG command will update the printer config file\n"
-            "with these parameters and restart the printer." % (self.name, P, I))
+            "with these parameters and restart the printer."
+            % (self.name, biquad_msg, P_flux, I_flux, P_torque, I_torque))
 
     cmd_TMC_DEBUG_MOVE_help = "Test TMC motion mode (motor must be free to move)"
     def cmd_TMC_DEBUG_MOVE(self, gcmd):
@@ -2275,27 +2779,26 @@ class TMC4671:
 
     def _debug_pid_motion(self, velocity, mode, target_reg, print_time):
         with self.mutex:
-            #self._write_field("PWM_CHOP", 7)
-            old_mode = self._read_field("MODE_MOTION")
-            self._write_field("PID_POSITION_ACTUAL", 0)
+            #self.fields.PWM_CHOP.write(7)
+            old_mode = self.fields.MODE_MOTION.read()
+            self.fields.PID_POSITION_ACTUAL.write(0)
             self.printer.lookup_object('toolhead').dwell(0.2)
             # Clear all the status flags for later reference
             self.mcu_tmc.set_register_once(reg, 0, print_time)
-            limit_cur = self._read_field("PID_TORQUE_FLUX_LIMITS")
-            self._write_field("PID_FLUX_TARGET", 0)
-            self._write_field("PID_TORQUE_TARGET", 0)
-            self._write_field(target_reg, 0)
-            self._write_field("MODE_MOTION", mode)
+            limit_cur = self.fields.PID_TORQUE_FLUX_LIMITS.read()
+            self.fields.PID_TORQUE_FLUX_TARGET.write(0, 0)
+            getattr(self.fields, target_reg).write(0)
+            self.fields.MODE_MOTION.write(mode)
             n2 = 20
             if mode == MotionMode.stopped_mode:
                 v = [velocity * i // (2*n2) for i in range(n2,2*n2)] + [velocity for i in range(n2*2)]
             else:
                 v = [velocity for i in range(n2,2*n2)] + [velocity for i in range(n2*2)]
             n = 500
-            c = self._dump_motion(n, f=lambda x : self._write_field(target_reg, x), v=v)
-            self._write_field("MODE_MOTION", old_mode)
-            self._write_field(target_reg, 0)
-            #self._write_field("PWM_CHOP", 0)
+            c = self._dump_motion(n, f=lambda x : getattr(self.fields, target_reg).write(x), v=v)
+            self.fields.MODE_MOTION.write(old_mode)
+            getattr(self.fields, target_reg).write(0)
+            #self.fields.PWM_CHOP.write(0)
         for i in range(n):
             logging.info(",".join(map(str, c[i])))
 
@@ -2309,61 +2812,61 @@ class TMC4671:
             if f is not None and i%n2 == 0:
                 f(v[i//n2])
             c[i]=(monotonic_ns()/1e9,
-                  self._read_field("PID_POSITION_ACTUAL"),
-                  self._read_field("PID_VELOCITY_ACTUAL"),
-                  self._read_field("PID_ERROR_PID_VELOCITY_ERROR"),
-                  self._read_field("INTERIM_PIDIN_TARGET_TORQUE"),
-                  self._read_field("PID_TORQUE_ACTUAL"),
-                  self._read_field("PID_ERROR_PID_TORQUE_ERROR"),
-                  self._read_field("PID_ERROR_PID_TORQUE_ERROR_SUM"),
-                  self._read_field("INTERIM_PIDIN_TARGET_FLUX"),
-                  self._read_field("PID_FLUX_ACTUAL"),
-                  self._read_field("PID_ERROR_PID_FLUX_ERROR"),
-                  self._read_field("PID_ERROR_PID_FLUX_ERROR_SUM"),
+                  self.fields.PID_POSITION_ACTUAL.read(),
+                  self.fields.PID_VELOCITY_ACTUAL.read(),
+                  self.fields.PID_ERROR_PID_VELOCITY_ERROR.read(),
+                  self.fields.INTERIM_PIDIN_TARGET_TORQUE.read(),
+                  self.fields.PID_TORQUE_ACTUAL.read(),
+                  self.fields.PID_ERROR_PID_TORQUE_ERROR.read(),
+                  self.fields.PID_ERROR_PID_TORQUE_ERROR_SUM.read(),
+                  self.fields.INTERIM_PIDIN_TARGET_FLUX.read(),
+                  self.fields.PID_FLUX_ACTUAL.read(),
+                  self.fields.PID_ERROR_PID_FLUX_ERROR.read(),
+                  self.fields.PID_ERROR_PID_FLUX_ERROR_SUM.read(),
                   ":::",
-                  self._read_field("ADC_I0_RAW"),
-                  self._read_field("ADC_I1_RAW"),
-                  self._read_field("ADC_IUX"),
-                  self._read_field("INTERIM_PWM_UX"),
-                  self._read_field("ADC_IV"),
-                  self._read_field("INTERIM_PWM_UV"),
-                  self._read_field("ADC_IWY"),
-                  self._read_field("INTERIM_PWM_WY"),
+                  self.fields.ADC_I0_RAW.read(),
+                  self.fields.ADC_I1_RAW.read(),
+                  self.fields.ADC_IUX.read(),
+                  self.fields.INTERIM_PWM_UX.read(),
+                  self.fields.ADC_IV.read(),
+                  self.fields.INTERIM_PWM_UV.read(),
+                  self.fields.ADC_IWY.read(),
+                  self.fields.INTERIM_PWM_WY.read(),
                   ":::",
-                  self._read_field("ABN_DECODER_PHI_M")%65536,
-                  self._read_field("ABN_DECODER_PHI_E")%65536,
-                  self._read_field("HALL_PHI_M")%65536,
-                  self._read_field("HALL_PHI_E")%65536,
-                  self._read_field("PHI_E")%65536,
-                  (self._read_field("PHI_E")-self._read_field("HALL_PHI_E")) % 65536,
-                  (self._read_field("PHI_E")-self._read_field("ABN_DECODER_PHI_E")) % 65536,
+                  self.fields.ABN_DECODER_PHI_M.read()%65536,
+                  self.fields.ABN_DECODER_PHI_E.read()%65536,
+                  self.fields.HALL_PHI_M.read()%65536,
+                  self.fields.HALL_PHI_E.read()%65536,
+                  self.fields.PHI_E.read()%65536,
+                  (self.fields.PHI_E.read()-self.fields.HALL_PHI_E.read()) % 65536,
+                  (self.fields.PHI_E.read()-self.fields.ABN_DECODER_PHI_E.read()) % 65536,
                   )
             self.printer.lookup_object('toolhead').dwell(15./n)
         return c
 
     def _debug_openloop_velocity_motion(self, velocity, print_time):
         with self.mutex:
-            self._write_field("PWM_CHOP", 7)
-            self._write_field("MODE_MOTION", MotionMode.uq_ud_ext_mode)
-            limit_cur = self._read_field("PID_TORQUE_FLUX_LIMITS")
-            self._write_field("UD_EXT", limit_cur)
-            self._write_field("UQ_EXT", 0)
-            old_phi_e_sel = self._read_field("PHI_E_SELECTION")
-            self._write_field("PHI_E_SELECTION", 2)
-            phi_e = self._read_field("PHI_E")
+            self.fields.PWM_CHOP.write(7)
+            self.fields.MODE_MOTION.write(MotionMode.uq_ud_ext_mode)
+            limit_cur = self.fields.PID_TORQUE_FLUX_LIMITS.read()
+            self.fields.UQ_UD_EXT.write(limit_cur, 0)
+            old_phi_e_sel = self.fields.PHI_E_SELECTION.read()
+            self.fields.PHI_E_SELECTION.write(2)
+            phi_e = self.fields.PHI_E.read()
             # Clear all the status flags for later reference
             self.mcu_tmc.set_register_once(reg, 0, print_time)
             # might not stick, so write with a one-shot
             n = 500
-            self._write_field("OPENLOOP_VELOCITY_TARGET", velocity)
-            self._write_field("OPENLOOP_ACCELERATION", 1000)
+            self.fields.OPENLOOP_VELOCITY_TARGET.write(velocity)
+            self.fields.OPENLOOP_ACCELERATION.write(1000)
             c = self._dump_motion(n)
-            self._write_field("OPENLOOP_VELOCITY_TARGET", 0)
-            self._write_field("OPENLOOP_ACCELERATION", 0)
+            self.fields.OPENLOOP_VELOCITY_TARGET.write(0)
+            self.fields.OPENLOOP_ACCELERATION.write(0)
+            self.fields.UQ_UD_EXT.write(0, 0)
             self.printer.lookup_object('toolhead').dwell(0.2)
-            self._write_field("MODE_MOTION", MotionMode.stopped_mode)
-            self._write_field("PHI_E_SELECTION", old_phi_e_sel)
-            self._write_field("PWM_CHOP", 0)
+            self.fields.MODE_MOTION.write(MotionMode.stopped_mode)
+            self.fields.PHI_E_SELECTION.write(old_phi_e_sel)
+            self.fields.PWM_CHOP.write(0)
             for i in range(n):
                 logging.info(",".join(map(str, c[i])))
 
@@ -2464,12 +2967,15 @@ class TMC4671:
     cmd_SET_TMC_CURRENT_help = "Set the current of a TMC driver"
     def cmd_SET_TMC_CURRENT(self, gcmd):
         ch = self.current_helper
-        prev_cur, max_cur = ch.get_current()
+        # Use cached run_current to avoid live SPI reads (get_current() triggers
+        # spi_transfer which may fail in certain reactor contexts)
+        prev_cur = ch.run_current
+        max_cur = MAX_CURRENT
         run_current = gcmd.get_float('CURRENT', None, minval=0., maxval=max_cur)
         if run_current is not None:
             with self.mutex:
                 reg_val = ch.set_current(run_current)
-                prev_cur, max_cur = ch.get_current()
+                prev_cur = ch.run_current
                 print_time = self.printer.lookup_object('toolhead').get_last_move_time()
                 self.mcu_tmc.set_register("PID_TORQUE_FLUX_LIMITS", reg_val, print_time)
         gcmd.respond_info("Run Current: %0.2fA" % (prev_cur,))
@@ -2492,7 +2998,7 @@ class TMC4671:
                 % (filter_type, ", ".join(BIQUAD_FILTER_TYPES))
             )
 
-        freq = gcmd.get_int(
+        freq = gcmd.get_float(
             "FREQUENCY", minval=0, maxval=4 * TMC_FREQUENCY, default=current_filter.freq,
         )
         slope = gcmd.get_float("SLOPE", above=0.0, default=current_filter.slope)
@@ -2514,6 +3020,627 @@ class TMC4671:
             f"Configured {biquad_target} biquad filter: filter={filter_type}, "
             f"freq={freq}, slope={slope}, enabled={enabled}"
         )
+
+    cmd_TMC_DEBUG_VOLTAGE_help = "Measure and report VM and FOC voltages (Ud, Uq)"
+    def cmd_TMC_DEBUG_VOLTAGE(self, gcmd):
+        vm = self._read_vm()
+        
+        # Read FOC voltages (target)
+        reg_val = self.mcu_tmc.get_register("INTERIM_FOC_UQ_UD")
+        ud_raw = reg_val & 0xFFFF
+        uq_raw = (reg_val >> 16) & 0xFFFF
+        ud = ud_raw if ud_raw < 32768 else ud_raw - 65536
+        uq = uq_raw if uq_raw < 32768 else uq_raw - 65536
+        
+        # Read FOC voltages (limited)
+        reg_lim_val = self.mcu_tmc.get_register("INTERIM_FOC_UQ_UD_LIMITED")
+        ud_lim_raw = reg_lim_val & 0xFFFF
+        uq_lim_raw = (reg_lim_val >> 16) & 0xFFFF
+        ud_lim = ud_lim_raw if ud_lim_raw < 32768 else ud_lim_raw - 65536
+        uq_lim = uq_lim_raw if uq_lim_raw < 32768 else uq_lim_raw - 65536
+
+        # Read external target voltages
+        reg_ext_val = self.mcu_tmc.get_register("UQ_UD_EXT")
+        ud_ext_raw = reg_ext_val & 0xFFFF
+        uq_ext_raw = (reg_ext_val >> 16) & 0xFFFF
+        ud_ext = ud_ext_raw if ud_ext_raw < 32768 else ud_ext_raw - 65536
+        uq_ext = uq_ext_raw if uq_ext_raw < 32768 else uq_ext_raw - 65536
+
+        # Read brake chopper limits
+        low_raw = self.fields.ADC_VM_LIMIT_LOW.read()
+        high_raw = self.fields.ADC_VM_LIMIT_HIGH.read()
+        low_v = self._convert_vm(low_raw)
+        high_v = self._convert_vm(high_raw)
+
+        # Convert to Volts
+        # 32768 in raw units corresponds to full VM supply voltage
+        vm_ref = max(vm, 0.001)  # Avoid division by zero
+        vd = (ud / 32768.0) * vm_ref
+        vq = (uq / 32768.0) * vm_ref
+        vd_lim = (ud_lim / 32768.0) * vm_ref
+        vq_lim = (uq_lim / 32768.0) * vm_ref
+        vd_ext = (ud_ext / 32768.0) * vm_ref
+        vq_ext = (uq_ext / 32768.0) * vm_ref
+
+        gcmd.respond_info(
+            f"TMC 4671 '{self.name}' Voltage Debug Report:\n"
+            f"  Supply Voltage (VM): {vm:.3f} V\n"
+            f"  FOC Target:          Ud={ud:6d} ({vd:.3f} V) | Uq={uq:6d} ({vq:.3f} V)\n"
+            f"  FOC Limited:         Ud={ud_lim:6d} ({vd_lim:.3f} V) | Uq={uq_lim:6d} ({vq_lim:.3f} V)\n"
+            f"  External Target:     Ud={ud_ext:6d} ({vd_ext:.3f} V) | Uq={uq_ext:6d} ({vq_ext:.3f} V)\n"
+            f"  Brake Chopper:       Low={low_v:.3f} V | High={high_v:.3f} V"
+        )
+
+    cmd_TMC_DEBUG_CURRENT_help = "Measure and report FOC and phase currents"
+    def cmd_TMC_DEBUG_CURRENT(self, gcmd):
+        ch = self.current_helper
+        
+        # Read configured limits and status
+        run_current = ch.run_current
+        homing_current = ch.homing_current
+        limit_raw = self.fields.PID_TORQUE_FLUX_LIMITS.read()
+        limit_a = ch.convert_adc_current(limit_raw)
+        
+        # Read raw phase currents (ADC)
+        iux = ch.convert_adc_current(self.fields.ADC_IUX.read())
+        iv = ch.convert_adc_current(self.fields.ADC_IV.read())
+        iwy = ch.convert_adc_current(self.fields.ADC_IWY.read())
+        
+        # Read FOC Target Currents (d/q axis)
+        flux_target = ch.convert_adc_current(self.fields.PID_FLUX_TARGET.read())
+        torque_target = ch.convert_adc_current(self.fields.PID_TORQUE_TARGET.read())
+        
+        # Read FOC Actual Currents (d/q axis)
+        flux_actual = ch.convert_adc_current(self.fields.PID_FLUX_ACTUAL.read())
+        torque_actual = ch.convert_adc_current(self.fields.PID_TORQUE_ACTUAL.read())
+        
+        # Read FOC Interim Currents
+        id_foc = ch.convert_adc_current(self.fields.INTERIM_FOC_ID.read())
+        iq_foc = ch.convert_adc_current(self.fields.INTERIM_FOC_IQ.read())
+
+        gcmd.respond_info(
+            f"TMC 4671 '{self.name}' Current Debug Report:\n"
+            f"  Run Current Limit:    {run_current:.3f} A\n"
+            f"  Homing Current Limit: {homing_current:.3f} A\n"
+            f"  Active Current Limit:  {limit_a:.3f} A (raw: {limit_raw:d})\n"
+            f"  Phase Currents:\n"
+            f"    I_ux (Phase U/X):   {iux: .3f} A\n"
+            f"    I_v  (Phase V):     {iv: .3f} A\n"
+            f"    I_wy (Phase W/Y):   {iwy: .3f} A\n"
+            f"  FOC Target Currents:\n"
+            f"    Id (Flux Target):   {flux_target: .3f} A\n"
+            f"    Iq (Torque Target): {torque_target: .3f} A\n"
+            f"  FOC Actual Currents:\n"
+            f"    Id (Flux Actual):   {flux_actual: .3f} A\n"
+            f"    Iq (Torque Actual): {torque_actual: .3f} A\n"
+            f"  FOC Interim (ID/IQ):\n"
+            f"    Id (Interim Flux):  {id_foc: .3f} A\n"
+            f"    Iq (Interim Torque): {iq_foc: .3f} A"
+        )
+
+    cmd_TMC_DEBUG_MOTOR_help = "Report estimated motor parameters (resistance and inductance)"
+    def cmd_TMC_DEBUG_MOTOR(self, gcmd):
+        res_str = f"{self.motor_r:.4f} Ohms" if self.motor_r != 0.0 else "Not yet calibrated"
+        ind_str = f"{self.motor_l:.6f} H ({self.motor_l * 1000.0:.3f} mH)" if self.motor_l != 0.0 else "Not yet calibrated"
+        ld_str = f"{self.motor_ld:.6f} H ({self.motor_ld * 1000.0:.3f} mH)" if self.motor_ld != 0.0 else "Not yet calibrated / measured"
+        lq_str = f"{self.motor_lq:.6f} H ({self.motor_lq * 1000.0:.3f} mH)" if self.motor_lq != 0.0 else "Not yet calibrated / measured"
+        sal_str = f"{self.motor_saliency:.4f}" if self.motor_saliency != 1.0 else "Not yet calibrated / measured"
+
+        def _biquad_str(target):
+            bf = self.biquad_filters[target]
+            if bf.freq == 0:
+                return "disabled"
+            return f"{bf.type.upper()} {bf.freq:g} Hz (slope={bf.slope:.4f})"
+
+        gcmd.respond_info(
+            f"TMC 4671 '{self.name}' Motor Debug Report:\n"
+            f"  Estimated Resistance (motor_r): {res_str}\n"
+            f"  Estimated Inductance (motor_l): {ind_str}\n"
+            f"  Estimated Ld Inductance (motor_ld): {ld_str}\n"
+            f"  Estimated Lq Inductance (motor_lq): {lq_str}\n"
+            f"  Saliency Ratio (motor_saliency): {sal_str}\n"
+            f"  Current Loop Filters:\n"
+            f"    Flux:   {_biquad_str('flux')}\n"
+            f"    Torque: {_biquad_str('torque')}"
+        )
+
+    cmd_TMC_DEBUG_TUNING_help = (
+        "Report what PID tuning helpers would compute without applying changes"
+    )
+    def cmd_TMC_DEBUG_TUNING(self, gcmd):
+        current_bandwidth = gcmd.get_float('CURRENT_BANDWIDTH', 1200.0)
+        l_v = gcmd.get_float('LAMBDA_V', 100.0)
+        l_p = gcmd.get_float('LAMBDA_P', 400.0)
+        v_bw = gcmd.get_float('VELOCITY_BANDWIDTH', 450.0, above=0.)
+        p_bw = gcmd.get_float('POSITION_BANDWIDTH', 100.0, above=0.)
+        I_h = gcmd.get_float('HOLDING_CURRENT', None)
+        T_h = gcmd.get_float('HOLDING_TORQUE', None)
+        Kt = gcmd.get_float('KT', None)
+        r_override = gcmd.get_float('R', None, minval=0.0)
+        l_override = gcmd.get_float('L', None, minval=0.0)
+        if Kt is None and I_h is not None and T_h is not None:
+            Kt = T_h / I_h
+
+        eff_r = r_override if r_override is not None else self.motor_r
+        eff_l = l_override if l_override is not None else self.motor_l
+        eff_ld = l_override if l_override is not None else (
+            self.motor_ld if self.motor_ld != 0.0 else self.motor_l)
+        eff_lq = l_override if l_override is not None else (
+            self.motor_lq if self.motor_lq != 0.0 else self.motor_l)
+
+        lines = ["TMC 4671 '%s' Tuning Debug Report" % self.name]
+
+        # Motor parameters
+        if eff_r == 0.0 or eff_l == 0.0:
+            lines.append(
+                "Motor parameters: not yet calibrated (startup alignment pending)"
+            )
+        else:
+            r_src = " (override)" if r_override is not None else ""
+            l_src = " (override)" if l_override is not None else ""
+            lines.append(
+                "Motor parameters: R=%.4f Ω%s  L=%.6f H (%.3f mH)%s"
+                "  Ld=%.6f H (%.3f mH)  Lq=%.6f H (%.3f mH)"
+                % (eff_r, r_src, eff_l, eff_l * 1000.0, l_src,
+                   eff_ld, eff_ld * 1000.0, eff_lq, eff_lq * 1000.0)
+            )
+
+        # --- Current PID ---
+        lines.append("")
+        lines.append(
+            "--- Current PID (bandwidth method, CURRENT_BANDWIDTH=%.1f Hz) ---"
+            % current_bandwidth
+        )
+        if eff_r == 0.0 or eff_l == 0.0:
+            lines.append("  Cannot compute: motor parameters not yet calibrated")
+        else:
+            P_flux_new, I_flux_new = self._tune_current_pid(
+                current_bandwidth, motor_r=eff_r, motor_l=eff_ld
+            )
+            P_torq_new, I_torq_new = self._tune_current_pid(
+                current_bandwidth, motor_r=eff_r, motor_l=eff_lq
+            )
+            P_flux_cur = self.pid_helpers["FLUX_P"].from_f(
+                self.fields.PID_FLUX_P.read()
+            )
+            I_flux_cur = self.pid_helpers["FLUX_I"].from_f(
+                self.fields.PID_FLUX_I.read()
+            )
+            P_torq_cur = self.pid_helpers["TORQUE_P"].from_f(
+                self.fields.PID_TORQUE_P.read()
+            )
+            I_torq_cur = self.pid_helpers["TORQUE_I"].from_f(
+                self.fields.PID_TORQUE_I.read()
+            )
+            lines.append(
+                "  Computed:  Flux   P=%.4f  I=%.4f" % (P_flux_new, I_flux_new)
+            )
+            lines.append(
+                "             Torque P=%.4f  I=%.4f" % (P_torq_new, I_torq_new)
+            )
+            lines.append(
+                "  Active:    Flux   P=%.4f  I=%.4f" % (P_flux_cur, I_flux_cur)
+            )
+            lines.append(
+                "             Torque P=%.4f  I=%.4f" % (P_torq_cur, I_torq_cur)
+            )
+
+        # --- Motion PID ---
+        lines.append("")
+        lines.append(
+            "--- Motion PID (LAMBDA_V=%.1f  LAMBDA_P=%.1f) ---" % (l_v, l_p)
+        )
+        if Kt is None:
+            lines.append(
+                "  Supply KT or both HOLDING_CURRENT and HOLDING_TORQUE to compute"
+            )
+        else:
+            lines.append("  KT=%.5f Nm/A" % Kt)
+            p_v_new, i_v_new, p_p_new, i_p_new, k_v, k_p = self._tune_motion_pid(
+                Kt, l_v, l_p
+            )
+            p_v_cur = self.pid_helpers["VELOCITY_P"].from_f(
+                self.fields.PID_VELOCITY_P.read()
+            )
+            i_v_cur = self.pid_helpers["VELOCITY_I"].from_f(
+                self.fields.PID_VELOCITY_I.read()
+            )
+            p_p_cur = self.pid_helpers["POSITION_P"].from_f(
+                self.fields.PID_POSITION_P.read()
+            )
+            i_p_cur = self.pid_helpers["POSITION_I"].from_f(
+                self.fields.PID_POSITION_I.read()
+            )
+            lines.append(
+                "  Computed:  Velocity P=%.5f  I=%.5f" % (p_v_new, i_v_new)
+            )
+            lines.append(
+                "             Position  P=%.5f  I=%.5f" % (p_p_new, i_p_new)
+            )
+            lines.append(
+                "  Active:    Velocity P=%.5f  I=%.5f" % (p_v_cur, i_v_cur)
+            )
+            lines.append(
+                "             Position  P=%.5f  I=%.5f" % (p_p_cur, i_p_cur)
+            )
+            lines.append(
+                "  Suggested filter frequency: %d Hz"
+                % round(3.0 * self.pwmfreq / l_v)
+            )
+
+        lines.append("")
+        lines.append(
+            "--- Motion PID (bandwidth, VELOCITY_BANDWIDTH=%.1f Hz"
+            "  POSITION_BANDWIDTH=%.1f Hz) ---" % (v_bw, p_bw)
+        )
+        p_v_bw, i_v_bw = self._calc_velocity_pid(v_bw)
+        p_p_bw = self._calc_position_pid(p_bw)
+        p_v_cur = self.pid_helpers["VELOCITY_P"].from_f(
+            self.fields.PID_VELOCITY_P.read()
+        )
+        i_v_cur = self.pid_helpers["VELOCITY_I"].from_f(
+            self.fields.PID_VELOCITY_I.read()
+        )
+        p_p_cur = self.pid_helpers["POSITION_P"].from_f(
+            self.fields.PID_POSITION_P.read()
+        )
+        i_p_cur = self.pid_helpers["POSITION_I"].from_f(
+            self.fields.PID_POSITION_I.read()
+        )
+        lines.append(
+            "  Computed:  Velocity P=%.5f  I=%.5f" % (p_v_bw, i_v_bw)
+        )
+        lines.append(
+            "             Position  P=%.5f  I=0.00000" % (p_p_bw,)
+        )
+        lines.append(
+            "  Active:    Velocity P=%.5f  I=%.5f" % (p_v_cur, i_v_cur)
+        )
+        lines.append(
+            "             Position  P=%.5f  I=%.5f" % (p_p_cur, i_p_cur)
+        )
+
+
+        # --- Kinematics & Motion Limits ---
+        lines.append("")
+        lines.append("--- Kinematics & Motion Limits ---")
+
+        torq = self.get_available_torque()
+        accel_rad = self.get_available_acceleration()
+        accel_lin = self.get_available_acceleration(True)
+        
+
+        if torq > 0:
+            lines.append(
+                f"  Max available torque: {torq:.4f} N·m "
+                f"(I_peak={self.current_helper.get_run_current():.2f}A, "
+                f"I_RMS={self.current_helper.get_run_current()/math.sqrt(2):.2f}A, "
+                f"Kt={self.motor_kt:.4f})"
+            )
+            
+            if accel_lin is not None:
+                # accel_lin is already in mm/s²; report it with a note that this is the ideal torque limit
+                lines.append(
+                    f"  Max sustainable acceleration (ideal): {accel_lin:.1f} mm/s² "
+                    f"(J_motor={self.jmotor:.2e}, J_load={self.jload:.2e})"
+                )
+            else:
+                lines.append("  Max sustainable acceleration: N/A (stepper pitch unknown)")
+
+            # Voltage-limited maximum velocity (steady-state, alpha=0)
+            lv = self.get_limiting_velocity()
+            if lv is not None:
+                lines.append(
+                    f"  Voltage-limited max velocity (steady-state): {lv:.1f} mm/s"
+                )
+            else:
+                lines.append(
+                    "  Voltage-limited max velocity: N/A (insufficient data)"
+                )
+            for r in [0.1, 0.2, 0.3, 0.4, 0.5]:
+                lvp = self.get_limiting_velocity(target_accel=r*accel_rad)
+                accel_linp = r*accel_lin
+                if lvp is not None and lvp > 0.0:
+                    lines.append(
+                        f"  Voltage-limited max velocity ({accel_linp:.1f} mm/s²): {lvp:.1f} mm/s"
+                    )
+
+            # Corner velocity — where back-EMF alone starts consuming the voltage budget
+            cv = self.get_corner_velocity()
+            if cv is not None:
+                lines.append(
+                    f"  Corner velocity (back-EMF limit): {cv:.1f} mm/s"
+                )
+            else:
+                lines.append(
+                    "  Corner velocity: N/A (insufficient data)"
+                )
+        else:
+            lines.append("  Kinematics data unavailable (motor not calibrated or current zero)")
+
+        # Calculate and report SCV limits
+        junction_deviation_mm=0.002
+        max_tracking_error_mm=0.025
+        scv_limits = self.get_scv_limits(junction_deviation_mm, max_tracking_error_mm)
+        lines.append(f"  SCV torque limit: {1000*scv_limits['torque']:.3f} mm/s (junction deviation {junction_deviation_mm:.3f} mm)")
+        lines.append(f"  SCV tracking error limit: {1000*scv_limits['tracking_error']:.3f} mm/s (BW_p={self.position_bandwidth:.1f} Hz, max tracking error {max_tracking_error_mm:.3f} mm)")
+
+        gcmd.respond_info("\n".join(lines))
+
+    def _calculate_ac_injection_voltage(self, target_current=None):
+        if target_current is None:
+            target_current = self.current_helper.run_current * 0.25
+        V_req = (target_current * self.motor_r * 2.0) + 1.2
+
+        # Per-phase voltage budget from helper (FOC mode-aware + pidout scaling)
+        v_max_phase = self._get_per_phase_voltage_budget()
+        if v_max_phase is None:
+            v_max_phase = self._read_vm()
+            if v_max_phase is None:
+                v_max_phase = 0.0
+
+        if V_req > v_max_phase:
+            ac_U = 32767
+        else:
+            ac_U = int(32767.0 * (V_req / v_max_phase))
+        ac_U = max(ac_U, 500)
+        v_applied = ac_U * v_max_phase / 32767.0
+        v_ac = max(0.01, v_applied - self.dead_time_v)
+        return ac_U, v_applied, v_ac
+
+    def _measure_impedance_dc_baseline(self, dwell, n_dc_samples=100):
+        # Helper function for variance
+        def calculate_variance(data):
+            if len(data) < 2:
+                return 0.0
+            mu = sum(data) / len(data)
+            return sum((x - mu) ** 2 for x in data) / (len(data) - 1)
+
+        # Allow mechanical/electrical settling for DC alignment
+        dwell(0.5)
+        
+        # Phase 1: Pure register acquisition pass (minimized latency inside loop)
+        reg_vals = []
+        for _ in range(n_dc_samples):
+            reg_vals.append(self.mcu_tmc.get_register("PID_TORQUE_FLUX_ACTUAL"))
+            dwell(0.001)
+
+        # Phase 2: Post-processing DSP mathematical calculation pass
+        dc_mags = []
+        convert_adc = self.current_helper.convert_adc_current
+        for reg_val in reg_vals:
+            flux_raw = reg_val & 0xffff
+            if flux_raw >= 32768:
+                flux_raw -= 65536
+            torque_raw = (reg_val >> 16) & 0xffff
+            if torque_raw >= 32768:
+                torque_raw -= 65536
+            
+            id = convert_adc(flux_raw)
+            iq = convert_adc(torque_raw)
+            dc_mags.append(math.sqrt(id**2 + iq**2))
+            
+        I_dc_avg = sum(dc_mags) / len(dc_mags) if dc_mags else 0.0
+        var_noise = calculate_variance(dc_mags)
+        return I_dc_avg, var_noise
+
+    def _acquire_impedance_ac_samples(self, f_inject, n_samples, ac_U, dwell):
+        # Configure and Start High-Frequency AC Injection
+        dds_value = int(f_inject * (2**32) / self.pwmfreq)
+        self.fields.OPENLOOP_ACCELERATION.write(dds_value)
+        self.fields.OPENLOOP_VELOCITY_TARGET.write(dds_value)
+        
+        # Allow electrical settling for the rotating field
+        dwell(0.5)
+        
+        # Phase 1: Stochastic real-time physical acquisition pass
+        raw_samples = []
+        t_start = time.time()
+        for _ in range(n_samples):
+            t0 = time.time()
+            reg_val = self.mcu_tmc.get_register("PID_TORQUE_FLUX_ACTUAL")
+            t1 = time.time()
+            raw_samples.append((reg_val, t0, t1))
+            dwell(0.001)  # Jitter allows equivalent time sampling
+            
+        # Phase 2: Post-processing DSP mathematical calculation pass
+        ac_samples = []
+        convert_adc = self.current_helper.convert_adc_current
+        for reg_val, t0, t1 in raw_samples:
+            flux_raw = reg_val & 0xffff
+            if flux_raw >= 32768:
+                flux_raw -= 65536
+            torque_raw = (reg_val >> 16) & 0xffff
+            if torque_raw >= 32768:
+                torque_raw -= 65536
+            
+            id = convert_adc(flux_raw)
+            iq = convert_adc(torque_raw)
+            
+            mag = math.sqrt(id**2 + iq**2)
+            t_mid = (t0 + t1) / 2.0 - t_start
+            ac_samples.append((mag, t_mid))
+            
+        return ac_samples
+
+    def _calculate_axis_inductances(self, I_avg, I_ripple, V_ac_eff, omega_inject, motor_r):
+        I_max = I_avg + I_ripple
+        I_min = max(1e-6, I_avg - I_ripple)
+        Ld = math.sqrt(max(0.0, (V_ac_eff / I_max)**2 - motor_r**2)) / omega_inject
+        Lq = math.sqrt(max(0.0, (V_ac_eff / I_min)**2 - motor_r**2)) / omega_inject
+        saliency = Lq / Ld if Ld > 1e-9 else 1.0
+        return Ld, Lq, saliency
+
+    def _calculate_impedance_method_a(self, ac_mags, var_noise, I_avg, V_ac_eff, omega_inject, motor_r):
+        def calculate_variance(data):
+            if len(data) < 2:
+                return 0.0
+            mu = sum(data) / len(data)
+            return sum((x - mu) ** 2 for x in data) / (len(data) - 1)
+        
+        var_total = calculate_variance(ac_mags)
+        var_ripple = max(0.0, var_total - var_noise)
+        I_ripple_stdev = math.sqrt(2.0 * var_ripple)
+        Ld, Lq, saliency = self._calculate_axis_inductances(
+            I_avg, I_ripple_stdev, V_ac_eff, omega_inject, motor_r
+        )
+        return I_ripple_stdev, Ld, Lq, saliency
+
+    def _calculate_impedance_method_b(self, ac_samples, I_avg, f_inject, V_ac_eff, omega_inject, motor_r):
+        ac_mags = [mag for mag, _ in ac_samples]
+        y_vals = [mag - I_avg for mag in ac_mags]
+        omega_ripple = 4.0 * math.pi * f_inject
+        
+        S_cc = sum(math.cos(omega_ripple * t)**2 for _, t in ac_samples)
+        S_ss = sum(math.sin(omega_ripple * t)**2 for _, t in ac_samples)
+        S_cs = sum(math.cos(omega_ripple * t) * math.sin(omega_ripple * t) for _, t in ac_samples)
+        S_yc = sum(y * math.cos(omega_ripple * t) for y, (_, t) in zip(y_vals, ac_samples))
+        S_ys = sum(y * math.sin(omega_ripple * t) for y, (_, t) in zip(y_vals, ac_samples))
+        
+        det = S_cc * S_ss - S_cs**2
+        if det > 1e-12:
+            A_fit = (S_yc * S_ss - S_ys * S_cs) / det
+            B_fit = (S_ys * S_cc - S_yc * S_cs) / det
+        else:
+            A_fit, B_fit = 0.0, 0.0
+        I_ripple_fit = math.sqrt(A_fit**2 + B_fit**2)
+        Ld, Lq, saliency = self._calculate_axis_inductances(
+            I_avg, I_ripple_fit, V_ac_eff, omega_inject, motor_r
+        )
+        return I_ripple_fit, Ld, Lq, saliency
+
+    cmd_TMC_MEASURE_IMPEDANCE_help = (
+        "Measure motor d/q axis inductances (Ld, Lq) and saliency ratio"
+    )
+    def cmd_TMC_MEASURE_IMPEDANCE(self, gcmd):
+        f_inject = gcmd.get_float('F_INJECT', 2317.0, minval=1.0)
+        n_samples = gcmd.get_int('N_SAMPLES', 500, minval=10)
+        
+        toolhead = self.printer.lookup_object('toolhead')
+        enable_line = self.stepper_enable.lookup_enable(self.stepper_name)
+        
+        with self.mutex:
+            print_time = toolhead.get_last_move_time()
+            dwell = toolhead.dwell
+            old_phi_e_selection = self.fields.PHI_E_SELECTION.read()
+            old_mode_motion = self.fields.MODE_MOTION.read()
+            
+            # Enable motor hardware & gate driver (vital to allow current flow)
+            if self.fields6100 is not None:
+                self.mcu_tmc6100.set_register("GCONF",
+                                              self.fields6100.set_field("disable", 0),
+                                              print_time)
+            enable_line.motor_enable(print_time)
+            
+            # 2. Disable biquads to prevent attenuation
+            for register in BIQUAD_FILTER_TARGETS.values():
+                self.disable_biquad(register)
+                
+            try:
+                if not self.motor_r or self.motor_r < 1e-3:
+                    self._align_and_measure(False, print_time)
+                    for register in BIQUAD_FILTER_TARGETS.values():
+                        self.disable_biquad(register)
+
+                # 3. Calculate safe AC Voltage Amplitude (V_ac)
+                ac_U, v_applied, v_ac = self._calculate_ac_injection_voltage()
+                
+                # 4. Configure TMC4671 for DC Static Bias (Rotor Alignment & Noise Calibration)
+                # Use PHI_E_SELECTION=1 (external angle locked at PHI_E_EXT=0) rather than
+                # open-loop DDS mode.  The DDS updates OPENLOOP_VELOCITY_ACTUAL every PWM
+                # cycle and ignores host writes when ACCELERATION=0, so OPENLOOP_PHI keeps
+                # spinning at the injection frequency from a previous call.  A fixed external
+                # angle is completely immune to that state.
+                self.fields.PWM_CHOP.write(7)
+                self.fields.PHI_E_SELECTION.write(1)
+                self.fields.PHI_E_EXT.write(0)
+                self.fields.UQ_EXT.write(0)
+                self.fields.UD_EXT.write(ac_U)
+                self.fields.MODE_MOTION.write(MotionMode.uq_ud_ext_mode)
+                
+                # Sample baseline DC/Noise currents
+                I_dc_avg, var_noise = self._measure_impedance_dc_baseline(dwell, 100)
+
+                # 5. Switch to open-loop DDS mode for AC injection
+                self.fields.OPENLOOP_VELOCITY_TARGET.write(0)
+                self.fields.OPENLOOP_ACCELERATION.write(0)
+                self.fields.OPENLOOP_VELOCITY_ACTUAL.write(0)
+                self.fields.PHI_E_SELECTION.write(2)
+
+                # 6. Configure and Start High-Frequency AC Injection
+                # 7. Stochastic AC/Saliency Polling Loop
+                ac_samples = self._acquire_impedance_ac_samples(f_inject, n_samples, ac_U, dwell)
+                
+                # 7. Disable injection immediately
+                self.fields.UD_EXT.write(0)
+                self.fields.MODE_MOTION.write(MotionMode.stopped_mode)
+                
+                # =================================================================
+                # 8. DSP & Extraction Algorithms
+                # =================================================================
+                ac_mags = [mag for mag, _ in ac_samples]
+                I_avg = sum(ac_mags) / len(ac_mags)
+                omega_inject = 2.0 * math.pi * f_inject
+                # Derive effective AC voltage from the DC baseline measurement at the same
+                # ac_U amplitude (V = I*R at DC, pure resistive), mirroring the startup path.
+                # This avoids the circular dependency on the previously stored self.motor_l.
+                V_ac_eff = I_dc_avg * self.motor_r
+                if I_avg > 1e-6 and V_ac_eff > 1e-6:
+                    Z_sq = (V_ac_eff / I_avg) ** 2
+                    R_sq = self.motor_r ** 2
+                    if Z_sq > R_sq:
+                        self.motor_l = math.sqrt(Z_sq - R_sq) / omega_inject
+                
+                # --- Method A ---
+                I_ripple_stdev, Ld_stdev, Lq_stdev, sal_stdev = self._calculate_impedance_method_a(
+                    ac_mags, var_noise, I_avg, V_ac_eff, omega_inject, self.motor_r
+                )
+                
+                # --- Method B ---
+                I_ripple_fit, Ld_fit, Lq_fit, sal_fit = self._calculate_impedance_method_b(
+                    ac_samples, I_avg, f_inject, V_ac_eff, omega_inject, self.motor_r
+                )
+                self.motor_ld = Ld_fit
+                self.motor_lq = Lq_fit
+                self.motor_saliency = sal_fit
+                
+                # Report Results
+                lines = [
+                    f"TMC4671 '{self.name}' Robust Saliency Measurement Results:",
+                    f"  R (measured): {self.motor_r:.4f} Ohm",
+                    f"  L_avg (baseline): {self.motor_l * 1000.0:.3f} mH",
+                    f"  V_ac (nominal applied): {v_ac:.4f} V (ac_U={ac_U}, V_applied={v_applied:.4f}V, V_dead={self.dead_time_v:.4f}V)",
+                    f"  V_ac_effective (calibrated): {V_ac_eff:.4f} V",
+                    f"  DC Bias Current: {I_dc_avg:.4f} A",
+                    f"  DC Background Noise (stdev): {math.sqrt(var_noise):.4f} A",
+                    f"  AC Average Current: {I_avg:.4f} A",
+                    "",
+                    "  [Method A] Noise-Calibrated Standard Deviation:",
+                    f"    I_ripple: {I_ripple_stdev * 1000.0:.2f} mA",
+                    f"    Extracted Ld: {Ld_stdev * 1000.0:.3f} mH",
+                    f"    Extracted Lq: {Lq_stdev * 1000.0:.3f} mH",
+                    f"    Saliency Ratio (Lq/Ld): {sal_stdev:.3f}",
+                    "",
+                    "  [Method B] Least-Squares Sine Fit (Targeted Lomb-Scargle) (Recommended):",
+                    f"    I_ripple: {I_ripple_fit * 1000.0:.2f} mA",
+                    f"    Extracted Ld: {Ld_fit * 1000.0:.3f} mH",
+                    f"    Extracted Lq: {Lq_fit * 1000.0:.3f} mH",
+                    f"    Saliency Ratio (Lq/Ld): {sal_fit:.3f}"
+                ]
+                gcmd.respond_info("\n".join(lines))
+                
+            finally:
+                # 9. Restore initial state
+                self.fields.UQ_UD_EXT.write(0, 0)
+                self.fields.OPENLOOP_VELOCITY_TARGET.write(0)
+                self.fields.OPENLOOP_ACCELERATION.write(0)
+                self.fields.OPENLOOP_VELOCITY_ACTUAL.write(0)
+                self.fields.PHI_E_SELECTION.write(old_phi_e_selection)
+                self._setup_filters()
+                
+                # Disable motor hardware & gate driver to return to safe idle state
+                print_time = toolhead.get_last_move_time()
+                enable_line.motor_disable(print_time)
 
 def load_config_prefix(config):
     return TMC4671(config)
