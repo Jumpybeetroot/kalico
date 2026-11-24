@@ -180,11 +180,44 @@ follower_stepper: stepper_x1
 sync_mode: position_equalizer
 sync_rate: 1000
 trajectory_rate: 500
-equalizer_bandwidth_hz: 8.0
+equalizer_bandwidth_hz: 2.0            # 0.0 disables trim (pure dual-position mirror)
+equalizer_lpf_hz: 2.5                  # 0.0 bypasses pre-deadband LPF
+equalizer_freeze_velocity_mm_s: 100.0  # 0.0 disables velocity freeze
+equalizer_freeze_accel_mm_s2: 2000.0   # 0.0 disables accel freeze
+equalizer_zoh_lead: True               # False disables half-tick ZOH extrapolation
 equalizer_max_trim_mm: 0.30
 equalizer_deadband_ma: 40.0
-rotation_distance: 40.0
 current_scale_ma_lsb: 1.272
+```
+
+### Step-by-Step A/B Testing & Instant Rollback
+
+Every new feature can be turned on **one at a time** at runtime (after `toolhead.wait_moves()`) and reverted to stock/baseline behavior without restarting Klipper:
+
+```gcode
+# 1. Start from stock baseline (no sync, standard LPF, standard shaper)
+SYNC_STOP_AWD_A_LOOP
+SET_TMC_BIQUAD_FILTER STEPPER=stepper_x FILTER=torque TYPE=lpf FREQUENCY=1200
+SET_INPUT_SHAPER SHAPER_TYPE_X=smooth_mzv SMOOTHER_FREQ_X=120
+
+# 2. Engage pure dual-position mirroring (equalizer trim OFF, no ZOH lead)
+SYNC_START_AWD_A_LOOP
+SYNC_TUNE_AWD_A_LOOP PRESET=mirror_only
+
+# 3. Turn on equalizer features one by one (compare DUMP_SYNC_AWD_A_LOOP each step)
+SYNC_TUNE_AWD_A_LOOP ZOH_LEAD=1                 # + half-tick ZOH lag cancellation
+SYNC_TUNE_AWD_A_LOOP BANDWIDTH=2.0              # + 2 Hz slow DC torque equalizer
+SYNC_TUNE_AWD_A_LOOP LPF_HZ=2.5                 # + 2.5 Hz pre-deadband runout LPF
+SYNC_TUNE_AWD_A_LOOP FREEZE_VEL=100 FREEZE_ACCEL=2000  # + high-speed/accel freeze
+# (Or jump directly between presets: PRESET=baseline / PRESET=hardened / PRESET=config)
+
+# 4. Enable depth-limited BIQUAD_T notch (5-point Q3.29 validated before SPI write)
+SET_TMC_BIQUAD_FILTER STEPPER=stepper_x FILTER=torque TYPE=notch FREQUENCY=120 SLOPE=2.0 DEPTH_DB=-12.0
+# Rollback torque biquad to stock 1200 Hz LPF (or FREQUENCY=0 to disable):
+SET_TMC_BIQUAD_FILTER STEPPER=stepper_x FILTER=torque TYPE=lpf FREQUENCY=1200
+
+# 5. Toggle differential-flatness smoother vs smooth_mzv
+SET_INPUT_SHAPER SHAPER_TYPE_X=smooth_flatness SMOOTHER_FREQ_X=123.5
 ```
 
 *(If you still prefer `sync_mode: torque_mirror`, you can now also set `slosh_damp_gain: 0.25` to add differential `(v_leader - v_follower)` velocity damping inside `TIM6` and stabilize the Leader corner.)*

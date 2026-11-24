@@ -165,12 +165,12 @@ def test_c_equalizer_and_slosh_math_compiles_and_converges():
         lib.run_slosh.restype = ctypes.c_uint32
 
         eq_gain_q16, deadband_lsb, max_trim = tmc4671_sync.calc_equalizer_params(sync_rate=1000)
-        # 50-count (~30 um) initial pulley mismatch converges to ~-50 counts within deadband in 100 ms
-        final_trim = lib.run_eq_sim(eq_gain_q16, deadband_lsb, max_trim, 50, 100)
+        # 50-count (~30 um) initial pulley mismatch converges to ~-50 counts within deadband in ~350 ms @ 2 Hz default
+        final_trim = lib.run_eq_sim(eq_gain_q16, deadband_lsb, max_trim, 50, 400)
         assert -53 <= final_trim <= -47
 
         # Huge 2000-count fault is hard-clamped at -max_trim (cannot run away!)
-        clamped_trim = lib.run_eq_sim(eq_gain_q16, deadband_lsb, max_trim, 2000, 500)
+        clamped_trim = lib.run_eq_sim(eq_gain_q16, deadband_lsb, max_trim, 2000, 1000)
         assert clamped_trim == -max_trim
 
         # Slosh damper preserves lower 16-bit flux target and saturates torque safely at +/-32767
@@ -613,8 +613,23 @@ def test_host_sync_lifecycle_pause_scope_and_rollback():
             pass
 
     class FakeGcmd:
-        def __init__(self):
+        class error(Exception):
+            pass
+
+        def __init__(self, params=None):
             self.msgs = []
+            self._params = params or {}
+
+        def get(self, key, default=None):
+            return self._params.get(key, default)
+
+        def get_float(self, key, default=None, minval=None, maxval=None):
+            v = self._params.get(key, default)
+            return None if v is None else float(v)
+
+        def get_int(self, key, default=None, minval=None, maxval=None):
+            v = self._params.get(key, default)
+            return None if v is None else int(v)
 
         def respond_info(self, msg):
             self.msgs.append(msg)
@@ -648,6 +663,9 @@ def test_host_sync_lifecycle_pause_scope_and_rollback():
             return self._vals.get(key, default)
 
         def getfloat(self, key, default=None, minval=None, maxval=None, above=None):
+            return self._vals.get(key, default)
+
+        def getboolean(self, key, default=False):
             return self._vals.get(key, default)
 
     mcu = FakeMcu()
@@ -725,6 +743,23 @@ def test_host_sync_lifecycle_pause_scope_and_rollback():
         ("tmc4671_sync_resume", [sync.sync_oid]),
     ]
 
+    # SYNC_TUNE live A/B toggling: switch to baseline, then single-knob ZOH_LEAD=1, then back to config
+    mcu.cmd_log.clear()
+    sync.cmd_SYNC_TUNE(FakeGcmd({"PRESET": "baseline"}))
+    assert sync.equalizer_bandwidth_hz == 8.0 and sync.eq_lpf_alpha_q16 == 0
+    assert sync.eq_freeze_vel_counts == 0 and sync.eq_freeze_accel_counts == 0 and not sync.equalizer_zoh_lead
+    assert mcu.cmd_log == [
+        ("tmc4671_sync_pause", [sync.sync_oid]),
+        ("tmc4671_sync_config_eq", [sync.sync_oid, sync.eq_gain_q16, sync.eq_deadband, 410, 0, 0, 0, 0]),
+        ("tmc4671_sync_resume", [sync.sync_oid]),
+    ]
+    sync.cmd_SYNC_TUNE(FakeGcmd({"ZOH_LEAD": 1}))
+    assert sync.equalizer_zoh_lead is True
+    sync.cmd_SYNC_TUNE(FakeGcmd({"PRESET": "mirror_only"}))
+    assert sync.eq_gain_q16 == 0
+    sync.cmd_SYNC_TUNE(FakeGcmd({"PRESET": "config"}))
+    assert sync.equalizer_bandwidth_hz == 2.0 and sync.eq_lpf_alpha_q16 > 0 and sync.equalizer_zoh_lead is True
+
     # Motor disable auto-stops sync, restores I gains, and relinks follower trapq
     mcu.cmd_log.clear()
     leader_en.trigger(False)
@@ -742,3 +777,250 @@ def test_host_sync_lifecycle_pause_scope_and_rollback():
     assert follower_tmc.fields["PID_POSITION_I"] == 42
     assert follower_tmc.fields["PID_VELOCITY_I"] == 99
     assert follower_stepper.engaged_history[-1] is False
+
+
+def test_equalizer_hardening_params_and_sync_tune_presets():
+    """Verify P0 equalizer hardening params (LPF, vel/accel freeze, ZOH toggle) and SYNC_TUNE presets."""
+    # bandwidth_hz=0.0 cleanly disables equalizer trim while keeping dual-position mirror
+    gain0, db, max_trim = tmc4671_sync.calc_equalizer_params(sync_rate=1000, bandwidth_hz=0.0)
+    assert gain0 == 0 and db == 31 and max_trim == 492
+
+    # Hardened nominal defaults @ 1000 Hz, 40 mm/rev
+    alpha_q16, fv, fa = tmc4671_sync.calc_equalizer_hardening_params(
+        sync_rate=1000, lpf_hz=2.5, freeze_vel_mm_s=100.0, freeze_accel_mm_s2=2000.0, rotation_distance=40.0
+    )
+    assert 900 <= alpha_q16 <= 1150  # (1 - exp(-2*pi*2.5/1000)) * 65536 ~= 1021
+    assert fv == 164  # 100 mm/s * 1638.4 cnt/mm / 1000 Hz
+    assert fa == 3    # 2000 mm/s^2 * 1638.4 / 1e6
+
+    # All-zero bypass disables every hardening knob independently
+    assert tmc4671_sync.calc_equalizer_hardening_params(
+        sync_rate=1000, lpf_hz=0.0, freeze_vel_mm_s=0.0, freeze_accel_mm_s2=0.0
+    ) == (0, 0, 0)
+
+    # Verify C-level pre-deadband LPF suppresses 15 Hz AC pulley runout (>40 mA deadband)
+    # while passing true DC mismatch, and velocity/accel freeze holds trim_counts.
+    import ctypes
+    import math
+    import subprocess
+    import tempfile
+
+    sync_c = pathlib.Path(__file__).parents[1] / "src" / "tmc4671_sync.c"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+        (tmp / "board").mkdir()
+        (tmp / "stm32").mkdir()
+        (tmp / "generic").mkdir()
+        (tmp / "autoconf.h").write_text("#define CONFIG_CLOCK_FREQ 480000000\n#define CONFIG_MACH_STM32H7 1\n")
+        (tmp / "stm32" / "internal.h").write_text(
+            "#pragma once\n#include <stdint.h>\n"
+            "typedef struct { volatile uint32_t CR1, CR2, SMCR, DIER, SR, EGR, CCMR1, CCMR2, CCER, CNT, PSC, ARR; } TIM_TypeDef;\n"
+            "typedef struct { volatile uint32_t APB1LENR; } RCC_TypeDef;\n"
+            "#define TIM_SR_UIF 1U\n#define TIM_DIER_UIE 1U\n#define TIM_CR1_CEN 1U\n#define TIM_EGR_UG 1U\n"
+            "#define RCC_APB1LENR_TIM6EN 1U\n#define TIM6_DAC_IRQn 54\n"
+            "extern TIM_TypeDef mock_tim6;\nextern RCC_TypeDef mock_rcc;\n"
+            "#define TIM6 (&mock_tim6)\n#define RCC (&mock_rcc)\n"
+            "static inline uint32_t get_pclock_frequency(uint32_t p) { (void)p; return 120000000; }\n"
+        )
+        (tmp / "generic" / "armcm_boot.h").write_text(
+            "#pragma once\nstatic inline void armcm_enable_irq(void (*f)(void), int i, int p) { (void)f;(void)i;(void)p; }\n"
+        )
+        (tmp / "basecmd.h").write_text(
+            "#pragma once\n#include <stdint.h>\n#include <stdlib.h>\n"
+            "static void *lp = NULL;\n"
+            "static void *oid_alloc(uint8_t o, void *f, uint16_t s) { (void)o;(void)f; lp = calloc(1, s); return lp; }\n"
+            "static void *oid_lookup(uint8_t o, void *f) { (void)o;(void)f; return lp; }\n"
+        )
+        (tmp / "command.h").write_text("#pragma once\n#define DECL_COMMAND(F,M)\n#define sendf(...) ((void)0)\n")
+        (tmp / "sched.h").write_text("#pragma once\n#define DECL_SHUTDOWN(F)\nstatic inline void try_shutdown(const char *m) { (void)m; }\n")
+        (tmp / "spicmds.h").write_text(
+            "#pragma once\n#include <stdint.h>\nstruct spidev_s { int id; };\n"
+            "extern struct spidev_s ml, mf;\n"
+            "struct spidev_s *spidev_oid_lookup(uint8_t o);\n"
+            "void spidev_transfer(struct spidev_s *s, uint8_t r, uint8_t l, uint8_t *d);\n"
+            "void spidev_transfer_tmc4671_read(struct spidev_s *s, uint8_t *d);\n"
+        )
+        (tmp / "board" / "misc.h").write_text("static inline uint32_t timer_read_time(void) { return 0; }\n")
+        (tmp / "byteorder.h").write_text(
+            "#include <stdint.h>\n"
+            "static inline uint32_t be32_to_cpu(uint32_t x) { return __builtin_bswap32(x); }\n"
+            "static inline uint32_t cpu_to_be32(uint32_t x) { return __builtin_bswap32(x); }\n"
+        )
+        (tmp / "tmc4671_sync_copy.c").write_text(sync_c.read_text())
+        harness = tmp / "harness_p0.c"
+        harness.write_text(
+            '#include <math.h>\n#include <stdint.h>\n#include <string.h>\n'
+            '#include "stm32/internal.h"\n#include "spicmds.h"\n'
+            'TIM_TypeDef mock_tim6; RCC_TypeDef mock_rcc;\n'
+            'struct spidev_s ml = {1}, mf = {2};\n'
+            'volatile uint8_t kalico_spi_active = 0;\n'
+            'uint32_t l_tgt = 0, l_act = 0, f_act = 0, l_tf = 0, f_tf = 0, l_mode = 3;\n'
+            'uint32_t last_f_tgt = 0;\n'
+            'struct spidev_s *spidev_oid_lookup(uint8_t o) { return o == 1 ? &ml : &mf; }\n'
+            'void spidev_transfer(struct spidev_s *s, uint8_t r, uint8_t l, uint8_t *d) {\n'
+            '    (void)r;(void)l;\n'
+            '    if (s == &mf && d[0] == 0xE8) { uint32_t v; memcpy(&v, &d[1], 4); last_f_tgt = __builtin_bswap32(v); }\n'
+            '}\n'
+            'void spidev_transfer_tmc4671_read(struct spidev_s *s, uint8_t *d) {\n'
+            '    uint32_t v = 0;\n'
+            '    if (s == &ml) { if (d[0]==0x68) v=l_tgt; else if (d[0]==0x64) v=l_tf; else if (d[0]==0x63) v=l_mode; else if (d[0]==0x6B) v=l_act; }\n'
+            '    else { if (d[0]==0x64) v=f_tf; else if (d[0]==0x6B) v=f_act; }\n'
+            '    uint32_t be = __builtin_bswap32(v); memcpy(&d[1], &be, 4);\n'
+            '}\n'
+            '#include "tmc4671_sync_copy.c"\n'
+            'int test_p0_hardening(uint32_t gain_q16, uint16_t db, int32_t max_trim, uint16_t alpha_q16, uint32_t fv, uint32_t fa) {\n'
+            '    uint32_t cfg[9] = {0, 1, 2, 1, 1, gain_q16, db, (uint32_t)max_trim, 0};\n'
+            '    command_config_tmc4671_sync(cfg);\n'
+            '    uint32_t eq[8] = {0, gain_q16, db, (uint32_t)max_trim, alpha_q16, fv, fa, 0}; // zoh_lead=0\n'
+            '    command_tmc4671_sync_config_eq(eq);\n'
+            '    uint32_t start[4] = {0, 0, 480000, 0};\n'
+            '    command_tmc4671_sync_start(start);\n'
+            '    // Warm up mode gate (2 ticks)\n'
+            '    for (int i = 0; i < 2; ++i) { mock_tim6.SR = TIM_SR_UIF; TIM6_DAC_IRQHandler(); }\n'
+            '    // 1. 15 Hz AC pulley runout (+/-60 LSB > 31 LSB deadband) must be suppressed to 0 trim by 2.5 Hz LPF\n'
+            '    for (int i = 0; i < 400; ++i) {\n'
+            '        int16_t ripple = (int16_t)(60.0 * sin(2.0 * 3.14159265 * 15.0 * i / 1000.0));\n'
+            '        l_tf = ((uint32_t)(uint16_t)ripple) << 16; f_tf = 0;\n'
+            '        mock_tim6.SR = TIM_SR_UIF; TIM6_DAC_IRQHandler();\n'
+            '    }\n'
+            '    if (sync_global->trim_counts != 0) return 1;\n'
+            '    // 2. High-speed move (delta_tgt = 300 > fv=164) with huge DC torque diff must FREEZE trim_counts\n'
+            '    l_tf = ((uint32_t)(uint16_t)500) << 16; f_tf = 0;\n'
+            '    for (int i = 0; i < 50; ++i) {\n'
+            '        l_tgt += 300; l_act = l_tgt; f_act = l_tgt;\n'
+            '        mock_tim6.SR = TIM_SR_UIF; TIM6_DAC_IRQHandler();\n'
+            '    }\n'
+            '    if (sync_global->trim_counts != 0 || sync_global->eq_frozen_count < 45) return 2;\n'
+            '    // zoh_lead == 0 -> follower target has NO +150 half-tick lead\n'
+            '    if (last_f_tgt != l_tgt) return 3;\n'
+            '    // 3. Stationary DC mismatch (+200 LSB) passes through LPF and trims smoothly\n'
+            '    l_tf = ((uint32_t)(uint16_t)200) << 16; f_tf = 0;\n'
+            '    for (int i = 0; i < 300; ++i) { mock_tim6.SR = TIM_SR_UIF; TIM6_DAC_IRQHandler(); }\n'
+            '    if (sync_global->trim_counts <= 10) return 4;\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        so_path = tmp / "libtest_p0.so"
+        subprocess.run(
+            ["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
+             "-Wno-unused-function", "-Wno-pointer-to-int-cast", f"-I{tmp}",
+             str(harness), "-lm", "-o", str(so_path)],
+            check=True,
+        )
+        lib = ctypes.CDLL(str(so_path))
+        lib.test_p0_hardening.argtypes = [
+            ctypes.c_uint32, ctypes.c_uint16, ctypes.c_int32,
+            ctypes.c_uint16, ctypes.c_uint32, ctypes.c_uint32,
+        ]
+        lib.test_p0_hardening.restype = ctypes.c_int
+        gain2, db2, mt2 = tmc4671_sync.calc_equalizer_params(sync_rate=1000, bandwidth_hz=2.0)
+        assert lib.test_p0_hardening(gain2, db2, mt2, alpha_q16, fv, fa) == 0
+
+
+def test_p1_depth_limited_notch_and_q29_validator():
+    """Verify pre-warped bilinear depth-limited notch and 5-point post-quantization Q3.29 validator."""
+    import importlib
+    import math
+    import sys
+    import types
+
+    extras_dir = str(pathlib.Path(__file__).parents[1] / "klippy" / "extras")
+    saved = {k: sys.modules.get(k) for k in (
+        "extras", "extras.bus", "extras.thermistor",
+        "extras.tmc4671", "extras.tmc4671_regs",
+        "extras.tmc4671_biquad", "extras.tmc4671_profiles",
+    )}
+    extras_pkg = types.ModuleType("extras")
+    extras_pkg.__path__ = [extras_dir]
+    extras_pkg.bus = types.ModuleType("extras.bus")
+    extras_pkg.thermistor = types.ModuleType("extras.thermistor")
+    sys.modules["extras"] = extras_pkg
+    sys.modules["extras.bus"] = extras_pkg.bus
+    sys.modules["extras.thermistor"] = extras_pkg.thermistor
+    for k in ("extras.tmc4671", "extras.tmc4671_regs", "extras.tmc4671_biquad", "extras.tmc4671_profiles"):
+        sys.modules.pop(k, None)
+    try:
+        bq = importlib.import_module("extras.tmc4671_biquad")
+        tmc4671_mod = importlib.import_module("extras.tmc4671")
+    finally:
+        for k, prev in saved.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+
+    fs = 25000.0
+    f0 = 120.0
+    Q = 2.0
+    depth_db = -12.0
+    params = bq.biquad_notch_depth(fs, f0, Q, depth_db)
+    a1, a2, _r, b0, b1, b2 = bq.biquad_tmc(*params)
+    metrics = bq.validate_tmc_biquad_q29(a1, a2, b0, b1, b2)
+
+    # Check Report 1 Table 2 benchmarks: r_max < 0.999, DC error < 1e-4, |1/A|_inf ~ 2289
+    assert metrics["r_max"] < 0.999
+    assert metrics["dc_err"] < 1e-4
+    assert 2000.0 <= metrics["pole_gain_inf"] <= 2600.0
+
+    # Evaluate exact quantized frequency response H(e^{jw}) at DC, f0, Nyquist, and worst-case phase lag
+    S = float(bq.TMC_BIQUAD_Q29_SCALE)
+
+    def eval_H(freq_hz):
+        w = 2.0 * math.pi * freq_hz / fs
+        z1 = complex(math.cos(w), -math.sin(w))
+        z2 = z1 * z1
+        num = (b0 + b1 * z1 + b2 * z2) / S
+        den = 1.0 - (a1 * z1 + a2 * z2) / S
+        return num / den
+
+    assert abs(abs(eval_H(0.0)) - 1.0) < 1e-4
+    assert abs(abs(eval_H(fs * 0.5)) - 1.0) < 1e-4
+    notch_mag_db = 20.0 * math.log10(abs(eval_H(f0)))
+    assert notch_mag_db == pytest.approx(depth_db, abs=0.05)
+
+    # Depth-limited -12 dB notch caps worst-case phase lag well under 45 deg (vs ~90 deg infinite notch)
+    min_phase_deg = min(math.degrees(math.atan2(eval_H(f).imag, eval_H(f).real)) for f in range(10, 120))
+    assert min_phase_deg > -45.0
+
+    # Validator MUST reject:
+    # 1) Unstable signs (missing TMC negation of a1, a2)
+    with pytest.raises(ValueError):
+        bq.validate_tmc_biquad_q29(-a1, -a2, b0, b1, b2)
+    # 2) Excessive internal all-pole gain (80 Hz, Q=10 @ 25 kHz -> |1/A|_inf ~= 24,800 > 10,000)
+    a1_hi, a2_hi, _, b0_hi, b1_hi, b2_hi = bq.biquad_tmc(*bq.biquad_notch_depth(fs, 80.0, 10.0, -12.0))
+    with pytest.raises(ValueError):
+        bq.validate_tmc_biquad_q29(a1_hi, a2_hi, b0_hi, b1_hi, b2_hi)
+    # 3) Ultra-low frequency violating P(1) floor (5 Hz @ 25 kHz)
+    a1_lo, a2_lo, _, b0_lo, b1_lo, b2_lo = bq.biquad_tmc(*bq.biquad_lpf(fs, 5.0, 0.707))
+    with pytest.raises(ValueError):
+        bq.validate_tmc_biquad_q29(a1_lo, a2_lo, b0_lo, b1_lo, b2_lo)
+    # 4) Signed 32-bit overflow
+    with pytest.raises(ValueError):
+        bq.validate_tmc_biquad_q29(1 << 31, a2, b0, b1, b2)
+
+    # _setup_filter must reject an unsafe biquad BEFORE touching SPI
+    writes = []
+
+    class FakePrinter:
+        class command_error(Exception):
+            pass
+
+    class FakeMcuTmc:
+        name_to_reg = tmc4671_mod.Registers
+
+        def set_register(self, reg_name, val, print_time=None):
+            writes.append((reg_name, val))
+
+    drv = object.__new__(tmc4671_mod.TMC4671)
+    drv.printer = FakePrinter()
+    drv.pwmfreq = fs
+    drv.mcu_tmc = FakeMcuTmc()
+    drv.biquad_strict_validation = True
+
+    with pytest.raises(FakePrinter.command_error):
+        drv._setup_filter("CONFIG_BIQUAD_T_ENABLE", bq.BiquadFilter("notch", 80.0, 10.0, -12.0))
+    assert writes == []  # Zero SPI writes on rejected filter!
+
+    drv._setup_filter("CONFIG_BIQUAD_T_ENABLE", bq.BiquadFilter("notch", 120.0, 2.0, -12.0))
+    assert len(writes) == 6
+    assert writes[0][0] == "CONFIG_BIQUAD_T_A_1" and writes[-1] == ("CONFIG_BIQUAD_T_ENABLE", 1)
