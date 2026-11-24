@@ -512,3 +512,70 @@ def test_smooth_flatness_zvd_compiles_and_integrates_in_chelper_c():
         x_true = 0.5 * a_val * t_eval * t_eval
         expected_lead = 0.5 * a_val * (m2 - t_offs * t_offs)
         assert (x_zvd - x_true) == pytest.approx(expected_lead, rel=1e-4)
+
+
+def test_smooth_flatness_ei_and_dual_mode_wideband_cancellation():
+    """Verify smooth_flatness_ei (<4.5% PRV across +/-20%) and dual-mode exact cancellation."""
+    names = [s.name for s in shaper_defs.INPUT_SMOOTHERS]
+    assert "smooth_flatness_ei" in names
+
+    f_center = 110.0
+    zeta = 0.05
+    coeffs, t_sm = shaper_defs.get_flatness_ei_smoother(
+        f_center, damping_ratio=zeta, normalize_coeffs=True
+    )
+    assert len(coeffs) == 11
+    assert t_sm == pytest.approx(shaper_defs.FLATNESS_ZVD_WINDOW_ALPHA / f_center)
+
+    h = 0.5 * t_sm
+    n_pts = 4001
+    du = t_sm / (n_pts - 1)
+    exact_area = sum(
+        2.0 * c * (h ** (p + 1)) / (p + 1)
+        for p, c in enumerate(coeffs)
+        if p % 2 == 0
+    )
+    assert exact_area == pytest.approx(1.0, abs=1e-12)
+
+    l1 = 0.0
+    for i in range(n_pts):
+        u = -h + i * du
+        wt = 0.5 if (i == 0 or i == n_pts - 1) else 1.0
+        l1 += wt * abs(sum(c * (u ** p) for p, c in enumerate(coeffs))) * du
+    assert l1 < 1.12
+
+    def calc_prv(c_poly, win_t, f_test):
+        hh = 0.5 * win_t
+        d_u = win_t / (n_pts - 1)
+        wa = 2.0 * math.pi * f_test
+        wd = wa * math.sqrt(1.0 - zeta * zeta)
+        sig = zeta * wa
+        re = im = 0.0
+        for i in range(n_pts):
+            u = -hh + i * d_u
+            w = sum(c * (u ** p) for p, c in enumerate(c_poly))
+            wt = 0.5 if (i == 0 or i == n_pts - 1) else 1.0
+            e = math.exp(sig * u)
+            re += wt * w * e * math.cos(wd * u) * d_u
+            im -= wt * w * e * math.sin(wd * u) * d_u
+        return math.hypot(re, im) * math.exp(-sig * hh)
+
+    # Full +/-20% frequency span (88 Hz .. 132 Hz around 110 Hz) stays < 4.5% PRV!
+    for f_probe in (88.0, 95.0, 110.0, 125.0, 132.0):
+        assert calc_prv(coeffs, t_sm, f_probe) < 0.045
+
+    # Explicit dual-mode (95 Hz primary + 125 Hz gantry racking) hits exact 0% PRV at BOTH modes
+    c_dual, t_dual = shaper_defs.get_flatness_dual_smoother(
+        95.0, 125.0, damping_ratio1=zeta, damping_ratio2=zeta, normalize_coeffs=True
+    )
+    assert calc_prv(c_dual, t_dual, 95.0) < 1e-4
+    assert calc_prv(c_dual, t_dual, 125.0) < 1e-4
+
+
+def test_resonance_csv_auto_analyzer():
+    """Verify scripts/analyze_awd_resonances.py synthetic PSD + raw time-series extraction."""
+    analyzer_path = REPO_ROOT / "scripts" / "analyze_awd_resonances.py"
+    spec_a = importlib.util.spec_from_file_location("analyze_awd_resonances_test", analyzer_path)
+    mod_a = importlib.util.module_from_spec(spec_a)
+    spec_a.loader.exec_module(mod_a)
+    assert mod_a.run_self_test() is True

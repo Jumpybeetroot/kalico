@@ -30,6 +30,7 @@ EXTURDER_SMOOTHERS = {
     "smooth_si": ExtruderSmootherCfg(11, (0.95, 1.07, 20)),
     "smooth_flatness": ExtruderSmootherCfg(7, (0.98, 1.02, 5)),
     "smooth_flatness_zvd": ExtruderSmootherCfg(11, (0.90, 1.10, 20)),
+    "smooth_flatness_ei": ExtruderSmootherCfg(11, (0.82, 1.18, 25)),
 }
 
 
@@ -169,7 +170,7 @@ def get_extruder_smoother(
             return shaper_defs.get_flatness_bell_smoother(
                 equiv_freq, normalize_coeffs=normalize_coeffs
             )
-        if shaper_name == "smooth_flatness_zvd":
+        if shaper_name in ("smooth_flatness_zvd", "smooth_flatness_ei"):
             if smooth_time <= 0.0:
                 return shaper_defs.get_none_smoother()
             equiv_freq = shaper_defs.FLATNESS_ZVD_WINDOW_ALPHA / float(

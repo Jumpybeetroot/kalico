@@ -279,6 +279,7 @@ def get_zvd_ei_smoother(
 
 FLATNESS_WINDOW_ALPHA = 0.70
 FLATNESS_ZVD_WINDOW_ALPHA = 1.18
+FLATNESS_EI_SPLIT_RATIO = 1.16  # f1 = f / 1.16, f2 = f * 1.16 -> <4.5% PRV across +/-20%
 
 
 def _poly_deriv_asc(coeffs):
@@ -386,6 +387,44 @@ def get_flatness_zvd_nozzle_smoother(
     return init_smoother(asc[::-1], alpha / shaper_freq, normalize_coeffs)
 
 
+def get_flatness_dual_smoother(
+    freq1,
+    freq2,
+    damping_ratio1=None,
+    damping_ratio2=None,
+    normalize_coeffs=True,
+):
+    """Degree-10 dual-mode differential-flatness smoother L1(D)*L2(D)*w0_10(tau).
+
+    Simultaneously places exact transmission zeros at two distinct resonant
+    modes (``freq1`` and ``freq2``, e.g., primary Y belt resonance plus
+    off-center gantry racking, or split EI-style zeros for +/-20% bed-wide
+    robustness) within 11 polynomial coefficients compatible with
+    ``chelper/integrate.c``.
+    """
+    f1 = float(freq1)
+    f2 = float(freq2)
+    z1 = 0.05 if damping_ratio1 is None else float(damping_ratio1)
+    z2 = z1 if damping_ratio2 is None else float(damping_ratio2)
+    f_geo = math.sqrt(f1 * f2)
+    t_sm = FLATNESS_ZVD_WINDOW_ALPHA / f_geo
+    w1 = 2.0 * math.pi * f1 * t_sm
+    w2 = 2.0 * math.pi * f2 * t_sm
+    a1, a2 = 2.0 * z1 / w1, 1.0 / (w1 * w1)
+    b1, b2 = 2.0 * z2 / w2, 1.0 / (w2 * w2)
+    p0 = _flatness_zvd_base_bell_asc()
+    p1 = _poly_deriv_asc(p0)
+    p2 = _poly_deriv_asc(p1)
+    p3 = _poly_deriv_asc(p2)
+    p4 = _poly_deriv_asc(p3)
+    weights = (1.0, a1 + b1, a2 + b2 + a1 * b1, a1 * b2 + a2 * b1, a2 * b2)
+    asc = [0.0] * len(p0)
+    for weight, poly in zip(weights, (p0, p1, p2, p3, p4)):
+        for i, v in enumerate(poly):
+            asc[i] += weight * v
+    return init_smoother(asc[::-1], t_sm, normalize_coeffs)
+
+
 def get_flatness_zvd_smoother(
     shaper_freq, damping_ratio=None, normalize_coeffs=True
 ):
@@ -399,22 +438,33 @@ def get_flatness_zvd_smoother(
     across a +/-12.3% AWD CoreXY corner-to-center frequency shift with low
     peak-acceleration overhead (L1 ~= 1.13).
     """
-    alpha = FLATNESS_ZVD_WINDOW_ALPHA
-    zeta = 0.05 if damping_ratio is None else float(damping_ratio)
-    c1 = zeta / (math.pi * alpha)
-    c2 = 1.0 / ((2.0 * math.pi * alpha) ** 2)
-    p0 = _flatness_zvd_base_bell_asc()
-    p1 = _poly_deriv_asc(p0)
-    p2 = _poly_deriv_asc(p1)
-    p3 = _poly_deriv_asc(p2)
-    p4 = _poly_deriv_asc(p3)
-    # L(D)^2 = (1 + c1*D + c2*D^2)^2
-    weights = (1.0, 2.0 * c1, c1 * c1 + 2.0 * c2, 2.0 * c1 * c2, c2 * c2)
-    asc = [0.0] * len(p0)
-    for weight, poly in zip(weights, (p0, p1, p2, p3, p4)):
-        for i, v in enumerate(poly):
-            asc[i] += weight * v
-    return init_smoother(asc[::-1], alpha / shaper_freq, normalize_coeffs)
+    return get_flatness_dual_smoother(
+        shaper_freq,
+        shaper_freq,
+        damping_ratio1=damping_ratio,
+        damping_ratio2=damping_ratio,
+        normalize_coeffs=normalize_coeffs,
+    )
+
+
+def get_flatness_ei_smoother(
+    shaper_freq, damping_ratio=None, normalize_coeffs=True
+):
+    """Ultra-wide degree-10 EI-style split-zero differential-flatness smoother.
+
+    Splits the two zero pairs to ``shaper_freq / 1.16`` and
+    ``shaper_freq * 1.16`` over the same ``t_sm = 1.18 / shaper_freq`` window
+    as ``smooth_flatness_zvd`` (lower peak accel L1 ~= 1.09), holding residual
+    vibration below ~4.5% across a full +/-20% frequency span (ideal for wide
+    bed-shift machines or Y-axis primary + gantry-racking split peaks).
+    """
+    return get_flatness_dual_smoother(
+        shaper_freq / FLATNESS_EI_SPLIT_RATIO,
+        shaper_freq * FLATNESS_EI_SPLIT_RATIO,
+        damping_ratio1=damping_ratio,
+        damping_ratio2=damping_ratio,
+        normalize_coeffs=normalize_coeffs,
+    )
 
 
 def get_smoother_offset(C, t_sm, normalized=True):
@@ -456,5 +506,8 @@ INPUT_SMOOTHERS = [
     InputSmootherCfg("smooth_flatness", get_flatness_smoother, min_freq=20.0),
     InputSmootherCfg(
         "smooth_flatness_zvd", get_flatness_zvd_smoother, min_freq=21.5
+    ),
+    InputSmootherCfg(
+        "smooth_flatness_ei", get_flatness_ei_smoother, min_freq=21.5
     ),
 ]
