@@ -22,7 +22,7 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 | `src/stepper.c` | `awd_absolute_target_position_ptr` and `command_stepper_zero_awd_position` (used by `torque_mirror` trajectory loop). |
 | `klippy/extras/tmc4671_sync.py` | Host `[tmc4671_sync <name>]` module: config parsing/clamping, `SYNC_START`/`SYNC_STOP`/`DUMP_SYNC`/`SPI_TEST`, Follower arming/disarming, SPI pause/resume wrappers. |
 | `klippy/extras/kalico_follower_stepper.py` | Optional `[kalico_follower_stepper <name>]` wrapper allowing `tmc4671_sync.py` to unlink/relink the Follower trapq around active sync. |
-| `klippy/extras/tmc4671.py` | Core TMC4671 FOC driver (SPI accessors, PID helpers, Q3.29 biquad config, zero-SPI `get_status()`). |
+| `klippy/extras/tmc4671.py` (+ `tmc4671_{regs,biquad,profiles,board,temperature_sensor}.py`, `foc_motor.py`) | Modular TMC4671 FOC driver synced from `andrewmcgr/tmc-4671` (`8f2953e7`), with AWD `get_spi_oid()`, `kalico_follower_stepper` fallback, `allow_no_motor_current`, zero-SPI `get_status()`, named-register `set_register` biquad writes, and `wait_moves()`. |
 | `klippy/extras/shaper_defs.py` | `get_flatness_smoother()` and `INPUT_SMOOTHERS` registration for `smooth_flatness`. |
 | `klippy/extras/extruder_smoother.py` | `EXTURDER_SMOOTHERS` entry for `smooth_flatness`. |
 | `test/test_tmc4671_sync_config.py` | Unit tests + host-compiled C tests for equalizer/slosh math and STM32H7-stubbed `TIM6_DAC_IRQHandler` (`-Wall -Wextra -Werror`). |
@@ -42,7 +42,7 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 ### B. Pipelined Sub-Register Serialization (`pause` / `resume`)
 - TMC4671 uses multiplexed sub-registers (write address to `0x01`/`0x4E`, then access data on `0x00`/`0x4D`). Klipper host executes these as two separate SPI transactions.
 - Interleaving a `TIM6` SPI read between those two transactions corrupts the TMC4671's internal read-fetch state machine.
-- `tmc4671_sync.py` wraps Leader and Follower `get_register` / `set_register` / `set_register_once` in `tmc4671_sync_pause` / `tmc4671_sync_resume` while sync is active **for multiplexed sub-registers only** (`name_to_reg[reg_name][1] is not None`); single-frame direct registers (such as periodic `STATUS_FLAGS`) are bus-serialized by `kalico_spi_active` without incurring a host round-trip pause. MCU `TIM6` enforces a ~50 ms auto-resume timeout and counts `paused_count`.
+- `tmc4671_sync.py` wraps Leader and Follower `get_register` / `set_register` / `set_register_once` and `FieldProxy`'s `_read_raw` / `_write_raw` in `tmc4671_sync_pause` / `tmc4671_sync_resume` while sync is active **for multiplexed sub-registers only** (`addr is not None`); single-frame direct registers (such as periodic `STATUS_FLAGS` and `ADC_IWY_IUX`/`ADC_IV`) are bus-serialized by `kalico_spi_active` without incurring a host round-trip pause. MCU `TIM6` enforces a ~50 ms auto-resume timeout and counts `paused_count`.
 - Always write biquad registers via `mcu_tmc.set_register` using explicit register names (never raw `tmc_spi.reg_write` or contiguous offset arithmetic, which skips the reserved offset-3 gap and bypasses pause wrappers), and keep `tmc4671.py:get_status()` **zero-SPI**.
 
 ### C. Mode-Second Safety Gate, Timer Clocking & Lifecycle

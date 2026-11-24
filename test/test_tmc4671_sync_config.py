@@ -396,32 +396,33 @@ def test_c_isr_position_equalizer_mode_gate_and_wraparound():
 
 def test_biquad_register_subaddresses_and_wrapping():
     """Verify TMC4671.enable_biquad writes (a1, a2, b0, b1, b2) to exact sub-addresses 1,2,4,5,6 via set_register."""
+    import importlib
     import sys
     import types
 
-    tmc4671_path = pathlib.Path(__file__).parents[1] / "klippy" / "extras" / "tmc4671.py"
-    spec4671 = importlib.util.spec_from_file_location("tmc4671_under_test", tmc4671_path)
-    tmc4671_mod = importlib.util.module_from_spec(spec4671)
-
-    injected = {}
-    if "extras" not in sys.modules:
-        extras_pkg = types.ModuleType("extras")
-        extras_pkg.bus = types.ModuleType("extras.bus")
-        extras_pkg.tmc = types.ModuleType("extras.tmc")
-        extras_pkg.thermistor = types.ModuleType("extras.thermistor")
-        for mod_name, mod_obj in (
-            ("extras", extras_pkg),
-            ("extras.bus", extras_pkg.bus),
-            ("extras.tmc", extras_pkg.tmc),
-            ("extras.thermistor", extras_pkg.thermistor),
-        ):
-            sys.modules[mod_name] = mod_obj
-            injected[mod_name] = True
+    extras_dir = str(pathlib.Path(__file__).parents[1] / "klippy" / "extras")
+    saved = {k: sys.modules.get(k) for k in (
+        "extras", "extras.bus", "extras.thermistor",
+        "extras.tmc4671", "extras.tmc4671_regs",
+        "extras.tmc4671_biquad", "extras.tmc4671_profiles",
+    )}
+    extras_pkg = types.ModuleType("extras")
+    extras_pkg.__path__ = [extras_dir]
+    extras_pkg.bus = types.ModuleType("extras.bus")
+    extras_pkg.thermistor = types.ModuleType("extras.thermistor")
+    sys.modules["extras"] = extras_pkg
+    sys.modules["extras.bus"] = extras_pkg.bus
+    sys.modules["extras.thermistor"] = extras_pkg.thermistor
+    for k in ("extras.tmc4671", "extras.tmc4671_regs", "extras.tmc4671_biquad", "extras.tmc4671_profiles"):
+        sys.modules.pop(k, None)
     try:
-        spec4671.loader.exec_module(tmc4671_mod)
+        tmc4671_mod = importlib.import_module("extras.tmc4671")
     finally:
-        for mod_name in injected:
-            sys.modules.pop(mod_name, None)
+        for k, prev in saved.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
 
     writes = []
 
@@ -434,10 +435,7 @@ def test_biquad_register_subaddresses_and_wrapping():
     drv = object.__new__(tmc4671_mod.TMC4671)
     drv.mcu_tmc = FakeMcuTmc()
 
-    coeffs = (100, -200, 300, -400, 500)
-    drv.enable_biquad("CONFIG_BIQUAD_T_ENABLE", *coeffs)
-
-    assert writes == [
+    expected = [
         ("CONFIG_BIQUAD_T_A_1", (0x4D, 17), 100),
         ("CONFIG_BIQUAD_T_A_2", (0x4D, 18), (-200) & 0xFFFFFFFF),
         ("CONFIG_BIQUAD_T_B_0", (0x4D, 20), 300),
@@ -445,6 +443,13 @@ def test_biquad_register_subaddresses_and_wrapping():
         ("CONFIG_BIQUAD_T_B_2", (0x4D, 22), 500),
         ("CONFIG_BIQUAD_T_ENABLE", (0x4D, 23), 1),
     ]
+    # 5-tuple form
+    drv.enable_biquad("CONFIG_BIQUAD_T_ENABLE", 100, -200, 300, -400, 500)
+    assert writes == expected
+    # Upstream 6-tuple form (a1, a2, 0, b0, b1, b2) must skip reserved offset 19
+    writes.clear()
+    drv.enable_biquad("CONFIG_BIQUAD_T_ENABLE", 100, -200, 0, 300, -400, 500)
+    assert writes == expected
     writes.clear()
     drv.disable_biquad("CONFIG_BIQUAD_T_ENABLE")
     assert writes == [("CONFIG_BIQUAD_T_ENABLE", (0x4D, 23), 0)]
@@ -533,6 +538,12 @@ def test_host_sync_lifecycle_pause_scope_and_rollback():
 
         def write_field(self, field, val):
             self.fields[field] = val
+
+        def _read_raw(self, reg, addr):
+            return 0
+
+        def _write_raw(self, reg, addr, val, *, verify=False):
+            pass
 
     class FakeDriver:
         def __init__(self, spi_oid, mcu_tmc):
@@ -699,12 +710,17 @@ def test_host_sync_lifecycle_pause_scope_and_rollback():
     assert follower_tmc.fields["PID_VELOCITY_I"] == 0
     assert ("tmc4671_sync_start", [sync.sync_oid, 1234, 480000, 50]) in mcu.cmd_log
 
-    # Direct register access (STATUS_FLAGS) must NOT send pause/resume; multiplexed sub-reg MUST
+    # Direct register access (STATUS_FLAGS / _read_raw addr=None) must NOT pause;
+    # multiplexed sub-registers (CONFIG_BIQUAD_T_A_1 / _write_raw addr=17) MUST pause.
     mcu.cmd_log.clear()
     _ = sync.leader.mcu_tmc.get_register("STATUS_FLAGS")
+    _ = sync.leader.mcu_tmc._read_raw(0x12, None)
     assert mcu.cmd_log == []
     sync.leader.mcu_tmc.set_register("CONFIG_BIQUAD_T_A_1", 123)
+    sync.follower.mcu_tmc._write_raw(0x4D, 17, 123, verify=True)
     assert mcu.cmd_log == [
+        ("tmc4671_sync_pause", [sync.sync_oid]),
+        ("tmc4671_sync_resume", [sync.sync_oid]),
         ("tmc4671_sync_pause", [sync.sync_oid]),
         ("tmc4671_sync_resume", [sync.sync_oid]),
     ]

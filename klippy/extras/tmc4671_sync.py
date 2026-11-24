@@ -326,19 +326,31 @@ class TMC4671Sync:
         self.old_leader_get_reg = self.leader.mcu_tmc.get_register
         self.old_leader_set_reg = self.leader.mcu_tmc.set_register_once
         self.old_leader_set_reg_m = self.leader.mcu_tmc.set_register
+        self.old_leader_read_raw = getattr(self.leader.mcu_tmc, "_read_raw", None)
+        self.old_leader_write_raw = getattr(self.leader.mcu_tmc, "_write_raw", None)
         
         self.leader.mcu_tmc.get_register = self._leader_get_reg
         self.leader.mcu_tmc.set_register_once = self._leader_set_reg
         self.leader.mcu_tmc.set_register = self._leader_set_reg_m
+        if self.old_leader_read_raw is not None:
+            self.leader.mcu_tmc._read_raw = self._leader_read_raw
+        if self.old_leader_write_raw is not None:
+            self.leader.mcu_tmc._write_raw = self._leader_write_raw
 
         # Wrap follower
         self.old_follower_get_reg = self.follower.mcu_tmc.get_register
         self.old_follower_set_reg = self.follower.mcu_tmc.set_register_once
         self.old_follower_set_reg_m = self.follower.mcu_tmc.set_register
+        self.old_follower_read_raw = getattr(self.follower.mcu_tmc, "_read_raw", None)
+        self.old_follower_write_raw = getattr(self.follower.mcu_tmc, "_write_raw", None)
         
         self.follower.mcu_tmc.get_register = self._follower_get_reg
         self.follower.mcu_tmc.set_register_once = self._follower_set_reg
         self.follower.mcu_tmc.set_register = self._follower_set_reg_m
+        if self.old_follower_read_raw is not None:
+            self.follower.mcu_tmc._read_raw = self._follower_read_raw
+        if self.old_follower_write_raw is not None:
+            self.follower.mcu_tmc._write_raw = self._follower_write_raw
         self._wrap_installed = True
 
     def _unwrap_tmc_methods(self):
@@ -347,9 +359,17 @@ class TMC4671Sync:
         self.leader.mcu_tmc.get_register = self.old_leader_get_reg
         self.leader.mcu_tmc.set_register_once = self.old_leader_set_reg
         self.leader.mcu_tmc.set_register = self.old_leader_set_reg_m
+        if self.old_leader_read_raw is not None:
+            self.leader.mcu_tmc._read_raw = self.old_leader_read_raw
+        if self.old_leader_write_raw is not None:
+            self.leader.mcu_tmc._write_raw = self.old_leader_write_raw
         self.follower.mcu_tmc.get_register = self.old_follower_get_reg
         self.follower.mcu_tmc.set_register_once = self.old_follower_set_reg
         self.follower.mcu_tmc.set_register = self.old_follower_set_reg_m
+        if self.old_follower_read_raw is not None:
+            self.follower.mcu_tmc._read_raw = self.old_follower_read_raw
+        if self.old_follower_write_raw is not None:
+            self.follower.mcu_tmc._write_raw = self.old_follower_write_raw
         self._wrap_installed = False
 
     def _needs_sync_pause(self, driver, reg_name):
@@ -414,6 +434,42 @@ class TMC4671Sync:
         self.cmd_sync_pause.send([self.sync_oid])
         try:
             return self.old_follower_set_reg_m(reg_name, val, print_time)
+        finally:
+            self.cmd_sync_resume.send([self.sync_oid])
+
+    def _leader_read_raw(self, reg, addr):
+        if not self._is_sync_active or addr is None:
+            return self.old_leader_read_raw(reg, addr)
+        self.cmd_sync_pause.send([self.sync_oid])
+        try:
+            return self.old_leader_read_raw(reg, addr)
+        finally:
+            self.cmd_sync_resume.send([self.sync_oid])
+
+    def _leader_write_raw(self, reg, addr, val, *, verify=False):
+        if not self._is_sync_active or addr is None:
+            return self.old_leader_write_raw(reg, addr, val, verify=verify)
+        self.cmd_sync_pause.send([self.sync_oid])
+        try:
+            return self.old_leader_write_raw(reg, addr, val, verify=verify)
+        finally:
+            self.cmd_sync_resume.send([self.sync_oid])
+
+    def _follower_read_raw(self, reg, addr):
+        if not self._is_sync_active or addr is None:
+            return self.old_follower_read_raw(reg, addr)
+        self.cmd_sync_pause.send([self.sync_oid])
+        try:
+            return self.old_follower_read_raw(reg, addr)
+        finally:
+            self.cmd_sync_resume.send([self.sync_oid])
+
+    def _follower_write_raw(self, reg, addr, val, *, verify=False):
+        if not self._is_sync_active or addr is None:
+            return self.old_follower_write_raw(reg, addr, val, verify=verify)
+        self.cmd_sync_pause.send([self.sync_oid])
+        try:
+            return self.old_follower_write_raw(reg, addr, val, verify=verify)
         finally:
             self.cmd_sync_resume.send([self.sync_oid])
 
