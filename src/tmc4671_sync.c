@@ -549,9 +549,11 @@ void TIM6_DAC_IRQHandler(void) {
                     tmc4671_ff_step(sync_global, cur_delta_tgt, cur_has_vel,
                                     cur_accel_64, cur_has_accel, &v_ff, &t_ff);
                     if (sync_global->ff_vel_gain_q16 > 0) {
-                        tmc4671_write_reg_both(sync_global, 0xE7, (uint32_t)v_ff);
-                        sync_global->last_vel_ff = v_ff;
-                        sync_global->ff_vel_active = 1;
+                        if (cur_has_vel) {
+                            tmc4671_write_reg_both(sync_global, 0xE7, (uint32_t)v_ff);
+                            sync_global->last_vel_ff = v_ff;
+                            sync_global->ff_vel_active = 1;
+                        }
                     } else if (sync_global->ff_vel_active) {
                         tmc4671_write_reg_both(sync_global, 0xE7, 0);
                         sync_global->last_vel_ff = 0;
@@ -754,11 +756,12 @@ void command_tmc4671_sync_status(uint32_t *args) {
     sendf("tmc4671_sync_status_response oid=%c cycle_count=%u overrun_count=%u"
           " paused_count=%u eq_frozen_count=%u last_leader_value=%u"
           " last_follower_value=%u trim_counts=%i max_isr_cycles=%u"
-          " last_isr_cycles=%u",
+          " last_isr_cycles=%u last_vel_ff=%i last_torque_ff=%hi",
           oid, sync->cycle_count, sync->overrun_count, sync->paused_count,
           sync->eq_frozen_count, sync->last_leader_value,
           sync->last_follower_value, sync->trim_counts,
-          sync->max_isr_cycles, sync->last_isr_cycles);
+          sync->max_isr_cycles, sync->last_isr_cycles,
+          sync->last_vel_ff, sync->last_torque_ff);
     sync->max_isr_cycles = 0; // DIAG: reset on read so each dump shows peak since last
 }
 DECL_COMMAND(command_tmc4671_sync_status, "tmc4671_sync_status oid=%c");

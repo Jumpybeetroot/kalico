@@ -504,7 +504,7 @@ class TMC4671Sync:
             "tmc4671_sync_status_response oid=%c cycle_count=%u overrun_count=%u"
             " paused_count=%u eq_frozen_count=%u last_leader_value=%u"
             " last_follower_value=%u trim_counts=%i max_isr_cycles=%u"
-            " last_isr_cycles=%u",
+            " last_isr_cycles=%u last_vel_ff=%i last_torque_ff=%hi",
             oid=self.sync_oid
         )
         self.cmd_sync_config_eq = mcu.lookup_command(
@@ -785,6 +785,8 @@ class TMC4671Sync:
         trim_counts = params['trim_counts']
         max_isr_cycles = params['max_isr_cycles']
         last_isr_cycles = params['last_isr_cycles']
+        last_vel_ff = params.get('last_vel_ff', 0)
+        last_torque_ff = params.get('last_torque_ff', 0)
 
         # DWT runs at CPU clock; on STM32H7 this matches CONFIG_CLOCK_FREQ.
         mcu = self.leader.mcu_tmc.tmc_spi.spi.get_mcu()
@@ -798,6 +800,7 @@ class TMC4671Sync:
         tau_f_lsb = extract_signed_torque_lsb(last_follower_value)
         tau_l_ma = tau_l_lsb * self.equalizer_current_scale_ma_lsb
         tau_f_ma = tau_f_lsb * self.equalizer_current_scale_ma_lsb
+        ff_torque_ma = last_torque_ff * self.equalizer_current_scale_ma_lsb
         trim_um = (trim_counts * self.equalizer_rotation_distance * 1000.0) / TMC4671_COUNTS_PER_REV
 
         gcmd.respond_info(f"TMC4671 Sync '{self.name}' Stats (mode={self.sync_mode_name}):\n"
@@ -815,6 +818,10 @@ class TMC4671Sync:
                            f"freeze_v={self.equalizer_freeze_velocity_mm_s:.1f}mm/s "
                            f"freeze_a={self.equalizer_freeze_accel_mm_s2:.0f}mm/s^2 "
                            f"zoh_lead={'on' if self.equalizer_zoh_lead else 'off'}\n"
+                           f"Feedforward: vel_gain={self.ff_velocity_gain:.2f} (last={last_vel_ff} RPM) "
+                           f"accel={self.ff_accel_ma_per_m_s2:.1f}mA/(m/s^2) "
+                           f"(last={last_torque_ff} LSB / {ff_torque_ma:.0f} mA, "
+                           f"lpf={self.ff_accel_lpf_hz:.0f}Hz, clamp=+/-{self.ff_max_torque_ma:.0f}mA)\n"
                            f"Rates: sync={self.sync_rate} Hz "
                            f"trajectory={traj_rate} Hz (decim={self.trajectory_decimation})\n"
                            f"ISR duration: last={last_isr_us:.1f}us "
