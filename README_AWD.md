@@ -10,11 +10,11 @@ The **Kalico AWD Sync** module solves this by moving the synchronization off the
 ## How It Works: Rigid-Coupling Synchronization
 Instead of treating the AWD motors as two independent entities, this architecture establishes a strict **Leader-Follower (Master-Slave)** relationship directly on the MCU.
 
-1. **Host Configuration:** The Python host module (`tmc4671_sync.py`) links the two drivers together during initialization and commands the Follower to permanently enter purely closed-loop Torque mode (`MODE_MOTION = 1`).
+1. **Host Configuration:** The Python host module (`tmc4671_sync.py`) links the two drivers together during initialization. In `torque_mirror` mode it commands the Follower into closed-loop Torque mode (`MODE_MOTION = 1`); in `position_equalizer` mode both motors remain in collocated Position mode (`MODE_MOTION = 3`).
 2. **Hardware Timer ISR:** A dedicated STM32 hardware timer (`TIM6`) drives an interrupt service routine (`TIM6_DAC_IRQHandler` in `src/tmc4671_sync.c`) at the configured `sync_rate`.
 3. **Two control loops share one ISR:**
-   * **Torque mirror loop** runs *every* TIM6 fire. It reads `PID_TORQUE_FLUX_TARGET` (Register `0x64`) from the Leader and writes the same 32-bit value to the Follower's `PID_TORQUE_FLUX_TARGET`, plus reads `MODE_RAMP_MODE_MOTION` (`0x63`) for the safety clamp described below.
-   * **Trajectory loop** runs every Nth TIM6 fire (decimation factor `N = sync_rate / trajectory_rate`). It pushes Klipper's commanded position into the Leader's `PID_POSITION_TARGET` (`0x68`), reads back `PID_POSITION_ACTUAL` (`0x6B`) to compute the instantaneous following error, and triggers an E-stop if that error exceeds the safety threshold.
+   * **Sync loop** runs *every* TIM6 fire. In `torque_mirror` mode it reads `PID_TORQUE_FLUX_TARGET` (`0x64`) from the Leader and mirrors it (with optional velocity slosh damping) to the Follower; in `position_equalizer` mode it mirrors Leader `PID_POSITION_TARGET` (`0x68`) + half-tick ZOH lead + `pos_offset` + slow torque-equalizer trim `delta_p` to the Follower (`0xE8`). Both modes read `MODE_RAMP_MODE_MOTION` (`0x63`) second for the safety gate below.
+   * **Decimated safety check** runs every Nth TIM6 fire (decimation factor `N = sync_rate / trajectory_rate`). Hardware STEP/DIR drives the Leader's `PID_POSITION_TARGET` (`0x68`); the ISR compares target vs. `PID_POSITION_ACTUAL` (`0x6B`) (Leader in `torque_mirror`; both Leader and Follower in `position_equalizer`) and triggers an E-stop if following error exceeds `±16 384` counts (`0.25` rev).
 
 By mirroring the exact target commands across the SPI bus on every cycle, the Follower acts as a direct current amplifier. Both motors are commanded to exert identical force simultaneously. While this eliminates the dominant source of mechanical fighting (two independent position loops chasing the same point), tiny residual mismatches from physical motor variance or FOC phase alignment quality will still exist and are typically absorbed by belt compliance.
 
@@ -87,15 +87,15 @@ shutdown ... static_string_id=AWD Following Error E-Stop Triggered
 
 This protects against catastrophic loss of tracking — e.g., a phase wire disconnect, encoder fault, motor stall, or a coupler slip that would otherwise let the Leader's PID ramp torque indefinitely.
 
-For the user's typical config (`rotation_distance = 40`, `foc_abn_decoder_ppr = 4000`), 16 384 ticks corresponds to about 163 mm of unmatched commanded travel. This is loose enough not to false-trigger during normal acceleration ramps but tight enough to catch real mechanical faults within a single high-speed move.
+For the user's typical config (`rotation_distance = 40`), TMC4671 internal position registers (`0x68` / `0x6B`) scale at **65,536 counts per revolution**, so `16 384` counts corresponds to **0.25 rev (10 mm on 20T / 40 mm/rev pulleys, or 12 mm on 24T / 48 mm/rev pulleys)** of unmatched commanded travel. This is loose enough not to false-trigger during normal acceleration ramps but tight enough to catch real mechanical faults within a single move.
 
 *A future safety-related work item is true torque-divergence detection — comparing `PID_TORQUE_FLUX_ACTUAL` between the two drivers and flagging persistent mismatches. This is not currently implemented; the following-error guard above is the sole runtime safety check.*
 
 ### 4. SPI Bus Concurrency & Isolation
-The hardware implementation relies on Klipper's per-transaction SPI locking. The 3 (or 5, including trajectory) register transfers per cycle are individually atomic, but the full ISR sequence is not bus-locked.
+The hardware implementation relies on Klipper's per-transaction SPI locking. The register transfers per cycle are individually atomic, but the full ISR sequence is not bus-locked.
 
 * **Hardware Requirement**: The TMC4671 Leader and Follower drivers **must** be on an isolated SPI bus with no bandwidth-heavy peripherals (e.g., SD cards, LCDs). The Ouroboros hardware natively guarantees this.
-* **Host Polling**: Host SPI commands (e.g., `DUMP_TMC`) are wrapped in `tmc4671_sync_pause` / `resume` MCU commands so they execute atomically between TIM6 fires. This adds a few microseconds of latency per host transaction. Avoid aggressive host polling during high-speed prints to maintain strict sub-millisecond synchronization.
+* **Host Polling**: Host accesses to **multiplexed sub-registers** (e.g., `0x4E/0x4D` biquads, `0x01/0x00` chipinfo, `0x6E/0x6F` interim regs) are wrapped in `tmc4671_sync_pause` / `resume` MCU commands so the two-transaction address+data dance cannot be interleaved by `TIM6`. Each paused sub-register access spans a host USB round trip (~1 ms, bounded by a 50 ms MCU auto-resume timeout and reported in `Paused frames`). Single-frame direct registers (such as periodic `STATUS_FLAGS` checks) do **not** pause `TIM6` and are serialized by `kalico_spi_active` (dropping at most a single ISR frame). Avoid aggressive host `DUMP_TMC` polling during high-speed prints.
 
 ### 5. Telemetry & Diagnostics
 The synchronization loop exposes full diagnostic telemetry to the Kalico host without blocking the real-time C loop. Run `DUMP_SYNC_<NAME>` (or the `AWD_DUMP_STATS` macro) at any time:
@@ -104,6 +104,7 @@ The synchronization loop exposes full diagnostic telemetry to the Kalico host wi
 TMC4671 Sync 'awd_a_loop' Stats (mode=position_equalizer):
 Cycles: 3512019
 Overruns: 0
+Paused frames: 0
 Torque Target: leader=124 LSB (158 mA) follower=120 LSB (153 mA) diff=4 LSB
 Equalizer Trim: -18 counts (-11.0 um / clamp +/-492)
 Rates: sync=1000 Hz trajectory=500 Hz (decim=2)
@@ -116,9 +117,10 @@ Field-by-field:
 |---|---|
 | `Cycles` | Count of TIM6 ISR fires since `SYNC_START`. 32-bit; wraps after ~119 hours at 10 kHz (~49 days at 1 kHz). |
 | `Overruns` | Frames dropped because Klipper or host-side code was already using the SPI bus when TIM6 fired. |
+| `Paused frames` | Frames skipped while host code held `tmc4671_sync_pause` for a multiplexed sub-register access (auto-resumes after 50 ms if host stalls). |
 | `Torque Target` | Latest signed 16-bit torque targets (`PID_TORQUE_FLUX_TARGET` upper half) for Leader and Follower in LSB and mA, plus differential `leader - follower`. |
 | `Equalizer Trim` | Current `position_equalizer` trim `delta_p` in TMC4671 counts and micrometers vs. the hard symmetric safety clamp (`±max_trim`). |
-| `Rates: sync=... trajectory=... (decim=N)` | Confirms the active MCU TIM6 rate and decimated trajectory/E-stop rate. |
+| `Rates: sync=... trajectory=... (decim=N)` | Confirms the active MCU TIM6 rate and decimated trajectory/E-stop rate. *(Note: earlier firmware builds omitted the STM32H7 2× APB timer clock factor and ran at 2× configured `sync_rate`; re-measure headroom after updating.)* |
 | `ISR duration: last / max / budget` | Per-fire ISR work in microseconds vs. the per-fire time window. **This is the canonical CPU-load metric — if `max` approaches `budget`, you are running too aggressive a `sync_rate`.** |
 
 `SYNC_STOP_<NAME>` and `SYNC_START_<NAME>` give you dynamic G-code control to pause and resume the hardware sync — useful for complex homing maneuvers, sensorless probing, or tuning sessions.
@@ -148,7 +150,7 @@ gcode:
     RESPOND TYPE=echo MSG="AWD_STRESS: complete"
 ```
 
-Without a motor connected, the encoder will not track commanded motion, so the trajectory loop's following-error guard will trigger if commanded distance exceeds ~163 mm (assuming default `rotation_distance` and `foc_abn_decoder_ppr`). The macro caps `DIST` at 100 mm and uses an oscillating pattern that resets to zero between cycles, keeping accumulated error well clear of the safety threshold.
+Without a motor connected, the encoder will not track commanded motion, so the following-error guard will trigger if commanded distance exceeds **0.25 rev** (~10 mm at `rotation_distance = 40`). On motor-attached runs the macro caps `DIST` at 100 mm and oscillates cleanly back to zero.
 
 Suggested invocations:
 
@@ -189,7 +191,7 @@ current_scale_ma_lsb: 1.272
 
 ## $C^4$ Snap-Limited Differential-Flatness Smoother (`smooth_flatness`)
 
-`klippy/extras/shaper_defs.py` now registers **`smooth_flatness`** directly in Kalico's built-in `INPUT_SMOOTHERS` (and `extruder_smoother.py`). It applies the exact flexible-belt inverse operator $(1 + \frac{2\zeta}{\omega_n}\frac{d}{dt} + \frac{1}{\omega_n^2}\frac{d^2}{dt^2})$ to a $C^2$-smooth septic bell ($t_{\text{sm}} = 0.70 / f_n$), pre-leading inertial belt stretch while keeping peak motor acceleration $\le 1.0\times$ commanded accel:
+`klippy/extras/shaper_defs.py` now registers **`smooth_flatness`** directly in Kalico's built-in `INPUT_SMOOTHERS` (and `extruder_smoother.py`). It applies the exact flexible-belt inverse operator $(1 + \frac{2\zeta}{\omega_n}\frac{d}{dt} + \frac{1}{\omega_n^2}\frac{d^2}{dt^2})$ to a $C^2$-smooth sextic bell ($t_{\text{sm}} = 0.70 / f_n$), pre-leading inertial belt stretch (`1.0×` commanded accel on normal moves; up to `1.17×` L1 peak on rapid short zig-zags):
 
 ```ini
 [input_shaper]

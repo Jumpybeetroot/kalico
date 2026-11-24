@@ -24,8 +24,8 @@
 ```text
 [Host: Kalico Planner + trapq]
   ├─ Toolhead XY ──► smooth_flatness (klippy/extras/shaper_defs.py → chelper/integrate.c)
-  │                    W_flat = (1 + (2ζ/ω_b)·D + (1/ω_b²)·D²) · W0_septic,  t_sm = 0.70 / f_b
-  └─ Extruder E  ──► [Planned fix: smooth onto pure W0_septic, not W_flat]
+  │                    W_flat = (1 + (2ζ/ω_b)·D + (1/ω_b²)·D²) · W0_sextic,  t_sm = 0.70 / f_b
+  └─ Extruder E  ──► [Planned fix: smooth onto pure W0_sextic, not W_flat]
           │
           ▼  (STEP/DIR to Leader only; Follower trapq unlinked via kalico_follower_stepper)
 [MCU: STM32H723 — TIM6_DAC_IRQHandler @ 1–2 kHz, 8 MHz spi2 w/ 500 ns split-read pause]
@@ -33,7 +33,8 @@
   ├─ Read Follower: 0x64 (PID_TORQUE_FLUX_TARGET)
   ├─ Gate:          if valid_mode_ticks >= 2 (two consecutive MODE_MOTION == 3 ticks):
   │    ├─ Equalizer: slow clamped integrator trims delta_p (±0.30 mm) until tau_L == tau_F
-  │    ├─ Write Follower 0xE8 = (uint32_t)leader_target + (uint32_t)pos_offset + (uint32_t)delta_p
+  │    ├─ Lead:      first-order half-tick ZOH extrapolation (+0.5·Δleader_target, reset across drops)
+  │    ├─ Write Follower 0xE8 = (uint32_t)leader_target + (uint32_t)lead + (uint32_t)pos_offset + (uint32_t)delta_p
   │    └─ Decimated E-stop: |leader_err| > 16384 || |follower_err| > 16384 → try_shutdown()
   └─ [Planned] Symmetric analytical FF → 0x67 (PID_VELOCITY_OFFSET) & 0x65 (PID_TORQUE_FLUX_OFFSET)
           │

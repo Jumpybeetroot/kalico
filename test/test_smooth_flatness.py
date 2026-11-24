@@ -47,7 +47,7 @@ def test_smooth_flatness_registered_and_unity_norm():
     # Exact damping moment: int u * w_flat(u) du = -(2*zeta/omega_n)
     assert m1 == pytest.approx(-2.0 * 0.05 / omega_n, rel=1e-4)
     # Exact second moment: int u^2 * w_flat(u) du = int u^2 w0(u) du + 2/omega_n^2
-    # For septic bell w0 on [-h, h]: int u^2 w0(u) du = h^2 / 9
+    # For sextic bell w0 on [-h, h]: int u^2 w0(u) du = h^2 / 9
     expected_m2 = (h * h) / 9.0 + 2.0 / (omega_n * omega_n)
     assert m2 == pytest.approx(expected_m2, rel=1e-4)
 
@@ -79,7 +79,7 @@ def test_smooth_flatness_cancels_belt_pole_in_frequency_domain():
     G_at_fn = 1.0 / complex(0.0, 2.0 * zeta)
     closed_at_fn = G_at_fn * W_at_fn
 
-    # Compare to pure septic bell W_0(j*omega_n) (strictly real, no resonant peak!)
+    # Compare to pure sextic bell W_0(j*omega_n) (strictly real, no resonant peak!)
     re0 = 0.0
     for i in range(n_pts):
         u = -h + i * du
@@ -173,3 +173,69 @@ def test_smooth_flatness_compiles_and_integrates_in_chelper_c():
             - 0.5 * a_val * ((2.0 * 0.05 / omega_n) ** 2),
             rel=1e-3,
         )
+
+
+def test_smooth_flatness_damping_sign_on_velocity_step_in_chelper_c():
+    """Verify the odd damping term has the exact expected lead sign on a 2-move velocity step (no t_offs masking)."""
+    c_src = r"""
+    #include <math.h>
+    #include "integrate.h"
+    #include "trapq.h"
+
+    // Evaluate x_sm(t_eval) WITHOUT shifting by t_offs across a velocity step at t=0:
+    //   m0: x(t) = 0 for t in [-1, 0],  m1: x(t) = v * t for t in [0, 1]
+    double test_vel_step_at_zero(int n, const double *a, double t_sm, double v) {
+        struct smoother sm;
+        if (init_smoother(n, a, t_sm, &sm) != 0)
+            return NAN;
+        struct move m1;
+        m1.print_time = 0.0;
+        m1.move_t = 1.0;
+        m1.start_v = v;
+        m1.half_accel = 0.0;
+        m1.start_pos.x = 0.0;
+        m1.start_pos.y = 0.0;
+        m1.start_pos.z = 0.0;
+        m1.axes_r.x = 1.0;
+        m1.axes_r.y = 0.0;
+        m1.axes_r.z = 0.0;
+        // At t0 = 0, u = t0 - t = -t, so t in [0, h] corresponds to u in [-h, 0].
+        // integrate_move integrates over [u1, u2] = [-h, 0] -> diff(m_hst, zero).
+        smoother_antiderivatives z = calc_antiderivatives(&sm, 0.0);
+        smoother_antiderivatives d = diff_antiderivatives(&sm.m_hst, &z);
+        return integrate_move(&m1, 'x', 0.0, 0.0, &d);
+    }
+    """
+    chelper_dir = REPO_ROOT / "klippy" / "chelper"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+        harness = tmp / "harness_step.c"
+        so_path = tmp / "libtest_flatness_step.so"
+        harness.write_text(c_src)
+        subprocess.run(
+            [
+                "gcc", "-shared", "-fPIC", "-O2",
+                f"-I{chelper_dir}",
+                str(chelper_dir / "integrate.c"),
+                str(harness), "-lm", "-o", str(so_path),
+            ],
+            check=True,
+        )
+        lib = ctypes.CDLL(str(so_path))
+        lib.test_vel_step_at_zero.argtypes = [
+            ctypes.c_int, ctypes.POINTER(ctypes.c_double), ctypes.c_double, ctypes.c_double
+        ]
+        lib.test_vel_step_at_zero.restype = ctypes.c_double
+
+        f_n = 120.0
+        v_val = 100.0
+        C0, t_sm = shaper_defs.get_flatness_smoother(f_n, damping_ratio=0.0, normalize_coeffs=False)
+        Cd, _ = shaper_defs.get_flatness_smoother(f_n, damping_ratio=0.2, normalize_coeffs=False)
+        x0 = lib.test_vel_step_at_zero(len(C0), (ctypes.c_double * len(C0))(*C0), t_sm, v_val)
+        xd = lib.test_vel_step_at_zero(len(Cd), (ctypes.c_double * len(Cd))(*Cd), t_sm, v_val)
+        # Positive damping (2*zeta/omega_n)*D leads the velocity step, so x_sm(0) must increase:
+        # delta = v * int_{-h}^{0} (-u) * (2*zeta/omega_n) * w0'(u) du
+        #       = v * (2*zeta/omega_n) * int_{-h}^{0} w0(u) du = v * (zeta / omega_n)
+        omega_n = 2.0 * math.pi * f_n
+        expected_delta = v_val * (0.2 / omega_n)
+        assert (xd - x0) == pytest.approx(expected_delta, rel=1e-4)

@@ -42,12 +42,15 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 ### B. Pipelined Sub-Register Serialization (`pause` / `resume`)
 - TMC4671 uses multiplexed sub-registers (write address to `0x01`/`0x4E`, then access data on `0x00`/`0x4D`). Klipper host executes these as two separate SPI transactions.
 - Interleaving a `TIM6` SPI read between those two transactions corrupts the TMC4671's internal read-fetch state machine.
-- `tmc4671_sync.py` wraps Leader and Follower `get_register` / `set_register` / `set_register_once` in `tmc4671_sync_pause` / `tmc4671_sync_resume` while sync is active. Do not bypass these wrappers during active sync, and keep `tmc4671.py:get_status()` **zero-SPI**.
+- `tmc4671_sync.py` wraps Leader and Follower `get_register` / `set_register` / `set_register_once` in `tmc4671_sync_pause` / `tmc4671_sync_resume` while sync is active **for multiplexed sub-registers only** (`name_to_reg[reg_name][1] is not None`); single-frame direct registers (such as periodic `STATUS_FLAGS`) are bus-serialized by `kalico_spi_active` without incurring a host round-trip pause. MCU `TIM6` enforces a ~50 ms auto-resume timeout and counts `paused_count`.
+- Always write biquad registers via `mcu_tmc.set_register` using explicit register names (never raw `tmc_spi.reg_write` or contiguous offset arithmetic, which skips the reserved offset-3 gap and bypasses pause wrappers), and keep `tmc4671.py:get_status()` **zero-SPI**.
 
-### C. Mode-Second Safety Gate & 2-Tick Debounce
+### C. Mode-Second Safety Gate, Timer Clocking & Lifecycle
 - In `TIM6_DAC_IRQHandler`, ALWAYS read `MODE_RAMP_MODE_MOTION` (`0x63`) **after** reading target registers (`0x68` / `0x64`), and require `valid_mode_ticks >= 2` before acting:
-  - In `torque_mirror`: force Follower torque/flux target (`0xE4`) to `0` if `valid_mode_ticks < 2`.
-  - In `position_equalizer`: skip equalizer update, skip Follower `0xE8` write, and skip following-error E-stop if `valid_mode_ticks < 2` (Follower holds its last safe position).
+  - In `torque_mirror`: force Follower torque/flux target (`0xE4`) to `0` if `valid_mode_ticks < 2`; hardware STEP/DIR owns Leader `0x68`, and decimated E-stop checks `0x68` vs `0x6B`.
+  - In `position_equalizer`: skip equalizer update, skip Follower `0xE8` write, reset `has_prev_leader_target`, and skip following-error E-stop if `valid_mode_ticks < 2` (Follower holds its last safe position).
+- On STM32H7 (`D2PPRE1 = /2`, `TIMPRE = 0`), `TIM6` kernel clock is **2× APB PCLK** when `CONFIG_CLOCK_FREQ / pclk > 1`. Latch `PSC`/`ARR` with `TIM6->EGR = TIM_EGR_UG`, clear `SR`, and zero `CNT` before enabling IRQ.
+- `DECL_SHUTDOWN(tmc4671_sync_shutdown)` stops `TIM6` on MCU shutdown; `on_restart=True` sends `tmc4671_sync_stop` on soft host `RESTART`; `command_tmc4671_sync_start` calls `stop_awd_hardware_engine()` before mutating state; `cmd_SYNC_START`/`cmd_SYNC_STOP` call `toolhead.wait_moves()` first; motor disable auto-stops active sync; only one `[tmc4671_sync]` instance is allowed per MCU.
 
 ### D. Wrap-Safe 32-Bit Modular Arithmetic & E-Stop Bounds
 - TMC4671 `PID_POSITION_TARGET` (`0x68`) and `PID_POSITION_ACTUAL` (`0x6B`) are 32-bit wrapping counters (65,536 counts/rev).
@@ -74,7 +77,7 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 - **Do NOT use TMC4671 Q2.30 hardware feedforward registers** (Datasheet §4.8.3 notes insufficient gain). Use MCU software feedforward via `0x67` (`PID_VELOCITY_OFFSET`) and `0x65` (`PID_TORQUE_FLUX_OFFSET`).
 
 ### H. `smooth_flatness` Smoother Rules
-- `smooth_flatness` in `klippy/extras/shaper_defs.py` applies $(1 + \frac{2\zeta}{\omega_b}D + \frac{1}{\omega_b^2}D^2)$ to the septic bell $w_0(\tau) = \frac{35}{16}(1-4\tau^2)^3$ over $t_{\text{sm}} = 0.70/f_b$.
+- `smooth_flatness` in `klippy/extras/shaper_defs.py` applies $(1 + \frac{2\zeta}{\omega_b}D + \frac{1}{\omega_b^2}D^2)$ to the sextic bell $w_0(\tau) = \frac{35}{16}(1-4\tau^2)^3$ over $t_{\text{sm}} = 0.70/f_b$.
 - Must be tuned to the **locked-rotor** belt frequency $f_b$ (not the lower coupled servo+belt ringdown peak).
 - Known open follow-ups tracked in `docs/AWD_ARCHITECTURE_HANDOFF.md`: expose `damping_ratio` in `input_shaper.py` for smoothers (currently hardcoded to `0.05`) and project extruder smoothing onto pure $W_0$ instead of $W_{\text{flat}}$.
 

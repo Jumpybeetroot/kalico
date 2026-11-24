@@ -284,11 +284,12 @@ def get_flatness_smoother(
 
     Applies the exact flexible-belt inverse operator
     ``(1 + (2*zeta/omega_n)*d/dt + (1/omega_n^2)*d^2/dt^2)`` to a C2-smooth
-    septic bell ``w0(tau) = (35/16)*(1 - 4*tau^2)^3`` on ``tau in [-1/2, 1/2]``
+    sextic bell ``w0(tau) = (35/16)*(1 - 4*tau^2)^3`` on ``tau in [-1/2, 1/2]``
     with window ``t_sm = 0.70 / shaper_freq``. Because ``w0`` and its first two
     derivatives vanish at the window endpoints, the combined kernel cancels the
-    primary belt resonance and pre-leads inertial belt stretch with ~40% less
-    corner rounding than MZV and bounded snap (peak motor accel <= 1.0x).
+    primary belt resonance and pre-leads inertial belt stretch with ~37% less
+    corner rounding than ``smooth_mzv`` (1.0x accel on normal moves; up to
+    1.17x L1 peak on rapid short zig-zags).
     """
     alpha = 0.70
     zeta = 0.05 if damping_ratio is None else float(damping_ratio)
