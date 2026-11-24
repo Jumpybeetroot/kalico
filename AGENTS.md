@@ -28,6 +28,7 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 | `test/test_tmc4671_sync_config.py` | Unit tests + host-compiled C tests for equalizer/slosh math and STM32H7-stubbed `TIM6_DAC_IRQHandler` (`-Wall -Wextra -Werror`). |
 | `test/test_smooth_flatness.py` | Frequency-domain pole-zero cancellation tests + host-compiled `klippy/chelper/integrate.c` parabola pre-lead verification. |
 | `docs/AWD_ARCHITECTURE_HANDOFF.md` | Full architecture handoff, research findings, caveats, and review checklist. |
+| `docs/AWD_UPGRADE_ROADMAP.md` | Hardware-agnostic staged upgrade roadmap (Stages 0–5) and prerequisites for each software feature. |
 | `README_AWD.md` | Operator setup, telemetry interpretation, and stress-testing guide. |
 
 ---

@@ -209,3 +209,4 @@ smoother_freq_y: 123.5
 * **`test/test_tmc4671_sync_config.py`** / **`test/test_smooth_flatness.py`** — Host-compiled C unit tests exercising `src/tmc4671_sync.c` (equalizer math + STM32H7-stubbed `TIM6_DAC_IRQHandler`) and `klippy/chelper/integrate.c` (`smooth_flatness`).
 * **`AGENTS.md`** — Architectural rules, TMC4671 silicon invariants, and verification commands. **Read this before modifying anything in this module.**
 * **`docs/AWD_ARCHITECTURE_HANDOFF.md`** — Full architecture handoff, research findings, open caveats, and code-review checklist.
+* **`docs/AWD_UPGRADE_ROADMAP.md`** — Hardware-agnostic staged upgrade roadmap (Stages 0–5) with mechanical, dynamic, and capability prerequisites for each feature.
