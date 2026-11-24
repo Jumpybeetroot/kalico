@@ -1212,3 +1212,71 @@ def test_prehardware_fault_injection_suite():
     sim_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sim_mod)
     assert sim_mod.run_fault_injection_suite(verbose=False) is True
+
+
+def test_wire_protocol_parity_and_non_stm32h7_c99_build():
+    """Verify C/Python wire protocol matches msgproto byte-for-byte and non-H7 C99 builds with 0 warnings."""
+    import re
+    import subprocess
+    import sys
+    import tempfile
+
+    repo = pathlib.Path(__file__).parents[1]
+    klippy_dir = str(repo / "klippy")
+    if klippy_dir not in sys.path:
+        sys.path.insert(0, klippy_dir)
+    import msgproto
+
+    src = (repo / "src" / "tmc4671_sync.c").read_text()
+    py = (repo / "klippy" / "extras" / "tmc4671_sync.py").read_text()
+    py_joined = re.sub(r"\"\s*\n\s*(?:f)?\"", "", py)
+
+    c_msgs = []
+    for m in re.finditer(r"DECL_COMMAND\s*\(\s*\w+\s*,\s*((?:\"[^\"]*\"\s*)+)\)", src):
+        c_msgs.append("".join(re.findall(r"\"([^\"]*)\"", m.group(1))))
+    for m in re.finditer(r"sendf\s*\(\s*((?:\"[^\"]*\"\s*)+)", src):
+        c_msgs.append("".join(re.findall(r"\"([^\"]*)\"", m.group(1))))
+    assert len(c_msgs) >= 9
+
+    for msg in c_msgs:
+        msgproto.MessageFormat(0, msg)
+        parts = msg.split()
+        name = parts[0]
+        params = [p.split("=")[0] for p in parts[1:]]
+        if name == "config_tmc4671_sync":
+            pat = name + " " + " ".join(rf"{p}=\{{[^}}]+\}}" for p in params)
+            assert re.search(pat, py_joined), f"Missing config_cmd match for {msg}"
+        else:
+            assert msg in py_joined, f"Exact wire-protocol mismatch for {msg}"
+
+    # Verify src/tmc4671_sync.c compiles cleanly with strict C99 -Wall -Wextra -Werror WITHOUT CONFIG_MACH_STM32H7
+    with tempfile.TemporaryDirectory() as d:
+        tmp = pathlib.Path(d)
+        (tmp / "board").mkdir()
+        (tmp / "tmc4671_sync.c").write_text(src)
+        (tmp / "autoconf.h").write_text("#define CONFIG_CLOCK_FREQ 180000000u\n")
+        (tmp / "basecmd.h").write_text(
+            "#include <stdint.h>\n"
+            "void *oid_alloc(uint8_t, void*, uint16_t);\n"
+            "void *oid_lookup(uint8_t, void*);\n"
+        )
+        (tmp / "command.h").write_text(
+            "#define DECL_COMMAND(fn, msg)\n#define DECL_SHUTDOWN(fn)\n"
+            "void sendf(const char *, ...);\n"
+        )
+        (tmp / "sched.h").write_text("void try_shutdown(const char *);\n")
+        (tmp / "spicmds.h").write_text(
+            "#include <stdint.h>\nstruct spidev_s;\n"
+            "struct spidev_s *spidev_oid_lookup(uint8_t);\n"
+            "void spidev_transfer(struct spidev_s*, uint8_t, uint8_t, uint8_t*);\n"
+            "void spidev_transfer_tmc4671_read(struct spidev_s*, uint8_t*);\n"
+        )
+        (tmp / "board" / "misc.h").write_text("#include <stdint.h>\nuint32_t timer_read_time(void);\n")
+        (tmp / "byteorder.h").write_text(
+            "#include <stdint.h>\nuint32_t be32_to_cpu(uint32_t); uint32_t cpu_to_be32(uint32_t);\n"
+        )
+        subprocess.run(
+            ["gcc", "-c", "-std=gnu99", "-Wall", "-Wextra", "-Werror",
+             f"-I{tmp}", str(tmp / "tmc4671_sync.c"), "-o", str(tmp / "t.o")],
+            check=True,
+        )

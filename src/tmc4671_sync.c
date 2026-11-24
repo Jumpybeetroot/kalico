@@ -296,7 +296,7 @@ DECL_COMMAND(command_tmc4671_sync_resume, "tmc4671_sync_resume oid=%c");
 
 extern volatile uint8_t kalico_spi_active;
 
-static inline int32_t
+static inline __attribute__((unused)) int32_t
 tmc4671_equalizer_step(struct tmc4671_sync_s *sync, int16_t tau_leader,
                        int16_t tau_follower, uint8_t active)
 {
@@ -334,7 +334,7 @@ tmc4671_equalizer_step(struct tmc4671_sync_s *sync, int16_t tau_leader,
     return sync->trim_counts;
 }
 
-static inline void
+static inline __attribute__((unused)) void
 tmc4671_ff_step(struct tmc4671_sync_s *sync, int32_t delta_tgt, uint8_t has_vel,
                 int64_t accel_counts, uint8_t has_accel,
                 int32_t *vel_out, int16_t *torque_out)
@@ -376,7 +376,7 @@ tmc4671_ff_step(struct tmc4671_sync_s *sync, int32_t delta_tgt, uint8_t has_vel,
     *torque_out = t_ff;
 }
 
-static inline void
+static inline __attribute__((unused)) void
 tmc4671_write_reg_both(struct tmc4671_sync_s *sync, uint8_t write_addr, uint32_t val)
 {
     uint32_t be_val = cpu_to_be32(val);
@@ -388,7 +388,7 @@ tmc4671_write_reg_both(struct tmc4671_sync_s *sync, uint8_t write_addr, uint32_t
     spidev_transfer(sync->follower_spi, 0, 5, msg_f);
 }
 
-static inline uint32_t
+static inline __attribute__((unused)) uint32_t
 tmc4671_apply_slosh_damping(uint32_t target_tf, int32_t v_leader,
                             int32_t v_follower, uint16_t slosh_gain_q8)
 {

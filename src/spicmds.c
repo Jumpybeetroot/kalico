@@ -162,7 +162,7 @@ spidev_transfer_tmc4671_read(struct spidev_s *spi, uint8_t *data)
         spi_transfer(spi->spi_config, 0, 1, data);
 
     // 500ns delay after address byte for high-speed reads (datasheet >2MHz)
-    uint32_t end = timer_read_time() + (timer_from_us(1) / 2);
+    uint32_t end = timer_read_time() + ((timer_from_us(1) + 1) / 2);
     while (timer_is_before(timer_read_time(), end))
         asm volatile ("nop");
 
