@@ -26,8 +26,8 @@ from .tmc4671_regs import (
 from .tmc4671_biquad import (
     BiquadFilter, BIQUAD_FILTER_TYPES, BIQUAD_FILTER_TARGETS,
     BIQUAD_COEFF_REGISTERS,
-    biquad_lpf, biquad_notch, biquad_apf,
-    biquad_tmc
+    biquad_lpf, biquad_notch, biquad_notch_depth, biquad_apf,
+    biquad_tmc, validate_tmc_biquad_q29
 )
 from .tmc4671_profiles import (
     ConfigWithDefaults, BUILTIN_MOTORS, BUILTIN_BOARDS
@@ -1443,6 +1443,8 @@ class TMC4671:
         self.brake_enable = config.getboolean('brake_enable', False)
         self.tune_current_pid = config.getboolean('tune_current_pid', False)
         self.tune_motion_pid = config.getboolean('tune_motion_pid', False)
+        self.biquad_strict_validation = config.getboolean(
+            'biquad_strict_validation', True)
 
         self.biquad_filters = {}
         for target in BIQUAD_FILTER_TARGETS.keys():
@@ -1467,10 +1469,16 @@ class TMC4671:
                 above=0.0,
                 default=2**-0.5,
             )
+            depth_db = config.getfloat(
+                f"biquad_{target}_depth_db",
+                default=None,
+                below=0.0,
+            )
             self.biquad_filters[target] = BiquadFilter(
                 type=filter_type,
                 freq=freq,
                 slope=slope,
+                depth_db=depth_db,
             )
 
     def enable_biquad(self, enable_field, *biquad):
@@ -2328,12 +2336,31 @@ class TMC4671:
         if biquad_filter.type == "lpf":
             params = biquad_lpf(freq_s, biquad_filter.freq, biquad_filter.slope)
         elif biquad_filter.type == "notch":
-            params = biquad_notch(freq_s, biquad_filter.freq, biquad_filter.slope)
+            if biquad_filter.depth_db is not None:
+                params = biquad_notch_depth(
+                    freq_s, biquad_filter.freq, biquad_filter.slope, biquad_filter.depth_db
+                )
+            else:
+                params = biquad_notch(freq_s, biquad_filter.freq, biquad_filter.slope)
         elif biquad_filter.type == "apf":
             params = biquad_apf(freq_s, biquad_filter.freq, biquad_filter.slope)
 
         if enabled and params is not None:
-            self.enable_biquad(register, *biquad_tmc(*params))
+            q29 = biquad_tmc(*params)
+            if getattr(self, "biquad_strict_validation", True):
+                a1, a2, _r, b0, b1, b2 = q29
+                try:
+                    metrics = validate_tmc_biquad_q29(a1, a2, b0, b1, b2)
+                    logging.info(
+                        "Validated %s Q3.29 biquad: r_max=%.6f, dc_err=%.2e, |1/A|_inf=%.1f",
+                        register,
+                        metrics["r_max"],
+                        metrics["dc_err"],
+                        metrics["pole_gain_inf"],
+                    )
+                except ValueError as e:
+                    raise self.printer.command_error(str(e))
+            self.enable_biquad(register, *q29)
 
 
     def _setup_filters(self) -> None:
@@ -3002,23 +3029,32 @@ class TMC4671:
             "FREQUENCY", minval=0, maxval=4 * TMC_FREQUENCY, default=current_filter.freq,
         )
         slope = gcmd.get_float("SLOPE", above=0.0, default=current_filter.slope)
+        # Optional DEPTH_DB for depth-limited notch (e.g. -12.0); pass DEPTH_DB=0 to
+        # clear back to legacy infinite-depth notch.
+        depth_param = gcmd.get_float("DEPTH_DB", default=None, maxval=0.0)
+        if depth_param is None:
+            depth_db = current_filter.depth_db if filter_type == "notch" else None
+        elif depth_param == 0.0:
+            depth_db = None
+        else:
+            depth_db = depth_param
         enabled = str(freq > 0)
 
-        self.biquad_filters[biquad_target] = BiquadFilter(
-            type=filter_type, freq=freq, slope=slope,
+        new_filter = BiquadFilter(
+            type=filter_type, freq=freq, slope=slope, depth_db=depth_db,
         )
 
         # TMC4671 silicon zero-resets internal biquad state on every coefficient
         # write; wait for queued moves to finish before mutating filter registers.
         toolhead = self.printer.lookup_object('toolhead')
         toolhead.wait_moves()
-        self._setup_filter(
-            BIQUAD_FILTER_TARGETS[biquad_target], self.biquad_filters[biquad_target]
-        )
+        self._setup_filter(BIQUAD_FILTER_TARGETS[biquad_target], new_filter)
+        self.biquad_filters[biquad_target] = new_filter
         toolhead.dwell(0.2)
+        depth_str = f", depth_db={depth_db}" if depth_db is not None else ""
         gcmd.respond_info(
             f"Configured {biquad_target} biquad filter: filter={filter_type}, "
-            f"freq={freq}, slope={slope}, enabled={enabled}"
+            f"freq={freq}, slope={slope}{depth_str}, enabled={enabled}"
         )
 
     cmd_TMC_DEBUG_VOLTAGE_help = "Measure and report VM and FOC voltages (Ud, Uq)"
