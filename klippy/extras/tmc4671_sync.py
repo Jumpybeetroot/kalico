@@ -43,19 +43,24 @@ def calc_trajectory_decimation(sync_rate, trajectory_rate):
 
 def calc_equalizer_params(
     sync_rate,
-    bandwidth_hz=8.0,
+    bandwidth_hz=2.0,
     max_trim_mm=0.30,
     deadband_ma=40.0,
     rotation_distance=40.0,
     current_scale_ma_lsb=1.272,
     position_stiffness_lsb_per_count=6.25,
 ):
-    """Compute MCU integer parameters (eq_gain_q16, eq_deadband, max_trim_counts)."""
+    """Compute MCU integer parameters (eq_gain_q16, eq_deadband, max_trim_counts).
+
+    Setting ``bandwidth_hz=0.0`` disables equalizer trim integration cleanly
+    (``eq_gain_q16=0``) while keeping dual-position mirroring active for A/B
+    baseline testing.
+    """
     if sync_rate < 100:
         raise ValueError("sync_rate must be at least 100 Hz")
-    if not (0.2 <= bandwidth_hz <= 30.0):
+    if bandwidth_hz != 0.0 and not (0.2 <= bandwidth_hz <= 30.0):
         raise ValueError(
-            f"equalizer_bandwidth_hz ({bandwidth_hz}) must be in [0.2, 30.0] Hz"
+            f"equalizer_bandwidth_hz ({bandwidth_hz}) must be 0.0 (off) or in [0.2, 30.0] Hz"
         )
     if bandwidth_hz > 0.1 * sync_rate:
         raise ValueError(
@@ -84,17 +89,76 @@ def calc_equalizer_params(
     deadband_lsb = int(round(deadband_ma / float(current_scale_ma_lsb)))
     deadband_lsb = min(max(deadband_lsb, 0), 32767)
 
-    # First-order equalizer crossover: omega_eq = 2*pi*f_eq = K_loop * k_eq * f_sync
-    # -> k_eq [counts/(LSB*tick)] = (2*pi*f_eq) / (f_sync * K_loop)
-    omega_eq = 2.0 * math.pi * float(bandwidth_hz)
-    k_counts_per_lsb_tick = omega_eq / (
-        float(sync_rate) * max(float(position_stiffness_lsb_per_count), 0.1)
-    )
-    eq_gain_q16 = max(1, int(round(k_counts_per_lsb_tick * 65536.0)))
-    if eq_gain_q16 > 0xFFFFFFFF:
-        raise ValueError("computed eq_gain_q16 exceeds uint32 range")
+    if bandwidth_hz == 0.0:
+        eq_gain_q16 = 0
+    else:
+        # First-order equalizer crossover: omega_eq = 2*pi*f_eq = K_loop * k_eq * f_sync
+        # -> k_eq [counts/(LSB*tick)] = (2*pi*f_eq) / (f_sync * K_loop)
+        omega_eq = 2.0 * math.pi * float(bandwidth_hz)
+        k_counts_per_lsb_tick = omega_eq / (
+            float(sync_rate) * max(float(position_stiffness_lsb_per_count), 0.1)
+        )
+        eq_gain_q16 = max(1, int(round(k_counts_per_lsb_tick * 65536.0)))
+        if eq_gain_q16 > 0xFFFFFFFF:
+            raise ValueError("computed eq_gain_q16 exceeds uint32 range")
 
     return eq_gain_q16, deadband_lsb, max_trim_counts
+
+
+def calc_equalizer_hardening_params(
+    sync_rate,
+    lpf_hz=2.5,
+    freeze_vel_mm_s=100.0,
+    freeze_accel_mm_s2=2000.0,
+    rotation_distance=40.0,
+):
+    """Compute MCU integer parameters (lpf_alpha_q16, freeze_vel, freeze_accel).
+
+    Any parameter set to 0.0 disables that specific guard independently for
+    step-by-step A/B testing against baseline behavior.
+    """
+    if sync_rate < 100:
+        raise ValueError("sync_rate must be at least 100 Hz")
+    if rotation_distance <= 0.0:
+        raise ValueError("rotation_distance must be positive")
+    if lpf_hz < 0.0:
+        raise ValueError("equalizer_lpf_hz must be non-negative")
+    if lpf_hz > 0.25 * sync_rate:
+        raise ValueError(
+            f"equalizer_lpf_hz ({lpf_hz}) exceeds 25% of sync_rate ({sync_rate})"
+        )
+    if freeze_vel_mm_s < 0.0:
+        raise ValueError("equalizer_freeze_velocity_mm_s must be non-negative")
+    if freeze_accel_mm_s2 < 0.0:
+        raise ValueError("equalizer_freeze_accel_mm_s2 must be non-negative")
+
+    if lpf_hz == 0.0:
+        lpf_alpha_q16 = 0
+    else:
+        alpha = 1.0 - math.exp(-2.0 * math.pi * float(lpf_hz) / float(sync_rate))
+        lpf_alpha_q16 = max(1, min(65535, int(round(alpha * 65536.0))))
+
+    counts_per_mm = TMC4671_COUNTS_PER_REV / float(rotation_distance)
+    if freeze_vel_mm_s == 0.0:
+        freeze_vel_counts = 0
+    else:
+        freeze_vel_counts = max(
+            1, int(round(float(freeze_vel_mm_s) * counts_per_mm / float(sync_rate)))
+        )
+        if freeze_vel_counts > 0xFFFFFFFF:
+            raise ValueError("computed freeze_vel_counts exceeds uint32 range")
+
+    if freeze_accel_mm_s2 == 0.0:
+        freeze_accel_counts = 0
+    else:
+        freeze_accel_counts = max(
+            1,
+            int(round(float(freeze_accel_mm_s2) * counts_per_mm / (float(sync_rate) ** 2))),
+        )
+        if freeze_accel_counts > 0xFFFFFFFF:
+            raise ValueError("computed freeze_accel_counts exceeds uint32 range")
+
+    return lpf_alpha_q16, freeze_vel_counts, freeze_accel_counts
 
 
 class TMC4671Sync:
@@ -128,13 +192,22 @@ class TMC4671Sync:
         except ValueError as e:
             raise config.error(f"[tmc4671_sync {self.name}]: {e}")
 
-        # Position-equalizer parameters (used when sync_mode: position_equalizer)
+        # Position-equalizer parameters (used when sync_mode: position_equalizer).
+        # Each hardening feature can be disabled individually (0.0 / False) or
+        # toggled live via SYNC_TUNE_<NAME> for clean A/B baseline comparisons.
         self.equalizer_bandwidth_hz = config.getfloat(
-            "equalizer_bandwidth_hz", 8.0, minval=0.2, maxval=30.0)
+            "equalizer_bandwidth_hz", 2.0, minval=0.0, maxval=30.0)
         self.equalizer_max_trim_mm = config.getfloat(
             "equalizer_max_trim_mm", 0.30, minval=0.01, maxval=5.0)
         self.equalizer_deadband_ma = config.getfloat(
             "equalizer_deadband_ma", 40.0, minval=0.0, maxval=1000.0)
+        self.equalizer_lpf_hz = config.getfloat(
+            "equalizer_lpf_hz", 2.5, minval=0.0, maxval=250.0)
+        self.equalizer_freeze_velocity_mm_s = config.getfloat(
+            "equalizer_freeze_velocity_mm_s", 100.0, minval=0.0, maxval=5000.0)
+        self.equalizer_freeze_accel_mm_s2 = config.getfloat(
+            "equalizer_freeze_accel_mm_s2", 2000.0, minval=0.0, maxval=500000.0)
+        self.equalizer_zoh_lead = config.getboolean("equalizer_zoh_lead", True)
         self._rotation_distance_configured = config.getfloat(
             "rotation_distance", None, above=0.0)
         self.equalizer_rotation_distance = (
@@ -148,6 +221,17 @@ class TMC4671Sync:
             "equalizer_position_stiffness", 6.25, above=0.1)
         self.equalizer_gain_override = config.getint(
             "equalizer_gain_q16", None, minval=0, maxval=0xFFFFFFFF)
+        # Save config defaults so SYNC_TUNE_<NAME> PRESET=config can restore them
+        self._config_eq_defaults = {
+            "bandwidth_hz": self.equalizer_bandwidth_hz,
+            "max_trim_mm": self.equalizer_max_trim_mm,
+            "deadband_ma": self.equalizer_deadband_ma,
+            "lpf_hz": self.equalizer_lpf_hz,
+            "freeze_vel_mm_s": self.equalizer_freeze_velocity_mm_s,
+            "freeze_accel_mm_s2": self.equalizer_freeze_accel_mm_s2,
+            "zoh_lead": self.equalizer_zoh_lead,
+            "gain_override": self.equalizer_gain_override,
+        }
         # Optional differential velocity slosh damper for torque_mirror mode (Q8.8)
         slosh_gain = config.getfloat(
             "slosh_damp_gain", 0.0, minval=0.0, maxval=255.0)
@@ -183,11 +267,14 @@ class TMC4671Sync:
             desc=f"Start TMC4671 Leader/Follower sync for {self.name}"
         )
         gcode.register_command(
+            f"SYNC_TUNE_{self.name.upper()}", self.cmd_SYNC_TUNE,
+            desc=f"Live-toggle equalizer knobs or presets (baseline/hardened/mirror_only/config) for {self.name}"
+        )
+        gcode.register_command(
             f"SPI_TEST_{self.name.upper()}", self.cmd_SPI_TEST,
             desc=f"SPI integrity test for TMC4671 drivers in {self.name}"
         )
 
-        
     def _recompute_equalizer_params(self):
         eq_gain_q16, eq_deadband, max_trim_counts = calc_equalizer_params(
             self.sync_rate,
@@ -198,11 +285,21 @@ class TMC4671Sync:
             current_scale_ma_lsb=self.equalizer_current_scale_ma_lsb,
             position_stiffness_lsb_per_count=self.equalizer_position_stiffness,
         )
+        lpf_alpha_q16, freeze_vel, freeze_accel = calc_equalizer_hardening_params(
+            self.sync_rate,
+            lpf_hz=self.equalizer_lpf_hz,
+            freeze_vel_mm_s=self.equalizer_freeze_velocity_mm_s,
+            freeze_accel_mm_s2=self.equalizer_freeze_accel_mm_s2,
+            rotation_distance=self.equalizer_rotation_distance,
+        )
         if self.equalizer_gain_override is not None:
             eq_gain_q16 = self.equalizer_gain_override
         self.eq_gain_q16 = eq_gain_q16
         self.eq_deadband = eq_deadband
         self.max_trim_counts = max_trim_counts
+        self.eq_lpf_alpha_q16 = lpf_alpha_q16
+        self.eq_freeze_vel_counts = freeze_vel
+        self.eq_freeze_accel_counts = freeze_accel
 
     def handle_mcu_identify(self):
         # Look up the TMC4671 driver objects
@@ -264,6 +361,14 @@ class TMC4671Sync:
             f"eq_gain_q16={self.eq_gain_q16} eq_deadband={self.eq_deadband} "
             f"max_trim={self.max_trim_counts} slosh_gain_q8={self.slosh_gain_q8}"
         )
+        mcu.add_config_cmd(
+            f"tmc4671_sync_config_eq oid={self.sync_oid} "
+            f"eq_gain_q16={self.eq_gain_q16} eq_deadband={self.eq_deadband} "
+            f"max_trim={self.max_trim_counts} lpf_alpha_q16={self.eq_lpf_alpha_q16} "
+            f"freeze_vel={self.eq_freeze_vel_counts} "
+            f"freeze_accel={self.eq_freeze_accel_counts} "
+            f"zoh_lead={1 if self.equalizer_zoh_lead else 0}"
+        )
         # Ensure soft RESTART stops TIM6 before host re-runs TMC4671 register init
         mcu.add_config_cmd(
             f"tmc4671_sync_stop oid={self.sync_oid}", on_restart=True
@@ -272,9 +377,15 @@ class TMC4671Sync:
         self.cmd_sync_status = mcu.lookup_query_command(
             "tmc4671_sync_status oid=%c",
             "tmc4671_sync_status_response oid=%c cycle_count=%u overrun_count=%u"
-            " paused_count=%u last_leader_value=%u last_follower_value=%u"
-            " trim_counts=%i max_isr_cycles=%u last_isr_cycles=%u",
+            " paused_count=%u eq_frozen_count=%u last_leader_value=%u"
+            " last_follower_value=%u trim_counts=%i max_isr_cycles=%u"
+            " last_isr_cycles=%u",
             oid=self.sync_oid
+        )
+        self.cmd_sync_config_eq = mcu.lookup_command(
+            "tmc4671_sync_config_eq oid=%c eq_gain_q16=%u eq_deadband=%hu"
+            " max_trim=%i lpf_alpha_q16=%hu freeze_vel=%u freeze_accel=%u"
+            " zoh_lead=%c"
         )
         self.cmd_sync_stop = mcu.lookup_command("tmc4671_sync_stop oid=%c")
         self.cmd_sync_start = mcu.lookup_command(
@@ -539,6 +650,7 @@ class TMC4671Sync:
         cycle_count = params['cycle_count']
         overrun_count = params['overrun_count']
         paused_count = params['paused_count']
+        eq_frozen_count = params['eq_frozen_count']
         last_leader_value = params['last_leader_value']
         last_follower_value = params['last_follower_value']
         trim_counts = params['trim_counts']
@@ -563,15 +675,129 @@ class TMC4671Sync:
                            f"Cycles: {cycle_count}\n"
                            f"Overruns: {overrun_count}\n"
                            f"Paused frames: {paused_count}\n"
+                           f"Frozen frames: {eq_frozen_count}\n"
                            f"Torque Target: leader={tau_l_lsb} LSB ({tau_l_ma:.0f} mA) "
                            f"follower={tau_f_lsb} LSB ({tau_f_ma:.0f} mA) "
                            f"diff={tau_l_lsb - tau_f_lsb} LSB\n"
                            f"Equalizer Trim: {trim_counts} counts ({trim_um:+.1f} um / "
                            f"clamp +/-{self.max_trim_counts})\n"
+                           f"Equalizer Config: bw={self.equalizer_bandwidth_hz:.2f}Hz "
+                           f"lpf={self.equalizer_lpf_hz:.2f}Hz "
+                           f"freeze_v={self.equalizer_freeze_velocity_mm_s:.1f}mm/s "
+                           f"freeze_a={self.equalizer_freeze_accel_mm_s2:.0f}mm/s^2 "
+                           f"zoh_lead={'on' if self.equalizer_zoh_lead else 'off'}\n"
                            f"Rates: sync={self.sync_rate} Hz "
                            f"trajectory={traj_rate} Hz (decim={self.trajectory_decimation})\n"
                            f"ISR duration: last={last_isr_us:.1f}us "
                            f"max={max_isr_us:.1f}us / budget={period_us:.1f}us")
+
+    def cmd_SYNC_TUNE(self, gcmd):
+        if not hasattr(self, 'cmd_sync_config_eq'):
+            gcmd.respond_info("TMC4671 Sync not fully initialized yet.")
+            return
+
+        preset = gcmd.get("PRESET", None)
+        if preset is not None:
+            preset_key = preset.strip().lower()
+            if preset_key == "config":
+                d = self._config_eq_defaults
+                self.equalizer_bandwidth_hz = d["bandwidth_hz"]
+                self.equalizer_max_trim_mm = d["max_trim_mm"]
+                self.equalizer_deadband_ma = d["deadband_ma"]
+                self.equalizer_lpf_hz = d["lpf_hz"]
+                self.equalizer_freeze_velocity_mm_s = d["freeze_vel_mm_s"]
+                self.equalizer_freeze_accel_mm_s2 = d["freeze_accel_mm_s2"]
+                self.equalizer_zoh_lead = d["zoh_lead"]
+                self.equalizer_gain_override = d["gain_override"]
+            elif preset_key == "baseline":
+                # Pre-hardening baseline: raw 8 Hz equalizer, no LPF, no freeze, no ZOH lead
+                self.equalizer_bandwidth_hz = 8.0
+                self.equalizer_lpf_hz = 0.0
+                self.equalizer_freeze_velocity_mm_s = 0.0
+                self.equalizer_freeze_accel_mm_s2 = 0.0
+                self.equalizer_zoh_lead = False
+                self.equalizer_gain_override = None
+            elif preset_key == "hardened":
+                # Recommended anti-runout hardened defaults
+                self.equalizer_bandwidth_hz = 2.0
+                self.equalizer_lpf_hz = 2.5
+                self.equalizer_freeze_velocity_mm_s = 100.0
+                self.equalizer_freeze_accel_mm_s2 = 2000.0
+                self.equalizer_zoh_lead = True
+                self.equalizer_gain_override = None
+            elif preset_key == "mirror_only":
+                # Pure dual-position mirroring with equalizer trim disabled
+                self.equalizer_bandwidth_hz = 0.0
+                self.equalizer_lpf_hz = 0.0
+                self.equalizer_freeze_velocity_mm_s = 0.0
+                self.equalizer_freeze_accel_mm_s2 = 0.0
+                self.equalizer_zoh_lead = False
+                self.equalizer_gain_override = None
+            else:
+                raise gcmd.error(
+                    f"Unknown PRESET '{preset}' (valid: config, baseline, hardened, mirror_only)"
+                )
+
+        # Individual per-knob overrides (0 disables that feature independently)
+        bw = gcmd.get_float("BANDWIDTH", None, minval=0.0, maxval=30.0)
+        if bw is not None:
+            self.equalizer_bandwidth_hz = bw
+            self.equalizer_gain_override = None
+        max_trim = gcmd.get_float("MAX_TRIM_MM", None, minval=0.01, maxval=5.0)
+        if max_trim is not None:
+            self.equalizer_max_trim_mm = max_trim
+        db_ma = gcmd.get_float("DEADBAND_MA", None, minval=0.0, maxval=1000.0)
+        if db_ma is not None:
+            self.equalizer_deadband_ma = db_ma
+        lpf = gcmd.get_float("LPF_HZ", None, minval=0.0, maxval=250.0)
+        if lpf is not None:
+            self.equalizer_lpf_hz = lpf
+        fv = gcmd.get_float("FREEZE_VEL", None, minval=0.0, maxval=5000.0)
+        if fv is not None:
+            self.equalizer_freeze_velocity_mm_s = fv
+        fa = gcmd.get_float("FREEZE_ACCEL", None, minval=0.0, maxval=500000.0)
+        if fa is not None:
+            self.equalizer_freeze_accel_mm_s2 = fa
+        zoh = gcmd.get_int("ZOH_LEAD", None, minval=0, maxval=1)
+        if zoh is not None:
+            self.equalizer_zoh_lead = bool(zoh)
+
+        try:
+            self._recompute_equalizer_params()
+        except ValueError as e:
+            raise gcmd.error(str(e))
+
+        toolhead = self.printer.lookup_object('toolhead', None)
+        if toolhead is not None:
+            toolhead.wait_moves()
+
+        if self._is_sync_active:
+            self.cmd_sync_pause.send([self.sync_oid])
+        try:
+            self.cmd_sync_config_eq.send([
+                self.sync_oid,
+                self.eq_gain_q16,
+                self.eq_deadband,
+                self.max_trim_counts,
+                self.eq_lpf_alpha_q16,
+                self.eq_freeze_vel_counts,
+                self.eq_freeze_accel_counts,
+                1 if self.equalizer_zoh_lead else 0,
+            ])
+        finally:
+            if self._is_sync_active:
+                self.cmd_sync_resume.send([self.sync_oid])
+
+        gcmd.respond_info(
+            f"TMC4671 Sync '{self.name}' equalizer updated: "
+            f"bw={self.equalizer_bandwidth_hz:.2f}Hz (gain_q16={self.eq_gain_q16}), "
+            f"deadband={self.equalizer_deadband_ma:.1f}mA ({self.eq_deadband} LSB), "
+            f"max_trim={self.equalizer_max_trim_mm:.2f}mm ({self.max_trim_counts} cnt), "
+            f"lpf={self.equalizer_lpf_hz:.2f}Hz (alpha_q16={self.eq_lpf_alpha_q16}), "
+            f"freeze_v={self.equalizer_freeze_velocity_mm_s:.1f}mm/s ({self.eq_freeze_vel_counts} cnt/tick), "
+            f"freeze_a={self.equalizer_freeze_accel_mm_s2:.0f}mm/s^2 ({self.eq_freeze_accel_counts} cnt/tick^2), "
+            f"zoh_lead={'on' if self.equalizer_zoh_lead else 'off'}"
+        )
 
     def _stop_sync_internal(self, wait_for_moves=True):
         if wait_for_moves:

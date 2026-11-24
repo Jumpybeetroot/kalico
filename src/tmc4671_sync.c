@@ -33,6 +33,7 @@ struct tmc4671_sync_s {
     uint32_t cycle_count;
     uint32_t overrun_count;
     uint32_t paused_count;
+    uint32_t eq_frozen_count;
     uint32_t last_leader_value;
     uint32_t last_follower_value;
     uint32_t max_isr_cycles;   // peak ISR duration, timer ticks (1 tick = 1 CPU cycle on H7)
@@ -46,12 +47,19 @@ struct tmc4671_sync_s {
     // Position-equalizer state (sync_mode == 1)
     int32_t pos_offset;        // follower_actual0 - leader_target0 latched at sync start
     uint32_t prev_leader_target;
+    int32_t prev_delta_target;
     uint8_t has_prev_leader_target;
+    uint8_t has_prev_delta_target;
+    int64_t tau_lpf_q16;       // pre-deadband 1st-order LPF state (Q16.16 torque LSB)
     int64_t trim_accum_q16;    // Q16.16 position trim accumulator (TMC4671 counts << 16)
     int32_t trim_counts;       // latest integer position trim delta_p written to follower
-    uint32_t eq_gain_q16;      // Q16.16 counts per torque-LSB per TIM6 tick
+    uint32_t eq_gain_q16;      // Q16.16 counts per torque-LSB per TIM6 tick (0 = off)
     uint16_t eq_deadband;      // torque-LSB deadband around zero error
+    uint16_t eq_lpf_alpha_q16; // Q0.16 pre-deadband LPF alpha (0 = bypass)
     int32_t max_trim;          // hard symmetric clamp on |delta_p| (TMC4671 counts)
+    uint32_t eq_freeze_vel;    // freeze trim when |delta_tgt| > eq_freeze_vel (0 = off)
+    uint32_t eq_freeze_accel;  // freeze trim when |ddelta_tgt| > eq_freeze_accel (0 = off)
+    uint8_t eq_zoh_lead;       // 1 = half-tick ZOH extrapolation on, 0 = raw ZOH
     // Optional differential velocity slosh damper for torque_mirror mode (Q8.8)
     uint16_t slosh_gain_q8;
 };
@@ -79,9 +87,17 @@ void command_config_tmc4671_sync(uint32_t *args) {
     sync->valid_mode_ticks = 0;
     sync->pos_offset = 0;
     sync->prev_leader_target = 0;
+    sync->prev_delta_target = 0;
     sync->has_prev_leader_target = 0;
+    sync->has_prev_delta_target = 0;
+    sync->tau_lpf_q16 = 0;
     sync->trim_accum_q16 = 0;
     sync->trim_counts = 0;
+    sync->eq_lpf_alpha_q16 = 0;
+    sync->eq_freeze_vel = 0;
+    sync->eq_freeze_accel = 0;
+    sync->eq_zoh_lead = 1;
+    sync->eq_frozen_count = 0;
     sync->last_follower_value = 0;
     sync->paused = 0;
     sync->paused_count = 0;
@@ -94,6 +110,34 @@ DECL_COMMAND(command_config_tmc4671_sync,
              " traj_decim=%c sync_mode=%c eq_gain_q16=%u eq_deadband=%hu"
              " max_trim=%i slosh_gain_q8=%hu");
 
+void command_tmc4671_sync_config_eq(uint32_t *args) {
+    struct tmc4671_sync_s *sync = oid_lookup(args[0], command_config_tmc4671_sync);
+    sync->eq_gain_q16 = args[1];
+    sync->eq_deadband = args[2];
+    int32_t max_trim = (int32_t)args[3];
+    if (max_trim < 0)
+        max_trim = 0;
+    else if (max_trim > 16384)
+        max_trim = 16384;
+    sync->max_trim = max_trim;
+    sync->eq_lpf_alpha_q16 = args[4];
+    sync->eq_freeze_vel = args[5];
+    sync->eq_freeze_accel = args[6];
+    sync->eq_zoh_lead = args[7] ? 1 : 0;
+    int64_t limit_q16 = ((int64_t)sync->max_trim) << 16;
+    if (sync->trim_accum_q16 > limit_q16) {
+        sync->trim_accum_q16 = limit_q16;
+        sync->trim_counts = sync->max_trim;
+    } else if (sync->trim_accum_q16 < -limit_q16) {
+        sync->trim_accum_q16 = -limit_q16;
+        sync->trim_counts = -sync->max_trim;
+    }
+}
+DECL_COMMAND(command_tmc4671_sync_config_eq,
+             "tmc4671_sync_config_eq oid=%c eq_gain_q16=%u eq_deadband=%hu"
+             " max_trim=%i lpf_alpha_q16=%hu freeze_vel=%u freeze_accel=%u"
+             " zoh_lead=%c");
+
 void command_tmc4671_sync_start(uint32_t *args) {
     struct tmc4671_sync_s *sync = oid_lookup(args[0], command_config_tmc4671_sync);
 
@@ -105,6 +149,7 @@ void command_tmc4671_sync_start(uint32_t *args) {
     sync->cycle_count = 0;
     sync->overrun_count = 0;
     sync->paused_count = 0;
+    sync->eq_frozen_count = 0;
     sync->valid_mode_ticks = 0;
     sync->last_leader_value = 0;
     sync->last_follower_value = 0;
@@ -112,7 +157,10 @@ void command_tmc4671_sync_start(uint32_t *args) {
     sync->last_isr_cycles = 0;
     sync->trajectory_counter = 0;
     sync->prev_leader_target = 0;
+    sync->prev_delta_target = 0;
     sync->has_prev_leader_target = 0;
+    sync->has_prev_delta_target = 0;
+    sync->tau_lpf_q16 = 0;
     sync->trim_accum_q16 = 0;
     sync->trim_counts = 0;
     sync->paused = 0;
@@ -147,6 +195,8 @@ void command_tmc4671_sync_stop(uint32_t *args) {
     sync->paused = 0;
     sync->pause_ticks_active = 0;
     sync->has_prev_leader_target = 0;
+    sync->has_prev_delta_target = 0;
+    sync->tau_lpf_q16 = 0;
 
     if (sync->sync_mode == TMC_SYNC_MODE_TORQUE_MIRROR) {
         // Disarm the follower: Write 0 to PID_TORQUE_FLUX_TARGET (0x64 | 0x80 = 0xE4)
@@ -183,10 +233,18 @@ static inline int32_t
 tmc4671_equalizer_step(struct tmc4671_sync_s *sync, int16_t tau_leader,
                        int16_t tau_follower, uint8_t active)
 {
+    int32_t tau_raw = (int32_t)tau_leader - (int32_t)tau_follower;
+    int32_t tau_err = tau_raw;
+    if (sync->eq_lpf_alpha_q16 > 0) {
+        int64_t target_q16 = ((int64_t)tau_raw) << 16;
+        sync->tau_lpf_q16 += ((target_q16 - sync->tau_lpf_q16)
+                              * (int64_t)sync->eq_lpf_alpha_q16) >> 16;
+        tau_err = (int32_t)(sync->tau_lpf_q16 >> 16);
+    }
+
     if (!active || sync->eq_gain_q16 == 0 || sync->max_trim <= 0)
         return sync->trim_counts;
 
-    int32_t tau_err = (int32_t)tau_leader - (int32_t)tau_follower;
     int32_t db = (int32_t)sync->eq_deadband;
     if (tau_err > db)
         tau_err -= db;
@@ -236,6 +294,7 @@ void TIM6_DAC_IRQHandler(void) {
         if (sync_global->paused) {
             sync_global->paused_count++;
             sync_global->has_prev_leader_target = 0;
+            sync_global->has_prev_delta_target = 0;
             if (sync_global->max_pause_ticks > 0
                 && ++sync_global->pause_ticks_active >= sync_global->max_pause_ticks) {
                 sync_global->paused = 0;
@@ -249,6 +308,7 @@ void TIM6_DAC_IRQHandler(void) {
         if (kalico_spi_active) {
             sync_global->overrun_count++;
             sync_global->has_prev_leader_target = 0;
+            sync_global->has_prev_delta_target = 0;
             return;
         }
 
@@ -299,23 +359,46 @@ void TIM6_DAC_IRQHandler(void) {
             if (sync_global->valid_mode_ticks >= 2) {
                 int16_t tau_leader = (int16_t)(ltf_host >> 16);
                 int16_t tau_follower = (int16_t)(ftf_host >> 16);
-                int32_t delta_p = tmc4671_equalizer_step(
-                    sync_global, tau_leader, tau_follower, 1);
 
-                // First-order half-tick ZOH extrapolation cancels average sampling lag
-                // (speed * 0.5 * T_sync) without extra SPI reads.
+                // Compute per-tick velocity & acceleration from Leader target (zero extra SPI)
+                // to gate equalizer integration during fast moves/corners and optionally apply
+                // first-order half-tick ZOH extrapolation.
                 int32_t lead = 0;
+                uint8_t eq_frozen = 0;
                 if (sync_global->has_prev_leader_target) {
                     int32_t delta_tgt = (int32_t)(
                         (uint32_t)leader_target - sync_global->prev_leader_target);
-                    lead = delta_tgt / 2;
-                    if (lead > 4096)
-                        lead = 4096;
-                    else if (lead < -4096)
-                        lead = -4096;
+                    uint32_t abs_vel = delta_tgt < 0
+                        ? (uint32_t)(-(int64_t)delta_tgt) : (uint32_t)delta_tgt;
+                    if (sync_global->eq_freeze_vel > 0 && abs_vel > sync_global->eq_freeze_vel)
+                        eq_frozen = 1;
+                    if (sync_global->has_prev_delta_target) {
+                        int64_t accel_64 = (int64_t)delta_tgt
+                                           - (int64_t)sync_global->prev_delta_target;
+                        uint64_t abs_accel = accel_64 < 0
+                            ? (uint64_t)(-accel_64) : (uint64_t)accel_64;
+                        if (sync_global->eq_freeze_accel > 0
+                            && abs_accel > sync_global->eq_freeze_accel)
+                            eq_frozen = 1;
+                    }
+                    sync_global->prev_delta_target = delta_tgt;
+                    sync_global->has_prev_delta_target = 1;
+                    if (sync_global->eq_zoh_lead) {
+                        lead = delta_tgt / 2;
+                        if (lead > 4096)
+                            lead = 4096;
+                        else if (lead < -4096)
+                            lead = -4096;
+                    }
                 }
                 sync_global->prev_leader_target = (uint32_t)leader_target;
                 sync_global->has_prev_leader_target = 1;
+
+                if (eq_frozen)
+                    sync_global->eq_frozen_count++;
+
+                int32_t delta_p = tmc4671_equalizer_step(
+                    sync_global, tau_leader, tau_follower, !eq_frozen);
 
                 uint32_t follower_target_u = (uint32_t)leader_target
                                              + (uint32_t)lead
@@ -348,6 +431,7 @@ void TIM6_DAC_IRQHandler(void) {
                 }
             } else {
                 sync_global->has_prev_leader_target = 0;
+                sync_global->has_prev_delta_target = 0;
             }
         } else {
             // 10kHz Torque Mirror Loop (original bench-validated mode + optional slosh damper)
@@ -497,10 +581,12 @@ void command_tmc4671_sync_status(uint32_t *args) {
     uint8_t oid = args[0];
     struct tmc4671_sync_s *sync = oid_lookup(oid, command_config_tmc4671_sync);
     sendf("tmc4671_sync_status_response oid=%c cycle_count=%u overrun_count=%u"
-          " paused_count=%u last_leader_value=%u last_follower_value=%u"
-          " trim_counts=%i max_isr_cycles=%u last_isr_cycles=%u",
+          " paused_count=%u eq_frozen_count=%u last_leader_value=%u"
+          " last_follower_value=%u trim_counts=%i max_isr_cycles=%u"
+          " last_isr_cycles=%u",
           oid, sync->cycle_count, sync->overrun_count, sync->paused_count,
-          sync->last_leader_value, sync->last_follower_value, sync->trim_counts,
+          sync->eq_frozen_count, sync->last_leader_value,
+          sync->last_follower_value, sync->trim_counts,
           sync->max_isr_cycles, sync->last_isr_cycles);
     sync->max_isr_cycles = 0; // DIAG: reset on read so each dump shows peak since last
 }
