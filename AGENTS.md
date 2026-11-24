@@ -26,6 +26,7 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 | `klippy/extras/shaper_defs.py` | `get_flatness_smoother()`, `get_flatness_zvd_smoother()`, and `INPUT_SMOOTHERS` registration for `smooth_flatness` and `smooth_flatness_zvd`. |
 | `klippy/extras/extruder_smoother.py` | `EXTURDER_SMOOTHERS` entries and exact physical-nozzle kernels for `smooth_flatness` and `smooth_flatness_zvd`. |
 | `config/example-awd-ouroboros.cfg` | Ready-to-adapt dual-Ouroboros AWD CoreXY config template with `AWD_STAGE_*` A/B toggle macros. |
+| `scripts/sim_awd_corexy.py` | 25 kHz coupled 3-DOF AWD CoreXY physics + compiled C (`integrate.c` + `tmc4671_sync.c`) A/B simulator. |
 | `test/test_tmc4671_sync_config.py` | Unit tests + host-compiled C tests for equalizer/slosh math and STM32H7-stubbed `TIM6_DAC_IRQHandler` (`-Wall -Wextra -Werror`). |
 | `test/test_smooth_flatness.py` | Frequency-domain pole-zero cancellation tests + host-compiled `klippy/chelper/integrate.c` parabola pre-lead verification. |
 | `docs/AWD_ARCHITECTURE_HANDOFF.md` | Full architecture handoff, research findings, caveats, and review checklist. |
@@ -75,7 +76,7 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
   - Never live-schedule `BIQUAD_T` mid-move; call `toolhead.wait_moves()` before modifying biquad registers.
   - Validate post-quantization integers before any SPI write (S32 bounds, integer Jury stability, `r_max <= 0.999`, DC error `<= 0.1%`, and `|1/A|_inf <= 10,000`).
   - Use depth-limited (`-10` to `-15 dB`), moderate-Q (`1.5–2.5`) pre-warped bilinear notches in `BIQUAD_T`—never infinite-depth notches on position-varying CoreXY belts.
-- **Do NOT use TMC4671 Q2.30 hardware feedforward registers** (Datasheet §4.8.3 notes insufficient gain). Use MCU software feedforward via `0x67` (`PID_VELOCITY_OFFSET`) and `0x65` (`PID_TORQUE_FLUX_OFFSET`).
+- **Do NOT use TMC4671 Q2.30 hardware feedforward registers** (Datasheet §4.8.3 notes insufficient gain). Use MCU software feedforward via `0x67` (`PID_VELOCITY_OFFSET`) and `0x65` (`PID_TORQUE_FLUX_OFFSET`), implemented symmetrically for Leader+Follower in `src/tmc4671_sync.c` (`tmc4671_sync_config_ff`, default OFF / zero extra SPI, auto-zeroed on `valid_mode_ticks < 2` and `SYNC_STOP`).
 
 ### H. `smooth_flatness` & `smooth_flatness_zvd` Smoother Rules
 - `smooth_flatness` in `klippy/extras/shaper_defs.py` applies $(1 + \frac{2\zeta}{\omega_b}D + \frac{1}{\omega_b^2}D^2)$ to the sextic bell $w_0(\tau) = \frac{35}{16}(1-4\tau^2)^3$ over $t_{\text{sm}} = 0.70/f_b$.

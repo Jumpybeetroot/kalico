@@ -222,9 +222,15 @@ SET_INPUT_SHAPER SHAPER_TYPE_X=smooth_flatness SMOOTHER_FREQ_X=123.5 DAMPING_RAT
 SET_INPUT_SHAPER SHAPER_TYPE_X=smooth_flatness_zvd SMOOTHER_FREQ_X=123.5 DAMPING_RATIO_X=0.05
 # Rollback to smooth_mzv anytime:
 SET_INPUT_SHAPER SHAPER_TYPE_X=smooth_mzv SMOOTHER_FREQ_X=120
+
+# 6. Enable symmetric MCU software feedforward into 0x67 (vel) & 0x65 (accel)
+#    (Eliminates I=0 outer-loop following lag symmetrically on both motors; 0 = off)
+SYNC_TUNE_AWD_A_LOOP VEL_FF=1.0 ACCEL_FF=10.0 FF_LPF_HZ=150 FF_MAX_MA=1500
+# Rollback FF to off anytime (zeros 0x67 & 0x65 on both motors):
+SYNC_TUNE_AWD_A_LOOP VEL_FF=0 ACCEL_FF=0
 ```
 
-See [config/example-awd-ouroboros.cfg](config/example-awd-ouroboros.cfg) for a ready-to-adapt dual-Ouroboros AWD CoreXY template with one-click `AWD_STAGE_*` A/B testing macros.
+See [config/example-awd-ouroboros.cfg](config/example-awd-ouroboros.cfg) for a ready-to-adapt dual-Ouroboros AWD CoreXY template with one-click `AWD_STAGE_*` A/B testing macros, and run `python3 scripts/sim_awd_corexy.py` to benchmark all stages in a 25 kHz coupled C-in-the-loop physics simulation before flashing hardware.
 
 *(If you still prefer `sync_mode: torque_mirror`, you can now also set `slosh_damp_gain: 0.25` to add differential `(v_leader - v_follower)` velocity damping inside `TIM6` and stabilize the Leader corner.)*
 
