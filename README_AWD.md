@@ -239,15 +239,17 @@ See [config/example-awd-ouroboros.cfg](config/example-awd-ouroboros.cfg) for a r
 python3 scripts/sim_awd_corexy.py                           # Full 5-suite run (1D, 4-motor 2D CoreXY, 48V bus, faults, advisor)
 python3 scripts/sim_awd_corexy.py --faults                  # 5 mandatory C-ISR fault-injection & wraparound checks
 python3 scripts/sim_awd_corexy.py --recommend --pulley 24 --freq-x 128 --freq-y 98
+python3 scripts/analyze_awd_resonances.py --x resonances_x_*.csv --y resonances_y_*.csv
 ```
 
 *(If you still prefer `sync_mode: torque_mirror`, you can now also set `slosh_damp_gain: 0.25` to add differential `(v_leader - v_follower)` velocity damping inside `TIM6` and stabilize the Leader corner.)*
 
-## $C^4$ Snap-Limited & Robust Differential-Flatness Smoothers (`smooth_flatness` / `smooth_flatness_zvd`)
+## $C^4$ Snap-Limited & Robust Differential-Flatness Smoothers (`smooth_flatness` / `smooth_flatness_zvd` / `smooth_flatness_ei`)
 
-`klippy/extras/shaper_defs.py` registers two differential-flatness smoothers directly in Kalico's built-in `INPUT_SMOOTHERS` (and `extruder_smoother.py`):
+`klippy/extras/shaper_defs.py` registers three differential-flatness smoothers directly in Kalico's built-in `INPUT_SMOOTHERS` (and `extruder_smoother.py`):
 - **`smooth_flatness`** (degree 6, $t_{\text{sm}} = 0.70 / f_b$): applies $(1 + \frac{2\zeta}{\omega_b}\frac{d}{dt} + \frac{1}{\omega_b^2}\frac{d^2}{dt^2})$ to a $C^2$-smooth sextic bell for maximum corner sharpness (~34% less nozzle corner rounding than `smooth_mzv`, `1.17×` worst-case L1 peak).
 - **`smooth_flatness_zvd`** (degree 10, $t_{\text{sm}} = 1.18 / f_b$): applies $L(D)^2$ to the degree-10 bell $\frac{693}{256}(1 - 4\tau^2)^5$ for a ZVD-equivalent double zero—holding residual vibration `< 3.0%` across a full `±12.3%` AWD corner-to-center frequency shift (`1.13×` L1 peak) with zero LPV complexity.
+- **`smooth_flatness_ei`** (degree 10, $t_{\text{sm}} = 1.18 / f_b$): splits the two zero pairs to `f_b / 1.16` and `f_b * 1.16` (`1.09×` L1 peak)—holding residual vibration `< 4.5%` across a full `±20%` span (ideal for wide bed shifts or Y-axis primary + off-center gantry racking split peaks).
 
 ```ini
 [input_shaper]
