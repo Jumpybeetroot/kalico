@@ -751,6 +751,7 @@ def test_host_sync_lifecycle_pause_scope_and_rollback():
     assert mcu.cmd_log == [
         ("tmc4671_sync_pause", [sync.sync_oid]),
         ("tmc4671_sync_config_eq", [sync.sync_oid, sync.eq_gain_q16, sync.eq_deadband, 410, 0, 0, 0, 0]),
+        ("tmc4671_sync_config_ff", [sync.sync_oid, 0, 0, sync.ff_accel_lpf_alpha_q16, sync.ff_max_vel, sync.ff_max_torque_lsb]),
         ("tmc4671_sync_resume", [sync.sync_oid]),
     ]
     sync.cmd_SYNC_TUNE(FakeGcmd({"ZOH_LEAD": 1}))
@@ -1024,3 +1025,181 @@ def test_p1_depth_limited_notch_and_q29_validator():
     drv._setup_filter("CONFIG_BIQUAD_T_ENABLE", bq.BiquadFilter("notch", 120.0, 2.0, -12.0))
     assert len(writes) == 6
     assert writes[0][0] == "CONFIG_BIQUAD_T_A_1" and writes[-1] == ("CONFIG_BIQUAD_T_ENABLE", 1)
+
+
+def test_symmetric_software_ff_params_and_c_isr_safety():
+    """Verify 0x67/0x65 software FF scaling, zero-SPI when off, symmetric writes, clamp, and mode-gate zeroing."""
+    import ctypes
+    import subprocess
+    import tempfile
+
+    # Disabled by default -> zero gains
+    vg0, ag0, lpf0, mv0, mt0 = tmc4671_sync.calc_feedforward_params(sync_rate=1000)
+    assert vg0 == 0 and ag0 == 0 and lpf0 > 0 and mv0 == 200000 and mt0 == 1179
+
+    # Nominal Ouroboros 20T @ 1 kHz, mechanical vel/pos (ratio=1):
+    # 100 counts/tick * 1000 Hz = 100000 cnt/s = 1.5259 rev/s = 91.55 RPM
+    vg, ag, lpf_a, mv, mt = tmc4671_sync.calc_feedforward_params(
+        sync_rate=1000,
+        vel_gain=1.0,
+        accel_ma_per_m_s2=15.0,
+        accel_lpf_hz=0.0,  # bypass LPF for exact step check
+        max_vel_rpm=5000,
+        max_torque_ma=500.0,
+        rotation_distance=40.0,
+        current_scale_ma_lsb=1.272,
+        vel_pole_ratio=1.0,
+        pos_poles=1.0,
+    )
+    assert vg == 60000  # 1.0 * 60 * 1000 * 1.0
+    assert ag > 0 and lpf_a == 0 and mv == 5000 and mt == round(500.0 / 1.272)
+
+    # Reject unsafe bounds
+    with pytest.raises(ValueError):
+        tmc4671_sync.calc_feedforward_params(sync_rate=1000, vel_gain=2.0)
+    with pytest.raises(ValueError):
+        tmc4671_sync.calc_feedforward_params(sync_rate=1000, max_torque_ma=4000.0)
+
+    # Compile real src/tmc4671_sync.c ISR with STM32H7 + SPI capture stubs
+    src_path = pathlib.Path(__file__).parents[1] / "src" / "tmc4671_sync.c"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+        (tmp / "tmc4671_sync_test.c").write_text(src_path.read_text())
+        (tmp / "board").mkdir()
+        (tmp / "stm32").mkdir()
+        (tmp / "generic").mkdir()
+        (tmp / "autoconf.h").write_text(
+            "#define CONFIG_MACH_STM32H7 1\n#define CONFIG_CLOCK_FREQ 480000000u\n"
+        )
+        (tmp / "basecmd.h").write_text(
+            "#include <stdint.h>\n"
+            "void *oid_alloc(uint8_t oid, void *type, uint16_t size);\n"
+            "void *oid_lookup(uint8_t oid, void *type);\n"
+        )
+        (tmp / "command.h").write_text(
+            "#define DECL_COMMAND(fn, msg)\n"
+            "#define DECL_SHUTDOWN(fn)\n"
+            "static inline void sendf(const char *fmt, ...) { (void)fmt; }\n"
+        )
+        (tmp / "sched.h").write_text(
+            "static inline void try_shutdown(const char *msg) { (void)msg; }\n"
+        )
+        (tmp / "spicmds.h").write_text(
+            "#pragma once\n#include <stdint.h>\n"
+            "struct spidev_s { int id; };\n"
+            "struct spidev_s *spidev_oid_lookup(uint8_t oid);\n"
+            "void spidev_transfer(struct spidev_s *spi, uint8_t rx, uint8_t len, uint8_t *data);\n"
+            "void spidev_transfer_tmc4671_read(struct spidev_s *spi, uint8_t *data);\n"
+        )
+        (tmp / "board" / "misc.h").write_text(
+            "#include <stdint.h>\nstatic inline uint32_t timer_read_time(void) { return 0; }\n"
+        )
+        (tmp / "byteorder.h").write_text(
+            "#include <stdint.h>\n"
+            "static inline uint32_t bswap32(uint32_t x) {\n"
+            "  return ((x & 0xffu) << 24) | ((x & 0xff00u) << 8) |\n"
+            "         ((x & 0xff0000u) >> 8) | ((x >> 24) & 0xffu);\n"
+            "}\n"
+            "#define be32_to_cpu(x) bswap32(x)\n"
+            "#define cpu_to_be32(x) bswap32(x)\n"
+        )
+        (tmp / "stm32" / "internal.h").write_text(
+            "#pragma once\n#include <stdint.h>\n"
+            "typedef struct { volatile uint32_t APB1LENR; } RCC_TypeDef;\n"
+            "typedef struct { volatile uint32_t CR1, DIER, SR, EGR, CNT, PSC, ARR; } TIM_TypeDef;\n"
+            "#define RCC_APB1LENR_TIM6EN 1u\n"
+            "#define TIM_SR_UIF 1u\n#define TIM_CR1_CEN 1u\n"
+            "#define TIM_EGR_UG 1u\n#define TIM_DIER_UIE 1u\n#define TIM6_DAC_IRQn 54\n"
+            "extern RCC_TypeDef mock_rcc; extern TIM_TypeDef mock_tim6;\n"
+            "#define RCC (&mock_rcc)\n#define TIM6 (&mock_tim6)\n"
+            "static inline uint32_t get_pclock_frequency(uint32_t periph) { (void)periph; return 120000000u; }\n"
+        )
+        (tmp / "generic" / "armcm_boot.h").write_text(
+            "static inline void armcm_enable_irq(void (*fn)(void), int irq, int prio) "
+            "{ (void)fn; (void)irq; (void)prio; }\n"
+        )
+        harness = tmp / "harness_ff.c"
+        harness.write_text(
+            '#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n'
+            '#include "spicmds.h"\n'
+            'volatile uint8_t kalico_spi_active = 0;\n'
+            'static struct spidev_s spi_l = { 1 }, spi_f = { 2 };\n'
+            'static void *oid_slots[16];\n'
+            'void *oid_alloc(uint8_t oid, void *t, uint16_t sz) { (void)t; oid_slots[oid] = calloc(1, sz); return oid_slots[oid]; }\n'
+            'void *oid_lookup(uint8_t oid, void *t) { (void)t; return oid_slots[oid]; }\n'
+            'struct spidev_s *spidev_oid_lookup(uint8_t oid) { return oid == 1 ? &spi_l : &spi_f; }\n'
+            'static uint32_t reg_l_pos = 0, reg_l_mode = 3;\n'
+            'static int32_t wr_vel_l = -1, wr_vel_f = -1;\n'
+            'static int16_t wr_trq_l = -1, wr_trq_f = -1;\n'
+            'static int ff_spi_writes = 0;\n'
+            'static uint32_t to_be(uint32_t x) {\n'
+            '  return ((x & 0xffu) << 24) | ((x & 0xff00u) << 8) | ((x & 0xff0000u) >> 8) | ((x >> 24) & 0xffu);\n'
+            '}\n'
+            'void spidev_transfer_tmc4671_read(struct spidev_s *spi, uint8_t *d) {\n'
+            '  uint32_t v = 0;\n'
+            '  if (d[0] == 0x68) v = reg_l_pos;\n'
+            '  else if (d[0] == 0x63) v = reg_l_mode;\n'
+            '  else if (d[0] == 0x6B) v = reg_l_pos;\n'
+            '  (void)spi;\n'
+            '  uint32_t be = to_be(v); memcpy(&d[1], &be, 4);\n'
+            '}\n'
+            'void spidev_transfer(struct spidev_s *spi, uint8_t rx, uint8_t len, uint8_t *d) {\n'
+            '  (void)rx; (void)len;\n'
+            '  uint32_t raw; memcpy(&raw, &d[1], 4); uint32_t v = to_be(raw);\n'
+            '  if (d[0] == 0xE7) {\n'
+            '    ff_spi_writes++;\n'
+            '    if (spi->id == 1) wr_vel_l = (int32_t)v; else wr_vel_f = (int32_t)v;\n'
+            '  } else if (d[0] == 0xE5) {\n'
+            '    ff_spi_writes++;\n'
+            '    int16_t t = (int16_t)(v >> 16);\n'
+            '    if (spi->id == 1) wr_trq_l = t; else wr_trq_f = t;\n'
+            '  }\n'
+            '}\n'
+            '#include "stm32/internal.h"\n'
+            'RCC_TypeDef mock_rcc; TIM_TypeDef mock_tim6;\n'
+            '#include "tmc4671_sync_test.c"\n'
+            'int test_ff_isr(uint32_t vg, uint32_t ag, uint16_t lpf_a, int32_t mv, uint16_t mt) {\n'
+            '  uint32_t cfg[9] = { 1, 1, 2, 10, 1, 0, 0, 500, 0 };\n'
+            '  command_config_tmc4671_sync(cfg);\n'
+            '  uint32_t st[4] = { 1, 0, 480000, 0 };\n'
+            '  command_tmc4671_sync_start(st);\n'
+            '  // 1) With FF disabled (default), ZERO 0xE7/0xE5 writes must occur!\n'
+            '  ff_spi_writes = 0;\n'
+            '  for (int i = 0; i < 4; i++) { reg_l_pos += 100; mock_tim6.SR = 1; TIM6_DAC_IRQHandler(); }\n'
+            '  if (ff_spi_writes != 0) return -1;\n'
+            '  // 2) Enable symmetric FF and apply a ramp + acceleration step\n'
+            '  uint32_t ff[6] = { 1, vg, ag, lpf_a, (uint32_t)mv, mt };\n'
+            '  command_tmc4671_sync_config_ff(ff);\n'
+            '  reg_l_pos += 100; mock_tim6.SR = 1; TIM6_DAC_IRQHandler(); // delta=100, accel=0\n'
+            '  if (wr_vel_l != wr_vel_f || wr_vel_l < 90 || wr_vel_l > 93) return -2;\n'
+            '  if (wr_trq_l != 0 || wr_trq_f != 0) return -3;\n'
+            '  reg_l_pos += 200; mock_tim6.SR = 1; TIM6_DAC_IRQHandler(); // delta=200, accel=+100 -> clamped at mt!\n'
+            '  if (wr_vel_l != wr_vel_f || wr_vel_l < 182 || wr_vel_l > 185) return -4;\n'
+            '  if (wr_trq_l != (int16_t)mt || wr_trq_f != (int16_t)mt) return -5;\n'
+            '  // 3) Mode leaves 3 -> valid_mode_ticks resets -> both 0xE7 & 0xE5 MUST be zeroed!\n'
+            '  reg_l_mode = 0; mock_tim6.SR = 1; TIM6_DAC_IRQHandler();\n'
+            '  if (wr_vel_l != 0 || wr_vel_f != 0 || wr_trq_l != 0 || wr_trq_f != 0) return -6;\n'
+            '  // 4) Re-engage, write non-zero, then sync_stop MUST clear both 0xE7 & 0xE5!\n'
+            '  reg_l_mode = 3;\n'
+            '  for (int i = 0; i < 4; i++) { reg_l_pos += 100 * (uint32_t)(i + 1); mock_tim6.SR = 1; TIM6_DAC_IRQHandler(); }\n'
+            '  if (wr_vel_l == 0 || wr_trq_l == 0) return -7;\n'
+            '  uint32_t stop_a[1] = { 1 };\n'
+            '  command_tmc4671_sync_stop(stop_a);\n'
+            '  if (wr_vel_l != 0 || wr_vel_f != 0 || wr_trq_l != 0 || wr_trq_f != 0) return -8;\n'
+            '  return 0;\n'
+            '}\n'
+        )
+        so_path = tmp / "libtest_ff.so"
+        subprocess.run(
+            ["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
+             "-Wno-unused-function", "-Wno-pointer-to-int-cast", f"-I{tmp}",
+             str(harness), "-lm", "-o", str(so_path)],
+            check=True,
+        )
+        lib = ctypes.CDLL(str(so_path))
+        lib.test_ff_isr.argtypes = [
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint16,
+            ctypes.c_int32, ctypes.c_uint16,
+        ]
+        lib.test_ff_isr.restype = ctypes.c_int
+        assert lib.test_ff_isr(vg, ag, lpf_a, mv, mt) == 0

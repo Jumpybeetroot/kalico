@@ -60,6 +60,18 @@ struct tmc4671_sync_s {
     uint32_t eq_freeze_vel;    // freeze trim when |delta_tgt| > eq_freeze_vel (0 = off)
     uint32_t eq_freeze_accel;  // freeze trim when |ddelta_tgt| > eq_freeze_accel (0 = off)
     uint8_t eq_zoh_lead;       // 1 = half-tick ZOH extrapolation on, 0 = raw ZOH
+    // Optional symmetric software feedforward into 0x67 (vel) & 0x65 (torque)
+    // Disabled by default (gains = 0 -> zero extra SPI transfers).
+    uint32_t ff_vel_gain_q16;        // Q16.16 vel_reg per count/tick (0 = off)
+    uint32_t ff_accel_gain_q16;      // Q16.16 torque_LSB per count/tick^2 (0 = off)
+    uint16_t ff_accel_lpf_alpha_q16; // Q0.16 1st-order LPF on accel (0 = bypass)
+    int32_t ff_max_vel;              // symmetric clamp on |PID_VELOCITY_OFFSET|
+    uint16_t ff_max_torque_lsb;      // symmetric clamp on |PID_TORQUE_OFFSET| (<= 2750)
+    int64_t ff_accel_lpf_q16;        // Q16.16 filtered accel state
+    int32_t last_vel_ff;             // latest velocity FF written to 0x67
+    int16_t last_torque_ff;          // latest torque FF written to 0x65
+    uint8_t ff_vel_active;           // 1 if 0x67 has been written since last zero
+    uint8_t ff_torque_active;        // 1 if 0x65 has been written since last zero
     // Optional differential velocity slosh damper for torque_mirror mode (Q8.8)
     uint16_t slosh_gain_q8;
 };
@@ -98,6 +110,16 @@ void command_config_tmc4671_sync(uint32_t *args) {
     sync->eq_freeze_accel = 0;
     sync->eq_zoh_lead = 1;
     sync->eq_frozen_count = 0;
+    sync->ff_vel_gain_q16 = 0;
+    sync->ff_accel_gain_q16 = 0;
+    sync->ff_accel_lpf_alpha_q16 = 0;
+    sync->ff_max_vel = 200000;
+    sync->ff_max_torque_lsb = 1179; // ~1500 mA @ 1.272 mA/LSB
+    sync->ff_accel_lpf_q16 = 0;
+    sync->last_vel_ff = 0;
+    sync->last_torque_ff = 0;
+    sync->ff_vel_active = 0;
+    sync->ff_torque_active = 0;
     sync->last_follower_value = 0;
     sync->paused = 0;
     sync->paused_count = 0;
@@ -138,6 +160,28 @@ DECL_COMMAND(command_tmc4671_sync_config_eq,
              " max_trim=%i lpf_alpha_q16=%hu freeze_vel=%u freeze_accel=%u"
              " zoh_lead=%c");
 
+void command_tmc4671_sync_config_ff(uint32_t *args) {
+    struct tmc4671_sync_s *sync = oid_lookup(args[0], command_config_tmc4671_sync);
+    sync->ff_vel_gain_q16 = args[1];
+    sync->ff_accel_gain_q16 = args[2];
+    sync->ff_accel_lpf_alpha_q16 = args[3];
+    int32_t max_vel = (int32_t)args[4];
+    if (max_vel < 0)
+        max_vel = 0;
+    else if (max_vel > 1000000)
+        max_vel = 1000000;
+    sync->ff_max_vel = max_vel;
+    uint16_t max_torque = (uint16_t)args[5];
+    if (max_torque > 2750)
+        max_torque = 2750; // Hard 3.5 A safety ceiling @ 1.272 mA/LSB
+    sync->ff_max_torque_lsb = max_torque;
+    if (sync->ff_accel_gain_q16 == 0)
+        sync->ff_accel_lpf_q16 = 0;
+}
+DECL_COMMAND(command_tmc4671_sync_config_ff,
+             "tmc4671_sync_config_ff oid=%c vel_gain_q16=%u accel_gain_q16=%u"
+             " accel_lpf_alpha_q16=%hu max_vel=%i max_torque_lsb=%hu");
+
 void command_tmc4671_sync_start(uint32_t *args) {
     struct tmc4671_sync_s *sync = oid_lookup(args[0], command_config_tmc4671_sync);
 
@@ -163,6 +207,11 @@ void command_tmc4671_sync_start(uint32_t *args) {
     sync->tau_lpf_q16 = 0;
     sync->trim_accum_q16 = 0;
     sync->trim_counts = 0;
+    sync->ff_accel_lpf_q16 = 0;
+    sync->last_vel_ff = 0;
+    sync->last_torque_ff = 0;
+    sync->ff_vel_active = 0;
+    sync->ff_torque_active = 0;
     sync->paused = 0;
     sync->pause_ticks_active = 0;
 
@@ -208,6 +257,24 @@ void command_tmc4671_sync_stop(uint32_t *args) {
         sync->trim_accum_q16 = 0;
         sync->trim_counts = 0;
     }
+    // Always clear any software feedforward offsets on both motors at stop.
+    if (sync->ff_vel_active || sync->ff_vel_gain_q16 > 0) {
+        uint8_t zero_v_l[5] = { 0xE7, 0x00, 0x00, 0x00, 0x00 };
+        uint8_t zero_v_f[5] = { 0xE7, 0x00, 0x00, 0x00, 0x00 };
+        spidev_transfer(sync->leader_spi, 0, 5, zero_v_l);
+        spidev_transfer(sync->follower_spi, 0, 5, zero_v_f);
+        sync->last_vel_ff = 0;
+        sync->ff_vel_active = 0;
+    }
+    if (sync->ff_torque_active || sync->ff_accel_gain_q16 > 0) {
+        uint8_t zero_t_l[5] = { 0xE5, 0x00, 0x00, 0x00, 0x00 };
+        uint8_t zero_t_f[5] = { 0xE5, 0x00, 0x00, 0x00, 0x00 };
+        spidev_transfer(sync->leader_spi, 0, 5, zero_t_l);
+        spidev_transfer(sync->follower_spi, 0, 5, zero_t_f);
+        sync->last_torque_ff = 0;
+        sync->ff_torque_active = 0;
+    }
+    sync->ff_accel_lpf_q16 = 0;
 }
 DECL_COMMAND(command_tmc4671_sync_stop, "tmc4671_sync_stop oid=%c");
 
@@ -267,6 +334,60 @@ tmc4671_equalizer_step(struct tmc4671_sync_s *sync, int16_t tau_leader,
     return sync->trim_counts;
 }
 
+static inline void
+tmc4671_ff_step(struct tmc4671_sync_s *sync, int32_t delta_tgt, uint8_t has_vel,
+                int64_t accel_counts, uint8_t has_accel,
+                int32_t *vel_out, int16_t *torque_out)
+{
+    int32_t v_ff = 0;
+    if (has_vel && sync->ff_vel_gain_q16 > 0 && sync->ff_max_vel > 0) {
+        int64_t v64 = ((int64_t)delta_tgt * (int64_t)sync->ff_vel_gain_q16) >> 16;
+        if (v64 > sync->ff_max_vel)
+            v64 = sync->ff_max_vel;
+        else if (v64 < -sync->ff_max_vel)
+            v64 = -sync->ff_max_vel;
+        v_ff = (int32_t)v64;
+    }
+
+    int16_t t_ff = 0;
+    if (has_accel && sync->ff_accel_gain_q16 > 0 && sync->ff_max_torque_lsb > 0) {
+        int64_t a_q16 = accel_counts << 16;
+        int64_t a_filt_q16;
+        if (sync->ff_accel_lpf_alpha_q16 > 0) {
+            sync->ff_accel_lpf_q16 += ((a_q16 - sync->ff_accel_lpf_q16)
+                                       * (int64_t)sync->ff_accel_lpf_alpha_q16) >> 16;
+            a_filt_q16 = sync->ff_accel_lpf_q16;
+        } else {
+            sync->ff_accel_lpf_q16 = a_q16;
+            a_filt_q16 = a_q16;
+        }
+        int64_t t64 = (a_filt_q16 * (int64_t)sync->ff_accel_gain_q16) >> 32;
+        int64_t t_lim = (int64_t)sync->ff_max_torque_lsb;
+        if (t64 > t_lim)
+            t64 = t_lim;
+        else if (t64 < -t_lim)
+            t64 = -t_lim;
+        t_ff = (int16_t)t64;
+    } else {
+        sync->ff_accel_lpf_q16 = 0;
+    }
+
+    *vel_out = v_ff;
+    *torque_out = t_ff;
+}
+
+static inline void
+tmc4671_write_reg_both(struct tmc4671_sync_s *sync, uint8_t write_addr, uint32_t val)
+{
+    uint32_t be_val = cpu_to_be32(val);
+    uint8_t msg_l[5] = { write_addr, 0, 0, 0, 0 };
+    uint8_t msg_f[5] = { write_addr, 0, 0, 0, 0 };
+    memcpy(&msg_l[1], &be_val, 4);
+    memcpy(&msg_f[1], &be_val, 4);
+    spidev_transfer(sync->leader_spi, 0, 5, msg_l);
+    spidev_transfer(sync->follower_spi, 0, 5, msg_f);
+}
+
 static inline uint32_t
 tmc4671_apply_slosh_damping(uint32_t target_tf, int32_t v_leader,
                             int32_t v_follower, uint16_t slosh_gain_q8)
@@ -295,6 +416,7 @@ void TIM6_DAC_IRQHandler(void) {
             sync_global->paused_count++;
             sync_global->has_prev_leader_target = 0;
             sync_global->has_prev_delta_target = 0;
+            sync_global->ff_accel_lpf_q16 = 0;
             if (sync_global->max_pause_ticks > 0
                 && ++sync_global->pause_ticks_active >= sync_global->max_pause_ticks) {
                 sync_global->paused = 0;
@@ -309,6 +431,7 @@ void TIM6_DAC_IRQHandler(void) {
             sync_global->overrun_count++;
             sync_global->has_prev_leader_target = 0;
             sync_global->has_prev_delta_target = 0;
+            sync_global->ff_accel_lpf_q16 = 0;
             return;
         }
 
@@ -365,9 +488,15 @@ void TIM6_DAC_IRQHandler(void) {
                 // first-order half-tick ZOH extrapolation.
                 int32_t lead = 0;
                 uint8_t eq_frozen = 0;
+                int32_t cur_delta_tgt = 0;
+                uint8_t cur_has_vel = 0;
+                int64_t cur_accel_64 = 0;
+                uint8_t cur_has_accel = 0;
                 if (sync_global->has_prev_leader_target) {
                     int32_t delta_tgt = (int32_t)(
                         (uint32_t)leader_target - sync_global->prev_leader_target);
+                    cur_delta_tgt = delta_tgt;
+                    cur_has_vel = 1;
                     uint32_t abs_vel = delta_tgt < 0
                         ? (uint32_t)(-(int64_t)delta_tgt) : (uint32_t)delta_tgt;
                     if (sync_global->eq_freeze_vel > 0 && abs_vel > sync_global->eq_freeze_vel)
@@ -375,6 +504,8 @@ void TIM6_DAC_IRQHandler(void) {
                     if (sync_global->has_prev_delta_target) {
                         int64_t accel_64 = (int64_t)delta_tgt
                                            - (int64_t)sync_global->prev_delta_target;
+                        cur_accel_64 = accel_64;
+                        cur_has_accel = 1;
                         uint64_t abs_accel = accel_64 < 0
                             ? (uint64_t)(-accel_64) : (uint64_t)accel_64;
                         if (sync_global->eq_freeze_accel > 0
@@ -409,6 +540,35 @@ void TIM6_DAC_IRQHandler(void) {
                 memcpy(&ftgt_msg[1], &be_ftgt, 4);
                 spidev_transfer(sync_global->follower_spi, 0, 5, ftgt_msg);
 
+                // Optional symmetric software feedforward into 0x67 (vel) & 0x65 (torque).
+                // Zero extra SPI writes when both gains are 0.
+                if (sync_global->ff_vel_gain_q16 > 0 || sync_global->ff_accel_gain_q16 > 0
+                    || sync_global->ff_vel_active || sync_global->ff_torque_active) {
+                    int32_t v_ff = 0;
+                    int16_t t_ff = 0;
+                    tmc4671_ff_step(sync_global, cur_delta_tgt, cur_has_vel,
+                                    cur_accel_64, cur_has_accel, &v_ff, &t_ff);
+                    if (sync_global->ff_vel_gain_q16 > 0) {
+                        tmc4671_write_reg_both(sync_global, 0xE7, (uint32_t)v_ff);
+                        sync_global->last_vel_ff = v_ff;
+                        sync_global->ff_vel_active = 1;
+                    } else if (sync_global->ff_vel_active) {
+                        tmc4671_write_reg_both(sync_global, 0xE7, 0);
+                        sync_global->last_vel_ff = 0;
+                        sync_global->ff_vel_active = 0;
+                    }
+                    if (sync_global->ff_accel_gain_q16 > 0) {
+                        uint32_t tf_off = ((uint32_t)(uint16_t)t_ff) << 16;
+                        tmc4671_write_reg_both(sync_global, 0xE5, tf_off);
+                        sync_global->last_torque_ff = t_ff;
+                        sync_global->ff_torque_active = 1;
+                    } else if (sync_global->ff_torque_active) {
+                        tmc4671_write_reg_both(sync_global, 0xE5, 0);
+                        sync_global->last_torque_ff = 0;
+                        sync_global->ff_torque_active = 0;
+                    }
+                }
+
                 // Decimated dual-motor following-error safety check
                 if (++sync_global->trajectory_counter >= sync_global->trajectory_decimation) {
                     sync_global->trajectory_counter = 0;
@@ -432,6 +592,17 @@ void TIM6_DAC_IRQHandler(void) {
             } else {
                 sync_global->has_prev_leader_target = 0;
                 sync_global->has_prev_delta_target = 0;
+                sync_global->ff_accel_lpf_q16 = 0;
+                if (sync_global->ff_vel_active) {
+                    tmc4671_write_reg_both(sync_global, 0xE7, 0);
+                    sync_global->last_vel_ff = 0;
+                    sync_global->ff_vel_active = 0;
+                }
+                if (sync_global->ff_torque_active) {
+                    tmc4671_write_reg_both(sync_global, 0xE5, 0);
+                    sync_global->last_torque_ff = 0;
+                    sync_global->ff_torque_active = 0;
+                }
             }
         } else {
             // 10kHz Torque Mirror Loop (original bench-validated mode + optional slosh damper)

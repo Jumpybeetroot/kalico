@@ -161,6 +161,80 @@ def calc_equalizer_hardening_params(
     return lpf_alpha_q16, freeze_vel_counts, freeze_accel_counts
 
 
+def calc_feedforward_params(
+    sync_rate,
+    vel_gain=0.0,
+    accel_ma_per_m_s2=0.0,
+    accel_lpf_hz=100.0,
+    max_vel_rpm=200000,
+    max_torque_ma=1500.0,
+    rotation_distance=40.0,
+    current_scale_ma_lsb=1.272,
+    vel_pole_ratio=1.0,
+    pos_poles=1.0,
+):
+    """Compute MCU integer params for symmetric 0x67/0x65 software feedforward.
+
+    Returns ``(vel_gain_q16, accel_gain_q16, accel_lpf_alpha_q16, max_vel,
+    max_torque_lsb)``. Both gains default to 0.0 (disabled, zero extra SPI).
+    """
+    if sync_rate < 100:
+        raise ValueError("sync_rate must be at least 100 Hz")
+    if rotation_distance <= 0.0:
+        raise ValueError("rotation_distance must be positive")
+    if current_scale_ma_lsb <= 0.0:
+        raise ValueError("current_scale_ma_lsb must be positive")
+    if not (0.0 <= vel_gain <= 1.5):
+        raise ValueError(f"ff_velocity_gain ({vel_gain}) must be in [0.0, 1.5]")
+    if not (0.0 <= accel_ma_per_m_s2 <= 200.0):
+        raise ValueError(
+            f"ff_accel_ma_per_m_s2 ({accel_ma_per_m_s2}) must be in [0.0, 200.0]"
+        )
+    if accel_lpf_hz < 0.0 or accel_lpf_hz > 0.25 * sync_rate:
+        raise ValueError(
+            f"ff_accel_lpf_hz ({accel_lpf_hz}) must be in [0.0, {0.25 * sync_rate}] Hz"
+        )
+    if not (0 <= max_vel_rpm <= 1000000):
+        raise ValueError(f"ff_max_velocity_rpm ({max_vel_rpm}) must be in [0, 1000000]")
+    if not (0.0 <= max_torque_ma <= 3500.0):
+        raise ValueError(f"ff_max_torque_ma ({max_torque_ma}) must be in [0.0, 3500.0]")
+    if vel_pole_ratio <= 0.0 or pos_poles <= 0.0:
+        raise ValueError("pole ratios must be positive")
+
+    if vel_gain == 0.0:
+        vel_gain_q16 = 0
+    else:
+        # vel_reg = delta_counts * (60 * f_sync / 65536) * (vpoles / ppoles) * vel_gain
+        # Q16.16 multiplies by 65536 -> 65536 cancels cleanly.
+        vel_gain_q16 = int(round(float(vel_gain) * 60.0 * float(sync_rate) * float(vel_pole_ratio)))
+        if vel_gain_q16 > 0xFFFFFFFF:
+            raise ValueError("computed ff_vel_gain_q16 exceeds uint32 range")
+
+    if accel_ma_per_m_s2 == 0.0:
+        accel_gain_q16 = 0
+    else:
+        # a [m/s^2] = accel_counts * (rot_dist/1000) * f_sync^2 / (65536 * pos_poles)
+        k_lsb_per_cnt_tick2 = (
+            (float(accel_ma_per_m_s2) / float(current_scale_ma_lsb))
+            * (float(rotation_distance) * 1e-3)
+            * (float(sync_rate) ** 2)
+            / (float(TMC4671_COUNTS_PER_REV) * float(pos_poles))
+        )
+        accel_gain_q16 = max(1, int(round(k_lsb_per_cnt_tick2 * 65536.0)))
+        if accel_gain_q16 > 0xFFFFFFFF:
+            raise ValueError("computed ff_accel_gain_q16 exceeds uint32 range")
+
+    if accel_lpf_hz == 0.0:
+        accel_lpf_alpha_q16 = 0
+    else:
+        alpha = 1.0 - math.exp(-2.0 * math.pi * float(accel_lpf_hz) / float(sync_rate))
+        accel_lpf_alpha_q16 = max(1, min(65535, int(round(alpha * 65536.0))))
+
+    max_vel = int(max_vel_rpm)
+    max_torque_lsb = min(2750, max(0, int(round(float(max_torque_ma) / float(current_scale_ma_lsb)))))
+    return vel_gain_q16, accel_gain_q16, accel_lpf_alpha_q16, max_vel, max_torque_lsb
+
+
 class TMC4671Sync:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -221,6 +295,26 @@ class TMC4671Sync:
             "equalizer_position_stiffness", 6.25, above=0.1)
         self.equalizer_gain_override = config.getint(
             "equalizer_gain_q16", None, minval=0, maxval=0xFFFFFFFF)
+        # Optional symmetric software feedforward into 0x67 (vel) & 0x65 (torque).
+        # Both default to 0.0 (disabled, zero extra SPI transfers).
+        self.ff_velocity_gain = config.getfloat(
+            "ff_velocity_gain", 0.0, minval=0.0, maxval=1.5)
+        self.ff_accel_ma_per_m_s2 = config.getfloat(
+            "ff_accel_ma_per_m_s2", 0.0, minval=0.0, maxval=200.0)
+        self.ff_accel_lpf_hz = config.getfloat(
+            "ff_accel_lpf_hz", 100.0, minval=0.0, maxval=2500.0)
+        self.ff_max_velocity_rpm = config.getint(
+            "ff_max_velocity_rpm", 200000, minval=0, maxval=1000000)
+        self.ff_max_torque_ma = config.getfloat(
+            "ff_max_torque_ma", 1500.0, minval=0.0, maxval=3500.0)
+        self._ff_vel_pole_ratio_cfg = config.getfloat(
+            "ff_vel_pole_ratio", None, above=0.0)
+        self.ff_vel_pole_ratio = (
+            self._ff_vel_pole_ratio_cfg
+            if self._ff_vel_pole_ratio_cfg is not None
+            else 1.0
+        )
+        self.ff_pos_poles = 1.0
         # Save config defaults so SYNC_TUNE_<NAME> PRESET=config can restore them
         self._config_eq_defaults = {
             "bandwidth_hz": self.equalizer_bandwidth_hz,
@@ -231,6 +325,11 @@ class TMC4671Sync:
             "freeze_accel_mm_s2": self.equalizer_freeze_accel_mm_s2,
             "zoh_lead": self.equalizer_zoh_lead,
             "gain_override": self.equalizer_gain_override,
+            "ff_velocity_gain": self.ff_velocity_gain,
+            "ff_accel_ma_per_m_s2": self.ff_accel_ma_per_m_s2,
+            "ff_accel_lpf_hz": self.ff_accel_lpf_hz,
+            "ff_max_velocity_rpm": self.ff_max_velocity_rpm,
+            "ff_max_torque_ma": self.ff_max_torque_ma,
         }
         # Optional differential velocity slosh damper for torque_mirror mode (Q8.8)
         slosh_gain = config.getfloat(
@@ -300,6 +399,24 @@ class TMC4671Sync:
         self.eq_lpf_alpha_q16 = lpf_alpha_q16
         self.eq_freeze_vel_counts = freeze_vel
         self.eq_freeze_accel_counts = freeze_accel
+        (
+            self.ff_vel_gain_q16,
+            self.ff_accel_gain_q16,
+            self.ff_accel_lpf_alpha_q16,
+            self.ff_max_vel,
+            self.ff_max_torque_lsb,
+        ) = calc_feedforward_params(
+            self.sync_rate,
+            vel_gain=self.ff_velocity_gain,
+            accel_ma_per_m_s2=self.ff_accel_ma_per_m_s2,
+            accel_lpf_hz=self.ff_accel_lpf_hz,
+            max_vel_rpm=self.ff_max_velocity_rpm,
+            max_torque_ma=self.ff_max_torque_ma,
+            rotation_distance=self.equalizer_rotation_distance,
+            current_scale_ma_lsb=self.equalizer_current_scale_ma_lsb,
+            vel_pole_ratio=self.ff_vel_pole_ratio,
+            pos_poles=self.ff_pos_poles,
+        )
 
     def handle_mcu_identify(self):
         # Look up the TMC4671 driver objects
@@ -369,6 +486,14 @@ class TMC4671Sync:
             f"freeze_accel={self.eq_freeze_accel_counts} "
             f"zoh_lead={1 if self.equalizer_zoh_lead else 0}"
         )
+        mcu.add_config_cmd(
+            f"tmc4671_sync_config_ff oid={self.sync_oid} "
+            f"vel_gain_q16={self.ff_vel_gain_q16} "
+            f"accel_gain_q16={self.ff_accel_gain_q16} "
+            f"accel_lpf_alpha_q16={self.ff_accel_lpf_alpha_q16} "
+            f"max_vel={self.ff_max_vel} "
+            f"max_torque_lsb={self.ff_max_torque_lsb}"
+        )
         # Ensure soft RESTART stops TIM6 before host re-runs TMC4671 register init
         mcu.add_config_cmd(
             f"tmc4671_sync_stop oid={self.sync_oid}", on_restart=True
@@ -386,6 +511,10 @@ class TMC4671Sync:
             "tmc4671_sync_config_eq oid=%c eq_gain_q16=%u eq_deadband=%hu"
             " max_trim=%i lpf_alpha_q16=%hu freeze_vel=%u freeze_accel=%u"
             " zoh_lead=%c"
+        )
+        self.cmd_sync_config_ff = mcu.lookup_command(
+            "tmc4671_sync_config_ff oid=%c vel_gain_q16=%u accel_gain_q16=%u"
+            " accel_lpf_alpha_q16=%hu max_vel=%i max_torque_lsb=%hu"
         )
         self.cmd_sync_stop = mcu.lookup_command("tmc4671_sync_stop oid=%c")
         self.cmd_sync_start = mcu.lookup_command(
@@ -709,30 +838,41 @@ class TMC4671Sync:
                 self.equalizer_freeze_accel_mm_s2 = d["freeze_accel_mm_s2"]
                 self.equalizer_zoh_lead = d["zoh_lead"]
                 self.equalizer_gain_override = d["gain_override"]
+                self.ff_velocity_gain = d["ff_velocity_gain"]
+                self.ff_accel_ma_per_m_s2 = d["ff_accel_ma_per_m_s2"]
+                self.ff_accel_lpf_hz = d["ff_accel_lpf_hz"]
+                self.ff_max_velocity_rpm = d["ff_max_velocity_rpm"]
+                self.ff_max_torque_ma = d["ff_max_torque_ma"]
             elif preset_key == "baseline":
-                # Pre-hardening baseline: raw 8 Hz equalizer, no LPF, no freeze, no ZOH lead
+                # Pre-hardening baseline: raw 8 Hz equalizer, no LPF, no freeze, no ZOH lead, FF off
                 self.equalizer_bandwidth_hz = 8.0
                 self.equalizer_lpf_hz = 0.0
                 self.equalizer_freeze_velocity_mm_s = 0.0
                 self.equalizer_freeze_accel_mm_s2 = 0.0
                 self.equalizer_zoh_lead = False
                 self.equalizer_gain_override = None
+                self.ff_velocity_gain = 0.0
+                self.ff_accel_ma_per_m_s2 = 0.0
             elif preset_key == "hardened":
-                # Recommended anti-runout hardened defaults
+                # Recommended anti-runout hardened defaults (FF off)
                 self.equalizer_bandwidth_hz = 2.0
                 self.equalizer_lpf_hz = 2.5
                 self.equalizer_freeze_velocity_mm_s = 100.0
                 self.equalizer_freeze_accel_mm_s2 = 2000.0
                 self.equalizer_zoh_lead = True
                 self.equalizer_gain_override = None
+                self.ff_velocity_gain = 0.0
+                self.ff_accel_ma_per_m_s2 = 0.0
             elif preset_key == "mirror_only":
-                # Pure dual-position mirroring with equalizer trim disabled
+                # Pure dual-position mirroring with equalizer trim and FF disabled
                 self.equalizer_bandwidth_hz = 0.0
                 self.equalizer_lpf_hz = 0.0
                 self.equalizer_freeze_velocity_mm_s = 0.0
                 self.equalizer_freeze_accel_mm_s2 = 0.0
                 self.equalizer_zoh_lead = False
                 self.equalizer_gain_override = None
+                self.ff_velocity_gain = 0.0
+                self.ff_accel_ma_per_m_s2 = 0.0
             else:
                 raise gcmd.error(
                     f"Unknown PRESET '{preset}' (valid: config, baseline, hardened, mirror_only)"
@@ -761,6 +901,18 @@ class TMC4671Sync:
         zoh = gcmd.get_int("ZOH_LEAD", None, minval=0, maxval=1)
         if zoh is not None:
             self.equalizer_zoh_lead = bool(zoh)
+        vel_ff = gcmd.get_float("VEL_FF", None, minval=0.0, maxval=1.5)
+        if vel_ff is not None:
+            self.ff_velocity_gain = vel_ff
+        accel_ff = gcmd.get_float("ACCEL_FF", None, minval=0.0, maxval=200.0)
+        if accel_ff is not None:
+            self.ff_accel_ma_per_m_s2 = accel_ff
+        ff_lpf = gcmd.get_float("FF_LPF_HZ", None, minval=0.0, maxval=2500.0)
+        if ff_lpf is not None:
+            self.ff_accel_lpf_hz = ff_lpf
+        ff_max_ma = gcmd.get_float("FF_MAX_MA", None, minval=0.0, maxval=3500.0)
+        if ff_max_ma is not None:
+            self.ff_max_torque_ma = ff_max_ma
 
         try:
             self._recompute_equalizer_params()
@@ -784,19 +936,30 @@ class TMC4671Sync:
                 self.eq_freeze_accel_counts,
                 1 if self.equalizer_zoh_lead else 0,
             ])
+            self.cmd_sync_config_ff.send([
+                self.sync_oid,
+                self.ff_vel_gain_q16,
+                self.ff_accel_gain_q16,
+                self.ff_accel_lpf_alpha_q16,
+                self.ff_max_vel,
+                self.ff_max_torque_lsb,
+            ])
         finally:
             if self._is_sync_active:
                 self.cmd_sync_resume.send([self.sync_oid])
 
         gcmd.respond_info(
-            f"TMC4671 Sync '{self.name}' equalizer updated: "
+            f"TMC4671 Sync '{self.name}' updated: "
             f"bw={self.equalizer_bandwidth_hz:.2f}Hz (gain_q16={self.eq_gain_q16}), "
             f"deadband={self.equalizer_deadband_ma:.1f}mA ({self.eq_deadband} LSB), "
             f"max_trim={self.equalizer_max_trim_mm:.2f}mm ({self.max_trim_counts} cnt), "
             f"lpf={self.equalizer_lpf_hz:.2f}Hz (alpha_q16={self.eq_lpf_alpha_q16}), "
             f"freeze_v={self.equalizer_freeze_velocity_mm_s:.1f}mm/s ({self.eq_freeze_vel_counts} cnt/tick), "
             f"freeze_a={self.equalizer_freeze_accel_mm_s2:.0f}mm/s^2 ({self.eq_freeze_accel_counts} cnt/tick^2), "
-            f"zoh_lead={'on' if self.equalizer_zoh_lead else 'off'}"
+            f"zoh_lead={'on' if self.equalizer_zoh_lead else 'off'}, "
+            f"ff_vel={self.ff_velocity_gain:.2f} (q16={self.ff_vel_gain_q16}), "
+            f"ff_accel={self.ff_accel_ma_per_m_s2:.1f}mA/(m/s^2) (q16={self.ff_accel_gain_q16}, "
+            f"lpf={self.ff_accel_lpf_hz:.0f}Hz, max={self.ff_max_torque_ma:.0f}mA)"
         )
 
     def _stop_sync_internal(self, wait_for_moves=True):
@@ -860,6 +1023,29 @@ class TMC4671Sync:
             clock = mcu.get_query_slot(
                 mcu.estimated_print_time(reactor.monotonic()))
             rest_ticks = mcu.seconds_to_clock(1.0 / self.sync_rate)
+
+            # Auto-detect TMC4671 velocity/position pole ratio before starting TIM6
+            # when not explicitly overridden in config.
+            if self._ff_vel_pole_ratio_cfg is None and hasattr(self.leader, "vpoles") and hasattr(self.leader, "ppoles"):
+                try:
+                    vp = float(self.leader.vpoles())
+                    pp = float(self.leader.ppoles())
+                    if vp > 0.0 and pp > 0.0:
+                        new_ratio = vp / pp
+                        if new_ratio != self.ff_vel_pole_ratio or pp != self.ff_pos_poles:
+                            self.ff_vel_pole_ratio = new_ratio
+                            self.ff_pos_poles = pp
+                            self._recompute_equalizer_params()
+                            self.cmd_sync_config_ff.send([
+                                self.sync_oid,
+                                self.ff_vel_gain_q16,
+                                self.ff_accel_gain_q16,
+                                self.ff_accel_lpf_alpha_q16,
+                                self.ff_max_vel,
+                                self.ff_max_torque_lsb,
+                            ])
+                except Exception:
+                    pass
 
             # For position_equalizer mode, latch the exact encoder/target offset
             # while stationary so engaging sync at any bed position has zero jump.
