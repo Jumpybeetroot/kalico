@@ -29,6 +29,7 @@ EXTURDER_SMOOTHERS = {
     "smooth_2hump_ei": ExtruderSmootherCfg(11, (0.95, 1.07, 20)),
     "smooth_si": ExtruderSmootherCfg(11, (0.95, 1.07, 20)),
     "smooth_flatness": ExtruderSmootherCfg(7, (0.98, 1.02, 5)),
+    "smooth_flatness_zvd": ExtruderSmootherCfg(11, (0.90, 1.10, 20)),
 }
 
 
@@ -157,14 +158,28 @@ def get_extruder_smoother(
     shaper_name = shaper_name.lower()
     # For smooth_flatness, G(s) * W_flat(s) == W_0(s), so the exact physical
     # nozzle motion is the pure sextic bell W_0 without the motor-side
-    # belt-stretch pre-lead. Pass pure_bell=False to fall back to numerical fit.
-    if shaper_name == "smooth_flatness" and pure_bell and not return_velocities:
-        if smooth_time <= 0.0:
-            return shaper_defs.get_none_smoother()
-        equiv_freq = shaper_defs.FLATNESS_WINDOW_ALPHA / float(smooth_time)
-        return shaper_defs.get_flatness_bell_smoother(
-            equiv_freq, normalize_coeffs=normalize_coeffs
-        )
+    # belt-stretch pre-lead. For smooth_flatness_zvd, G(s) * L^2 W_0_10 ==
+    # L(s) W_0_10 (strictly non-negative at alpha = 1.18). Pass pure_bell=False
+    # to fall back to the numerical least-squares fit.
+    if pure_bell and not return_velocities:
+        if shaper_name == "smooth_flatness":
+            if smooth_time <= 0.0:
+                return shaper_defs.get_none_smoother()
+            equiv_freq = shaper_defs.FLATNESS_WINDOW_ALPHA / float(smooth_time)
+            return shaper_defs.get_flatness_bell_smoother(
+                equiv_freq, normalize_coeffs=normalize_coeffs
+            )
+        if shaper_name == "smooth_flatness_zvd":
+            if smooth_time <= 0.0:
+                return shaper_defs.get_none_smoother()
+            equiv_freq = shaper_defs.FLATNESS_ZVD_WINDOW_ALPHA / float(
+                smooth_time
+            )
+            return shaper_defs.get_flatness_zvd_nozzle_smoother(
+                equiv_freq,
+                damping_ratio=damping_ratio,
+                normalize_coeffs=normalize_coeffs,
+            )
     try:
         np = importlib.import_module("numpy")
     except ImportError:

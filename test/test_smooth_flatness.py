@@ -322,3 +322,193 @@ def test_typed_smoother_passes_damping_ratio_and_extruder_uses_pure_w0():
         wt = 0.5 if (i == 0 or i == n_pts - 1) else 1.0
         area += wt * w / (n_pts - 1)
     assert area == pytest.approx(1.0, abs=1e-6)
+
+    # Also verify smooth_flatness_zvd forwards damping_ratio and uses exact nozzle kernel
+    p_zvd = ish.TypedInputSmootherParams(
+        "x",
+        "smooth_flatness_zvd",
+        FakeConfig({"smoother_freq_x": 120.0, "damping_ratio_x": 0.08}),
+    )
+    n_zvd, C_zvd, t_zvd = p_zvd.get_smoother()
+    assert n_zvd == 11
+    assert t_zvd == pytest.approx(sd.FLATNESS_ZVD_WINDOW_ALPHA / 120.0)
+    C_ez, t_ez = es.get_extruder_smoother(
+        "smooth_flatness_zvd", t_zvd, 0.08, normalize_coeffs=False
+    )
+    C_nz, t_nz = sd.get_flatness_zvd_nozzle_smoother(
+        120.0, damping_ratio=0.08, normalize_coeffs=False
+    )
+    assert t_ez == pytest.approx(t_zvd)
+    assert t_ez == pytest.approx(t_nz)
+    assert C_ez == C_nz
+    area_z = 0.0
+    for i in range(n_pts):
+        tau = -0.5 + i / (n_pts - 1)
+        w = sum(c * (tau ** p) for p, c in enumerate(C_ez))
+        assert w >= -1e-12
+        wt = 0.5 if (i == 0 or i == n_pts - 1) else 1.0
+        area_z += wt * w / (n_pts - 1)
+    assert area_z == pytest.approx(1.0, abs=1e-6)
+
+
+def test_smooth_flatness_zvd_moments_and_bed_shift_robustness():
+    """Verify degree-10 smooth_flatness_zvd double-zero robustness across +/-12.3% AWD bed shift."""
+    names = [s.name for s in shaper_defs.INPUT_SMOOTHERS]
+    assert "smooth_flatness_zvd" in names
+
+    f_n = 120.0
+    zeta = 0.05
+    omega_n = 2.0 * math.pi * f_n
+    coeffs, t_sm = shaper_defs.get_flatness_zvd_smoother(
+        f_n, damping_ratio=zeta, normalize_coeffs=True
+    )
+    assert len(coeffs) == 11
+    assert t_sm == pytest.approx(shaper_defs.FLATNESS_ZVD_WINDOW_ALPHA / f_n)
+
+    # Endpoints vanish (C0 kernel -> C2 acceleration)
+    h = 0.5 * t_sm
+    w_left = sum(c * ((-h) ** p) for p, c in enumerate(coeffs))
+    w_right = sum(c * ((h) ** p) for p, c in enumerate(coeffs))
+    assert abs(w_left) < 1e-6
+    assert abs(w_right) < 1e-6
+
+    n_pts = 4001
+    du = t_sm / (n_pts - 1)
+    area = 0.0
+    l1 = 0.0
+    m1 = 0.0
+    for i in range(n_pts):
+        u = -h + i * du
+        w = sum(c * (u ** p) for p, c in enumerate(coeffs))
+        wt = 0.5 if (i == 0 or i == n_pts - 1) else 1.0
+        area += wt * w * du
+        l1 += wt * abs(w) * du
+        m1 += wt * u * w * du
+
+    # Exact analytical unity DC gain (machine precision) + numerical sanity check
+    exact_area = sum(
+        2.0 * c * (h ** (p + 1)) / (p + 1)
+        for p, c in enumerate(coeffs)
+        if p % 2 == 0
+    )
+    assert exact_area == pytest.approx(1.0, abs=1e-12)
+    assert area == pytest.approx(1.0, abs=1e-5)
+    assert l1 < 1.15
+    assert m1 == pytest.approx(-4.0 * zeta / omega_n, rel=1e-4)
+
+    # Verify exact pole-zero cancellation G(j*wn) * W_zvd(j*wn) == W_nozzle(j*wn)
+    nozzle_coeffs, _ = shaper_defs.get_flatness_zvd_nozzle_smoother(
+        f_n, damping_ratio=zeta, normalize_coeffs=True
+    )
+    re_z = im_z = re_n = im_n = 0.0
+    for i in range(n_pts):
+        u = -h + i * du
+        wt = 0.5 if (i == 0 or i == n_pts - 1) else 1.0
+        wz = sum(c * (u ** p) for p, c in enumerate(coeffs))
+        wnz = sum(c * (u ** p) for p, c in enumerate(nozzle_coeffs))
+        c_ang = math.cos(omega_n * u)
+        s_ang = math.sin(omega_n * u)
+        re_z += wt * wz * c_ang * du
+        im_z -= wt * wz * s_ang * du
+        re_n += wt * wnz * c_ang * du
+        im_n -= wt * wnz * s_ang * du
+    G_at_fn = 1.0 / complex(0.0, 2.0 * zeta)
+    closed = G_at_fn * complex(re_z, im_z)
+    nozzle_tf = complex(re_n, im_n)
+    assert abs(closed - nozzle_tf) < 1e-4
+
+    # Verify PRV across +/-12.3% AWD CoreXY bed shift and +/-15% worst case
+    def calc_prv(freq_ratio):
+        wa = omega_n * freq_ratio
+        wd = wa * math.sqrt(1.0 - zeta * zeta)
+        sig = zeta * wa
+        re = im = 0.0
+        for i in range(n_pts):
+            u = -h + i * du
+            w = sum(c * (u ** p) for p, c in enumerate(coeffs))
+            wt = 0.5 if (i == 0 or i == n_pts - 1) else 1.0
+            e = math.exp(sig * u)
+            re += wt * w * e * math.cos(wd * u) * du
+            im -= wt * w * e * math.sin(wd * u) * du
+        return math.hypot(re, im) * math.exp(-sig * h)
+
+    assert calc_prv(1.0) < 1e-4
+    assert max(calc_prv(0.90), calc_prv(1.10)) < 0.025
+    assert max(calc_prv(0.877), calc_prv(1.123)) < 0.035
+    assert max(calc_prv(0.85), calc_prv(1.15)) < 0.050
+
+
+def test_smooth_flatness_zvd_compiles_and_integrates_in_chelper_c():
+    """Verify degree-10 (n=11) smooth_flatness_zvd fits chelper/integrate.c natively."""
+    c_src = r"""
+    #include <math.h>
+    #include "integrate.h"
+    #include "trapq.h"
+
+    double test_eval_zvd_parabola(int n, const double *a, double t_sm, double accel, double t_eval) {
+        struct smoother sm;
+        if (init_smoother(n, a, t_sm, &sm) != 0)
+            return NAN;
+        struct move m;
+        m.print_time = 0.0;
+        m.move_t = 1.0;
+        m.start_v = 0.0;
+        m.half_accel = 0.5 * accel;
+        m.start_pos.x = 0.0;
+        m.start_pos.y = 0.0;
+        m.start_pos.z = 0.0;
+        m.axes_r.x = 1.0;
+        m.axes_r.y = 0.0;
+        m.axes_r.z = 0.0;
+        double t0 = t_eval + sm.t_offs;
+        return integrate_move(&m, 'x', 0.0, t0, &sm.pm_diff);
+    }
+    """
+    chelper_dir = REPO_ROOT / "klippy" / "chelper"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+        harness = tmp / "harness_zvd.c"
+        so_path = tmp / "libtest_flatness_zvd.so"
+        harness.write_text(c_src)
+        subprocess.run(
+            [
+                "gcc", "-shared", "-fPIC", "-O2",
+                f"-I{chelper_dir}",
+                str(chelper_dir / "integrate.c"),
+                str(harness), "-lm", "-o", str(so_path),
+            ],
+            check=True,
+        )
+        lib = ctypes.CDLL(str(so_path))
+        lib.test_eval_zvd_parabola.argtypes = [
+            ctypes.c_int, ctypes.POINTER(ctypes.c_double),
+            ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        ]
+        lib.test_eval_zvd_parabola.restype = ctypes.c_double
+
+        f_n = 120.0
+        zeta = 0.05
+        a_val = 50000.0
+        t_eval = 0.25
+        C_unnorm, t_sm = shaper_defs.get_flatness_zvd_smoother(
+            f_n, damping_ratio=zeta, normalize_coeffs=False
+        )
+        assert len(C_unnorm) == 11
+        arr = (ctypes.c_double * len(C_unnorm))(*C_unnorm)
+        x_zvd = lib.test_eval_zvd_parabola(len(C_unnorm), arr, t_sm, a_val, t_eval)
+
+        # Analytical second moment for L(D)^2 * w0_10(u) on [-h, h]:
+        #   int u^2 w_zvd(u) du = h^2/13 + 2*(c1^2 + 2*c2)*t_sm^2
+        #   where t_offs = -4*zeta/omega_n
+        #   integrate_move(t_eval + t_offs) = 0.5*a*(t_eval^2 + m2 - t_offs^2)
+        omega_n = 2.0 * math.pi * f_n
+        h = 0.5 * t_sm
+        m2 = (
+            (h * h) / 13.0
+            + 4.0 / (omega_n * omega_n)
+            + 2.0 * ((2.0 * zeta / omega_n) ** 2)
+        )
+        t_offs = -4.0 * zeta / omega_n
+        x_true = 0.5 * a_val * t_eval * t_eval
+        expected_lead = 0.5 * a_val * (m2 - t_offs * t_offs)
+        assert (x_zvd - x_true) == pytest.approx(expected_lead, rel=1e-4)
