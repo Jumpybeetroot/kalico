@@ -277,6 +277,35 @@ def get_zvd_ei_smoother(
     return init_smoother(coeffs, 1.475 / shaper_freq, normalize_coeffs)
 
 
+FLATNESS_WINDOW_ALPHA = 0.70
+
+
+def get_flatness_bell_smoother(
+    shaper_freq, damping_ratio_unused=None, normalize_coeffs=True
+):
+    """Pure C2-smooth sextic bell w0(tau) = (35/16)*(1 - 4*tau^2)^3.
+
+    Represents the exact toolhead/nozzle trajectory produced by
+    ``get_flatness_smoother`` after passing through the belt plant ``G(s)``,
+    without the motor-side belt-stretch pre-lead. Used for extruder
+    synchronization so pressure advance tracks the physical nozzle.
+    """
+    scale = 35.0 / 16.0
+    # Descending powers of tau = u / t_sm (tau^6 .. tau^0)
+    coeffs = [
+        scale * (-64.0),
+        0.0,
+        scale * 48.0,
+        0.0,
+        scale * (-12.0),
+        0.0,
+        scale * 1.0,
+    ]
+    return init_smoother(
+        coeffs, FLATNESS_WINDOW_ALPHA / shaper_freq, normalize_coeffs
+    )
+
+
 def get_flatness_smoother(
     shaper_freq, damping_ratio=None, normalize_coeffs=True
 ):
@@ -291,7 +320,7 @@ def get_flatness_smoother(
     corner rounding than ``smooth_mzv`` (1.0x accel on normal moves; up to
     1.17x L1 peak on rapid short zig-zags).
     """
-    alpha = 0.70
+    alpha = FLATNESS_WINDOW_ALPHA
     zeta = 0.05 if damping_ratio is None else float(damping_ratio)
     scale = 35.0 / 16.0
     inv_w2 = 1.0 / ((2.0 * math.pi * alpha) ** 2)

@@ -216,8 +216,10 @@ SET_TMC_BIQUAD_FILTER STEPPER=stepper_x FILTER=torque TYPE=notch FREQUENCY=120 S
 # Rollback torque biquad to stock 1200 Hz LPF (or FREQUENCY=0 to disable):
 SET_TMC_BIQUAD_FILTER STEPPER=stepper_x FILTER=torque TYPE=lpf FREQUENCY=1200
 
-# 5. Toggle differential-flatness smoother vs smooth_mzv
-SET_INPUT_SHAPER SHAPER_TYPE_X=smooth_flatness SMOOTHER_FREQ_X=123.5
+# 5. Toggle differential-flatness smoother vs smooth_mzv (including live damping_ratio)
+SET_INPUT_SHAPER SHAPER_TYPE_X=smooth_flatness SMOOTHER_FREQ_X=123.5 DAMPING_RATIO_X=0.05
+# Rollback to smooth_mzv anytime:
+SET_INPUT_SHAPER SHAPER_TYPE_X=smooth_mzv SMOOTHER_FREQ_X=120
 ```
 
 *(If you still prefer `sync_mode: torque_mirror`, you can now also set `slosh_damp_gain: 0.25` to add differential `(v_leader - v_follower)` velocity damping inside `TIM6` and stabilize the Leader corner.)*

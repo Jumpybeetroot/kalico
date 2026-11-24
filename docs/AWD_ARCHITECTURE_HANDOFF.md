@@ -109,5 +109,6 @@
 4. **Next-PR Sequencing:**
    - ~~P0: Equalizer hardening (`2.0 Hz`, pre-deadband LPF, velocity/accel freeze)~~ — **Implemented** with per-knob toggles & `SYNC_TUNE_<NAME>` presets (`baseline`, `hardened`, `mirror_only`, `config`).
    - ~~P1: `tmc4671.py` depth-limited `BIQUAD_T` notch + 5-point Q3.29 validator + `wait_moves()`~~ — **Implemented** in `tmc4671_biquad.py` & `tmc4671.py` (with `DEPTH_DB` & `biquad_strict_validation`).
-   - P1 (next): `smooth_flatness` `damping_ratio` exposure + pure-$W_0$ extruder split + LPV 3×3 workspace map (pending Deep Research Report 2).
+   - ~~P1: `smooth_flatness` `damping_ratio` exposure + pure-$W_0$ extruder split~~ — **Implemented** (`input_shaper.py` forwards `damping_ratio`, `extruder_smoother.py` returns pure sextic $W_0$ via `get_flatness_bell_smoother()`).
+   - P1 (next): LPV 3×3 workspace map for `smooth_flatness` (pending Deep Research Report 2).
    - P2: Symmetric `0x67`/`0x65` software FF + `pin_rotor` vs Stage 4 `ICM-42688-P` active damping (pending Report 2).

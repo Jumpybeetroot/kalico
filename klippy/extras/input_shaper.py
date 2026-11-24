@@ -346,7 +346,7 @@ class TypedInputSmootherParams:
             C, tsm = shaper_defs.get_none_smoother()
         else:
             C, tsm = self.smoothers[self.smoother_type](
-                self.smoother_freq, normalize_coeffs=False
+                self.smoother_freq, self.damping_ratio, normalize_coeffs=False
             )
         return len(C), C, tsm
 

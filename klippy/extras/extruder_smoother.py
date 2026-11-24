@@ -152,7 +152,19 @@ def get_extruder_smoother(
     damping_ratio,
     normalize_coeffs=True,
     return_velocities=False,
+    pure_bell=True,
 ):
+    shaper_name = shaper_name.lower()
+    # For smooth_flatness, G(s) * W_flat(s) == W_0(s), so the exact physical
+    # nozzle motion is the pure sextic bell W_0 without the motor-side
+    # belt-stretch pre-lead. Pass pure_bell=False to fall back to numerical fit.
+    if shaper_name == "smooth_flatness" and pure_bell and not return_velocities:
+        if smooth_time <= 0.0:
+            return shaper_defs.get_none_smoother()
+        equiv_freq = shaper_defs.FLATNESS_WINDOW_ALPHA / float(smooth_time)
+        return shaper_defs.get_flatness_bell_smoother(
+            equiv_freq, normalize_coeffs=normalize_coeffs
+        )
     try:
         np = importlib.import_module("numpy")
     except ImportError:
@@ -161,7 +173,6 @@ def get_extruder_smoother(
             "installed via `~/klippy-env/bin/pip install` (refer to "
             "docs/Measuring_Resonances.md for more details)."
         )
-    shaper_name = shaper_name.lower()
     smoother_cfg = EXTURDER_SMOOTHERS.get(
         shaper_name, EXTURDER_SMOOTHERS["default"]
     )
@@ -180,7 +191,7 @@ def get_extruder_smoother(
             break
     for s in shaper_defs.INPUT_SMOOTHERS:
         if s.name == shaper_name:
-            C, t_sm = s.init_func(1.0)
+            C, t_sm = s.init_func(1.0, damping_ratio)
             if n < 0:
                 n = len(C)
             smoother = C, t_sm

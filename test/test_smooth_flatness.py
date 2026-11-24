@@ -239,3 +239,86 @@ def test_smooth_flatness_damping_sign_on_velocity_step_in_chelper_c():
         omega_n = 2.0 * math.pi * f_n
         expected_delta = v_val * (0.2 / omega_n)
         assert (xd - x0) == pytest.approx(expected_delta, rel=1e-4)
+
+
+def test_typed_smoother_passes_damping_ratio_and_extruder_uses_pure_w0():
+    """Verify TypedInputSmootherParams forwards damping_ratio and extruder_smoother returns pure W0."""
+    import importlib
+    import sys
+    import types
+
+    extras_dir = str(REPO_ROOT / "klippy" / "extras")
+    saved = {k: sys.modules.get(k) for k in (
+        "klippy", "klippy.chelper",
+        "extras", "extras.shaper_defs", "extras.shaper_calibrate",
+        "extras.extruder_smoother", "extras.input_shaper",
+    )}
+    klippy_pkg = types.ModuleType("klippy")
+    klippy_pkg.chelper = types.ModuleType("klippy.chelper")
+    extras_pkg = types.ModuleType("extras")
+    extras_pkg.__path__ = [extras_dir]
+    sys.modules["klippy"] = klippy_pkg
+    sys.modules["klippy.chelper"] = klippy_pkg.chelper
+    sys.modules["extras"] = extras_pkg
+    sys.modules["extras.shaper_calibrate"] = types.ModuleType("extras.shaper_calibrate")
+    for k in ("extras.shaper_defs", "extras.extruder_smoother", "extras.input_shaper"):
+        sys.modules.pop(k, None)
+    try:
+        sd = importlib.import_module("extras.shaper_defs")
+        es = importlib.import_module("extras.extruder_smoother")
+        ish = importlib.import_module("extras.input_shaper")
+    finally:
+        for k, prev in saved.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+
+    class FakeConfig:
+        class error(Exception):
+            pass
+
+        def __init__(self, vals):
+            self._vals = vals
+
+        def getfloat(self, key, default=None, minval=None, maxval=None):
+            return self._vals.get(key, default)
+
+    # Verify damping_ratio_x is forwarded into get_flatness_smoother
+    p_low = ish.TypedInputSmootherParams(
+        "x", "smooth_flatness", FakeConfig({"smoother_freq_x": 120.0, "damping_ratio_x": 0.03})
+    )
+    p_high = ish.TypedInputSmootherParams(
+        "x", "smooth_flatness", FakeConfig({"smoother_freq_x": 120.0, "damping_ratio_x": 0.12})
+    )
+    _, C_low, t_sm = p_low.get_smoother()
+    _, C_high, _ = p_high.get_smoother()
+    # Odd coefficients (tau^1, tau^3, tau^5) scale strictly linearly with damping_ratio
+    assert C_high[1] == pytest.approx(4.0 * C_low[1], rel=1e-9)
+    assert C_high[3] == pytest.approx(4.0 * C_low[3], rel=1e-9)
+    assert C_high[5] == pytest.approx(4.0 * C_low[5], rel=1e-9)
+    # Existing smoothers remain unaffected by forwarding damping_ratio
+    p_mzv = ish.TypedInputSmootherParams(
+        "x", "smooth_mzv", FakeConfig({"smoother_freq_x": 120.0, "damping_ratio_x": 0.12})
+    )
+    n_mzv, C_mzv, t_mzv = p_mzv.get_smoother()
+    assert n_mzv == 7 and t_mzv == pytest.approx(0.95625 / 120.0)
+
+    # Extruder smoother for smooth_flatness returns exact symmetric pure sextic bell W0
+    # (zero odd coefficients, strictly non-negative, unity integral, no numpy required!)
+    C_e, t_e = es.get_extruder_smoother("smooth_flatness", t_sm, 0.05, normalize_coeffs=False)
+    C_bell, t_bell = sd.get_flatness_bell_smoother(120.0, normalize_coeffs=False)
+    assert t_e == pytest.approx(t_sm)
+    assert t_e == pytest.approx(t_bell)
+    assert C_e == C_bell
+    assert C_e[1] == 0.0 and C_e[3] == 0.0 and C_e[5] == 0.0
+    # Non-negative everywhere on [-0.5, 0.5] and unity area
+    n_pts = 1001
+    area = 0.0
+    for i in range(n_pts):
+        tau = -0.5 + i / (n_pts - 1)
+        w = sum(c * (tau ** p) for p, c in enumerate(C_e))
+        assert w >= -1e-12
+        wt = 0.5 if (i == 0 or i == n_pts - 1) else 1.0
+        area += wt * w / (n_pts - 1)
+    assert area == pytest.approx(1.0, abs=1e-6)

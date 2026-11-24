@@ -79,7 +79,8 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 ### H. `smooth_flatness` Smoother Rules
 - `smooth_flatness` in `klippy/extras/shaper_defs.py` applies $(1 + \frac{2\zeta}{\omega_b}D + \frac{1}{\omega_b^2}D^2)$ to the sextic bell $w_0(\tau) = \frac{35}{16}(1-4\tau^2)^3$ over $t_{\text{sm}} = 0.70/f_b$.
 - Must be tuned to the **locked-rotor** belt frequency $f_b$ (not the lower coupled servo+belt ringdown peak).
-- Known open follow-ups tracked in `docs/AWD_ARCHITECTURE_HANDOFF.md`: expose `damping_ratio` in `input_shaper.py` for smoothers (currently hardcoded to `0.05`) and project extruder smoothing onto pure $W_0$ instead of $W_{\text{flat}}$.
+- `TypedInputSmootherParams.get_smoother()` in `klippy/extras/input_shaper.py` forwards `damping_ratio_x/y` (and `SET_INPUT_SHAPER DAMPING_RATIO_X/Y=...`) into `get_flatness_smoother()`.
+- `extruder_smoother.get_extruder_smoother("smooth_flatness", ...)` defaults to `pure_bell=True` (`get_flatness_bell_smoother`, pure sextic $W_0$ with zero belt-stretch pre-lead), paired with `self.t_offs` in `kin_extruder.c` so pressure advance tracks the physical nozzle.
 
 ---
 
