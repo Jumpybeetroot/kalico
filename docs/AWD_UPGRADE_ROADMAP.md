@@ -11,8 +11,8 @@ Each stage lists **what the software feature does**, **what hardware capabilitie
 | Stage | Software Feature | Hardware Capability Needed | Biggest Mechanical / Dynamic Prerequisite |
 |---|---|---|---|
 | **0** | Baseline & 3×3 map | Any printer + accelerometer | Stiff frame, squared gantry, matched belt tension, low-runout pulleys |
-| **1** | Differential-flatness smoothing (`smooth_flatness`) | Any printer (open-loop or closed-loop) | **Single sharp resonance peak**, measured damping $\zeta$, ~15–20% accel headroom |
-| **2** | Workspace-scheduled smoothing (LPV 3×3 bed map) | Any printer (open-loop or closed-loop) | Clean shifting peak across the bed (>8–10% corner-to-center shift) |
+| **1** | Differential-flatness smoothing (`smooth_flatness` / `smooth_flatness_zvd`) | Any printer (open-loop or closed-loop) | **Single sharp resonance peak**, measured damping $\zeta$, ~15–20% accel headroom |
+| **2** | Workspace-scheduled smoothing (LPV 3×3 bed map — optional) | Any printer (open-loop or closed-loop) | Only needed if wanting `0.70/f_b` sharpness over `smooth_flatness_zvd` across >10% shift |
 | **3** | Closed-loop servo stiffening (in-loop notch + FF) | Closed-loop drives (FOC steppers / BLDC / AC servos) | Validated shallow static notch (idle writes only) + `I = 0` outer loops |
 | **4** | Real-time AWD torque equalization (`position_equalizer`) | Paired closed-loop drives + ≥1 kHz cyclic link | Anti-runout filtering/freeze + valid-mode gate + dual-motor E-stop |
 | **5** | Active vibration & recoil damping (`5A` / `5B`) | Closed-loop drives w/ cyclic torque offset (+ fast IMU bus for `5B`) | Stages 0–4 dialed + strict latency/phase margin & hard torque clamps |
@@ -40,27 +40,27 @@ Each stage lists **what the software feature does**, **what hardware capabilitie
 > **Goal:** Instead of blurring corners with a heavy low-pass shaper (`mzv` / `ei`), the planner computes how much the belts stretch under acceleration and pre-leads the motors by that exact amount—yielding **~35–40% less corner rounding** for the same ringing suppression.
 
 ### What You Enable
-- Switch from a conventional input shaper to `smooth_flatness`, tuned to your measured **locked-rotor** belt frequency $f_b$ and real damping ratio $\zeta$.
-- Smooth the extruder against the pure toolhead bell ($W_0$) rather than the belt-stretch pre-lead (since the nozzle does not execute the belt-stretch overshoot).
+- Switch from a conventional input shaper to **`smooth_flatness`** ($t_{\text{sm}} = 0.70/f_b$, sharpest corners) or **`smooth_flatness_zvd`** ($t_{\text{sm}} = 1.18/f_b$, degree-10 double-zero $L(D)^2 w_0$ that holds PRV `< 3%` across a `±12.3%` AWD corner-to-center shift without needing LPV), tuned to your measured **locked-rotor** belt frequency $f_b$ and real damping ratio $\zeta$.
+- Smooth the extruder against the exact physical nozzle kernel ($W_0$ for `smooth_flatness`; $L(D) w_{0,10}$ for `smooth_flatness_zvd`) rather than the motor-side belt-stretch pre-lead.
 
 ### Requirements to Use Stage 1
 - **Stiff frame & a single sharp resonance peak:** Your accelerometer sweep must show one clean, dominant belt resonance peak with weak secondary modes—especially around `1.5–2.5×` the main frequency. Because flatness shaping attenuates high frequencies less aggressively than `smooth_mzv`, a noisy multi-peak frame lets secondary structural modes pass straight through.
 - **Measured damping ratio ($\zeta$):** Do not leave damping as an unverified guess; mismatching $\zeta$ noticeably degrades cancellation even at the exact right frequency.
-- **Reasonably uniform frequency across the bed:** Within ~±5–7% corner-to-center. If the peak shifts more than ~8–10% across the bed, pair this with Stage 2.
-- **~15–20% torque/acceleration headroom:** Rapid tight zig-zags can briefly demand up to `~1.17×` commanded acceleration. Easy on closed-loop servos with burst headroom; on open-loop steppers, keep sufficient margin below skip limits.
+- **Bed frequency uniformity:** `smooth_flatness` works best within ~±5–7% corner-to-center. If your 300×300 mm bed shifts **±10–15%** corner-to-center (typical even on AWD CoreXY), start directly with **`smooth_flatness_zvd`**—it absorbs the full bed shift in a single static kernel.
+- **~15–20% torque/acceleration headroom:** Rapid tight zig-zags can briefly demand up to `~1.17×` (`smooth_flatness`) or `~1.13×` (`smooth_flatness_zvd`) commanded acceleration. Easy on closed-loop servos with burst headroom; on open-loop steppers, keep sufficient margin below skip limits.
 
 ---
 
-## Stage 2 — Workspace-Scheduled Smoothing (LPV 3×3 Bed Map) *(Open-Loop or Closed-Loop)*
+## Stage 2 — Workspace-Scheduled Smoothing (LPV 3×3 Bed Map) *(Optional — Open-Loop or Closed-Loop)*
 
-> **Goal:** Compensate for belt-span length changes as the toolhead travels between bed center and corners by smoothly adapting the smoother frequency $f_n(x, y)$ across the print area.
+> **Goal:** Only if `smooth_flatness_zvd` (`1.18/f_b`) softens corners more than you want on a bed with >10% spatial shift, smoothly blend a fixed 3–4 kernel bank of `smooth_flatness` (`0.70/f_b`) across `(x, y)` using $C^2$ quintic smoothstep interpolation (never discrete per-move switching, which excites 80–160 Hz belt resonance).
 
 ### What You Enable
-- Feed your measured 3×3 bed resonance map into a continuity-preserving workspace-scheduled smoother so pole-zero cancellation stays accurate everywhere on the bed.
+- Feed your measured 3×3 bed resonance map into a $C^2$-continuous convex-blended bank of fixed smoothers evaluated on unshaped `(x, y)` coordinates.
 
 ### Requirements to Use Stage 2
 - Every point in your 3×3 sweep exhibits a **clean, repeatable primary peak** that shifts smoothly in frequency with `(x, y)` (not chaotic frame/gantry modes appearing and disappearing).
-- **Worth enabling when** your corner-to-center frequency shift exceeds **~8–10%**. If your AWD mechanics already keep resonance within ±5% across the entire bed, fixed Stage 1 already captures nearly all the benefit.
+- **Worth enabling only when** you already tested `smooth_flatness_zvd` and specifically need the shorter `0.70/f_b` window in both center and corners.
 
 ---
 
@@ -113,4 +113,4 @@ Each stage lists **what the software feature does**, **what hardware capabilitie
 - **Stages 0–4 already rock-solid and repeatable:** Never use active damping to mask a loose gantry, noisy encoder, or poorly tuned servo loops.
 - **Direct real-time torque-offset injection** at ≥1–2 kHz with hard torque-clamp ceilings.
 - **For Option 5A:** Accurately identified locked-rotor belt frequency, damping ratio, and calibrated loop phase-lead.
-- **For Option 5B:** Verified ultra-low deterministic end-to-end latency from toolhead accelerometer → motor torque (excess delay at 100–160 Hz turns damping into self-excited instability) plus strict sensor-saturation and disconnect failsafes.
+- **For Option 5B:** Verified ultra-low deterministic end-to-end latency from toolhead accelerometer → motor torque (**`< 0.78 ms` total for ≥45° phase margin at 160 Hz**, which requires a **4 kHz** loop over dedicated CAN-FD 5 Mbps or RS-485 3–5 Mbps; 1 kHz is strictly unstable at 160 Hz) plus hard `±15–20%` torque clamps, 2-frame CRC watchdog decay, 15–25 Hz HPF, `±16 g` clip guard, and >200 Hz spillover auto-disarm. **Defer Option 5B unless post-Stage-4 prints still show >0.5 m/s² external disturbance ringing.**

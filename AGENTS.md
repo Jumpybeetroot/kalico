@@ -23,8 +23,9 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 | `klippy/extras/tmc4671_sync.py` | Host `[tmc4671_sync <name>]` module: config parsing/clamping, `SYNC_START`/`SYNC_STOP`/`DUMP_SYNC`/`SPI_TEST`, Follower arming/disarming, SPI pause/resume wrappers. |
 | `klippy/extras/kalico_follower_stepper.py` | Optional `[kalico_follower_stepper <name>]` wrapper allowing `tmc4671_sync.py` to unlink/relink the Follower trapq around active sync. |
 | `klippy/extras/tmc4671.py` (+ `tmc4671_{regs,biquad,profiles,board,temperature_sensor}.py`, `foc_motor.py`) | Modular TMC4671 FOC driver synced from `andrewmcgr/tmc-4671` (`8f2953e7`), with AWD `get_spi_oid()`, `kalico_follower_stepper` fallback, `allow_no_motor_current`, zero-SPI `get_status()`, named-register `set_register` biquad writes, and `wait_moves()`. |
-| `klippy/extras/shaper_defs.py` | `get_flatness_smoother()` and `INPUT_SMOOTHERS` registration for `smooth_flatness`. |
-| `klippy/extras/extruder_smoother.py` | `EXTURDER_SMOOTHERS` entry for `smooth_flatness`. |
+| `klippy/extras/shaper_defs.py` | `get_flatness_smoother()`, `get_flatness_zvd_smoother()`, and `INPUT_SMOOTHERS` registration for `smooth_flatness` and `smooth_flatness_zvd`. |
+| `klippy/extras/extruder_smoother.py` | `EXTURDER_SMOOTHERS` entries and exact physical-nozzle kernels for `smooth_flatness` and `smooth_flatness_zvd`. |
+| `config/example-awd-ouroboros.cfg` | Ready-to-adapt dual-Ouroboros AWD CoreXY config template with `AWD_STAGE_*` A/B toggle macros. |
 | `test/test_tmc4671_sync_config.py` | Unit tests + host-compiled C tests for equalizer/slosh math and STM32H7-stubbed `TIM6_DAC_IRQHandler` (`-Wall -Wextra -Werror`). |
 | `test/test_smooth_flatness.py` | Frequency-domain pole-zero cancellation tests + host-compiled `klippy/chelper/integrate.c` parabola pre-lead verification. |
 | `docs/AWD_ARCHITECTURE_HANDOFF.md` | Full architecture handoff, research findings, caveats, and review checklist. |
@@ -76,11 +77,12 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
   - Use depth-limited (`-10` to `-15 dB`), moderate-Q (`1.5–2.5`) pre-warped bilinear notches in `BIQUAD_T`—never infinite-depth notches on position-varying CoreXY belts.
 - **Do NOT use TMC4671 Q2.30 hardware feedforward registers** (Datasheet §4.8.3 notes insufficient gain). Use MCU software feedforward via `0x67` (`PID_VELOCITY_OFFSET`) and `0x65` (`PID_TORQUE_FLUX_OFFSET`).
 
-### H. `smooth_flatness` Smoother Rules
+### H. `smooth_flatness` & `smooth_flatness_zvd` Smoother Rules
 - `smooth_flatness` in `klippy/extras/shaper_defs.py` applies $(1 + \frac{2\zeta}{\omega_b}D + \frac{1}{\omega_b^2}D^2)$ to the sextic bell $w_0(\tau) = \frac{35}{16}(1-4\tau^2)^3$ over $t_{\text{sm}} = 0.70/f_b$.
-- Must be tuned to the **locked-rotor** belt frequency $f_b$ (not the lower coupled servo+belt ringdown peak).
-- `TypedInputSmootherParams.get_smoother()` in `klippy/extras/input_shaper.py` forwards `damping_ratio_x/y` (and `SET_INPUT_SHAPER DAMPING_RATIO_X/Y=...`) into `get_flatness_smoother()`.
-- `extruder_smoother.get_extruder_smoother("smooth_flatness", ...)` defaults to `pure_bell=True` (`get_flatness_bell_smoother`, pure sextic $W_0$ with zero belt-stretch pre-lead), paired with `self.t_offs` in `kin_extruder.c` so pressure advance tracks the physical nozzle.
+- `smooth_flatness_zvd` applies $L(D)^2$ to the degree-10 bell $w_0(\tau) = \frac{693}{256}(1-4\tau^2)^5$ over $t_{\text{sm}} = 1.18/f_b$ (11 coefficients, fitting natively in `integrate.h`'s `c0[12]`) to absorb the ±12.3% AWD CoreXY corner-to-center frequency shift (<3% PRV) without LPV.
+- Both must be tuned to the **locked-rotor** belt frequency $f_b$ (not the lower coupled servo+belt ringdown peak).
+- `TypedInputSmootherParams.get_smoother()` in `klippy/extras/input_shaper.py` forwards `damping_ratio_x/y` (and `SET_INPUT_SHAPER DAMPING_RATIO_X/Y=...`) into smoothers.
+- `extruder_smoother.get_extruder_smoother(..., pure_bell=True)` returns the exact physical nozzle kernel without motor-side belt-stretch pre-lead: pure sextic $W_0$ (`get_flatness_bell_smoother`) for `smooth_flatness`, and strictly non-negative $L(D) w_{0,10}$ (`get_flatness_zvd_nozzle_smoother`) for `smooth_flatness_zvd`.
 
 ---
 

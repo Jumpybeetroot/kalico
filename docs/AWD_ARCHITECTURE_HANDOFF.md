@@ -92,6 +92,25 @@
    - **`pin_rotor` recoil cancellation:** 2-state damped belt-deflection oscillator inside `TIM6` injecting phase-led torque into `0x65` to cancel belt recoil on the rotor—shifts plant toward stiffer locked-rotor $f_b$ with zero extra IMU hardware (companion or alternative to Stage 4 `ICM-42688-P`).
    - Mode-space CoreXY FF + AWD `direction_split` (`|w| < 0.5`) for pulling vs pushing belt-span asymmetry.
 
+### C. From Deep Research Report 3 (Track 3 — LPV & Robust Flatness)
+1. **300×300 mm AWD Spatial Shift:** Even with `position_equalizer` bisecting each ~1550 mm CoreXY loop into ~800 mm active half-loops (~1.37× center frequency gain), corner-to-center frequency still shifts **+25–28% (±12.3% around mean)**. Off-center Y moves ($x = \pm 150\text{ mm}$) also excite a secondary gantry racking (yaw) mode ~15–35% from $f_{b,Y}$.
+2. **P0 GO — Degree-10 `smooth_flatness_zvd` (Implemented):**
+   - Applies $L(D)^2$ (4th-order) to the normalized degree-10 bell $w_0(\tau) = \frac{693}{256}(1-4\tau^2)^5$ over $t_{\text{sm}} = 1.18 / f_b$ (11 coefficients, fitting natively in `klippy/chelper/integrate.h`'s `c0[12]` with zero C changes).
+   - Satisfies $V(\omega_b)=0$ and $V'(\omega_b)=0$: **0.00% PRV at $f_b$**, **1.97% at ±10%**, **2.98% across the full ±12.3% AWD bed shift**, and **4.44% at ±15%** — with moderate peak accel (`L1 = 1.127`, lower than degree-6 `smooth_flatness`'s `1.169`), cleaner high-frequency rolloff (`|W(2f_b)| = 0.674`), and a strictly non-negative exact physical nozzle kernel $L(D) w_{0,10}(\tau)$ for extruder PA synchronization.
+   - Absorbs the entire ±12.3% AWD bed shift with a single static kernel, eliminating the immediate need for a 3×3 LPV map.
+3. **LPV Verdict (P2 Conditional):**
+   - **Per-move discrete switching:** Strict **NO-GO** ($C^0/C^1/C^2$ discontinuities excite 80–160 Hz belt).
+   - **Time-warped kernels / TVFBS:** **NO-GO** (incompatible with stateless `calc_position` / `integrate.c`).
+   - **Convex output blending of a 3–4 kernel bank** using $C^2$ quintic smoothstep $\lambda(u) = 6u^5 - 15u^4 + 10u^3$ on unshaped `(x, y)`: Clean $O(1)$ C path *only* if we later want the shorter `0.70/f_b` corner window everywhere on the bed.
+
+### D. From Deep Research Report 2 (Track 4 — Real-Time `ICM-42688-P` Active Damping)
+1. **Phase-Lag Stability Cliff:** At `160 Hz`, every `1.0 ms` adds **`57.6°`** phase lag (hard stability ceiling `< 90°` = `1.56 ms`; robust `>= 45°` PM = `0.78 ms`):
+   - `1 kHz` loop (`~1.87 ms` total) → `107.7°` @ 160 Hz (**UNSTABLE — strictly disqualified**).
+   - `2 kHz` loop (`~1.12 ms`) → `64.5°` @ 160 Hz (marginal; viable only $\le 120\text{ Hz}$).
+   - **`4 kHz` loop** (`~0.715 ms`: ICM-42688-P AAF `DELT=21` + 1st-order UI `0.42 ms` + CAN-FD/RS-485 + SPI2 `0.05 ms` + ZOH `0.125 ms` + FOC `0.12 ms`) → `41.2°` @ 160 Hz (**only robust rate across 80–160 Hz**).
+2. **Winning Architecture (if ever built):** Phase-lead-compensated **Positive Acceleration Feedback (PAF)** in Cartesian `(X, Y)` projected to Loops A/B via $(F_{d,x} \pm F_{d,y}) r_p / 2$ into `0x65`, carried over dedicated **CAN-FD @ 5 Mbps** (~35 µs) or **RS-485/Diff-UART @ 3–5 Mbps** (~25–33 µs), with `±15–20%` `0x65` clamp, 2-frame CRC watchdog (2 ms decay to 0), 15–25 Hz 2nd-order HPF, `±16 g` clip guard, and >200 Hz spillover disarm.
+3. **Final Verdict — NO-GO for initial bring-up (Defer to Stage 5B):** Tracks 1–3 already remove 90–98% of commanded ringing with zero wiring or spillover risk. Revisit Track 4 only if post-Track-3 live prints exhibit `>0.5 m/s²` external disturbance ringing (nozzle drag, umbilical whip).
+
 ---
 
 ## 5. Reviewer Checklist (What to Scrutinize)
@@ -104,11 +123,11 @@
    - Audit `SYNC_START` / `SYNC_STOP` / `handle_disconnect` rollback paths if SPI fails mid-sequence (ensuring `PID_POSITION_I`/`PID_VELOCITY_I`, wrappers, and `follower_stepper` trapq are always restored cleanly).
    - Confirm protocol strings match `src/tmc4671_sync.c` exactly and all integer bounds fit MCU wire types.
 3. **`klippy/extras/shaper_defs.py` & `klippy/extras/extruder_smoother.py`:**
-   - Confirm `get_flatness_smoother()` polynomial signs match `klippy/chelper/integrate.c` convolution convention (`x_sm(T) = ∫ x(T-u) w(u) du`) and `t_offs` shift in `kin_shaper.c`.
-   - Review whether `EXTURDER_SMOOTHERS["smooth_flatness"]` should be decoupled to pure $W_0$ in the next PR.
+   - Confirm `get_flatness_smoother()` and `get_flatness_zvd_smoother()` polynomial signs match `klippy/chelper/integrate.c` convolution convention (`x_sm(T) = ∫ x(T-u) w(u) du`) and `t_offs` shift in `kin_shaper.c`.
+   - Confirm `extruder_smoother.py` maps `smooth_flatness` → pure sextic bell $W_0$ and `smooth_flatness_zvd` → strictly non-negative exact nozzle kernel $L(D) w_{0,10}$.
 4. **Next-PR Sequencing:**
    - ~~P0: Equalizer hardening (`2.0 Hz`, pre-deadband LPF, velocity/accel freeze)~~ — **Implemented** with per-knob toggles & `SYNC_TUNE_<NAME>` presets (`baseline`, `hardened`, `mirror_only`, `config`).
    - ~~P1: `tmc4671.py` depth-limited `BIQUAD_T` notch + 5-point Q3.29 validator + `wait_moves()`~~ — **Implemented** in `tmc4671_biquad.py` & `tmc4671.py` (with `DEPTH_DB` & `biquad_strict_validation`).
    - ~~P1: `smooth_flatness` `damping_ratio` exposure + pure-$W_0$ extruder split~~ — **Implemented** (`input_shaper.py` forwards `damping_ratio`, `extruder_smoother.py` returns pure sextic $W_0$ via `get_flatness_bell_smoother()`).
-   - P1 (next): LPV 3×3 workspace map for `smooth_flatness` (pending Deep Research Report 2).
-   - P2: Symmetric `0x67`/`0x65` software FF + `pin_rotor` vs Stage 4 `ICM-42688-P` active damping (pending Report 2).
+   - ~~P1: Degree-10 robust `smooth_flatness_zvd` + dual-Ouroboros A/B config template~~ — **Implemented** (`shaper_defs.py`, `extruder_smoother.py`, `config/example-awd-ouroboros.cfg`).
+   - P2 (next, optional): Symmetric `0x67`/`0x65` software FF + `pin_rotor` recoil cancellation inside `TIM6`; Convex-Blended LPV bank only if sub-`1.18/f_b` corner sharpness is needed across the bed; `ICM-42688-P` active damping deferred (NO-GO for initial bring-up).

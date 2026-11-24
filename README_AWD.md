@@ -216,24 +216,32 @@ SET_TMC_BIQUAD_FILTER STEPPER=stepper_x FILTER=torque TYPE=notch FREQUENCY=120 S
 # Rollback torque biquad to stock 1200 Hz LPF (or FREQUENCY=0 to disable):
 SET_TMC_BIQUAD_FILTER STEPPER=stepper_x FILTER=torque TYPE=lpf FREQUENCY=1200
 
-# 5. Toggle differential-flatness smoother vs smooth_mzv (including live damping_ratio)
+# 5. Toggle differential-flatness smoothers vs smooth_mzv (including live damping_ratio)
 SET_INPUT_SHAPER SHAPER_TYPE_X=smooth_flatness SMOOTHER_FREQ_X=123.5 DAMPING_RATIO_X=0.05
+# Or use the bed-wide +/-12.3% robust degree-10 double-zero smoother:
+SET_INPUT_SHAPER SHAPER_TYPE_X=smooth_flatness_zvd SMOOTHER_FREQ_X=123.5 DAMPING_RATIO_X=0.05
 # Rollback to smooth_mzv anytime:
 SET_INPUT_SHAPER SHAPER_TYPE_X=smooth_mzv SMOOTHER_FREQ_X=120
 ```
 
+See [config/example-awd-ouroboros.cfg](config/example-awd-ouroboros.cfg) for a ready-to-adapt dual-Ouroboros AWD CoreXY template with one-click `AWD_STAGE_*` A/B testing macros.
+
 *(If you still prefer `sync_mode: torque_mirror`, you can now also set `slosh_damp_gain: 0.25` to add differential `(v_leader - v_follower)` velocity damping inside `TIM6` and stabilize the Leader corner.)*
 
-## $C^4$ Snap-Limited Differential-Flatness Smoother (`smooth_flatness`)
+## $C^4$ Snap-Limited & Robust Differential-Flatness Smoothers (`smooth_flatness` / `smooth_flatness_zvd`)
 
-`klippy/extras/shaper_defs.py` now registers **`smooth_flatness`** directly in Kalico's built-in `INPUT_SMOOTHERS` (and `extruder_smoother.py`). It applies the exact flexible-belt inverse operator $(1 + \frac{2\zeta}{\omega_n}\frac{d}{dt} + \frac{1}{\omega_n^2}\frac{d^2}{dt^2})$ to a $C^2$-smooth sextic bell ($t_{\text{sm}} = 0.70 / f_n$), pre-leading inertial belt stretch (`1.0×` commanded accel on normal moves; up to `1.17×` L1 peak on rapid short zig-zags):
+`klippy/extras/shaper_defs.py` registers two differential-flatness smoothers directly in Kalico's built-in `INPUT_SMOOTHERS` (and `extruder_smoother.py`):
+- **`smooth_flatness`** (degree 6, $t_{\text{sm}} = 0.70 / f_b$): applies $(1 + \frac{2\zeta}{\omega_b}\frac{d}{dt} + \frac{1}{\omega_b^2}\frac{d^2}{dt^2})$ to a $C^2$-smooth sextic bell for maximum corner sharpness (~34% less nozzle corner rounding than `smooth_mzv`, `1.17×` worst-case L1 peak).
+- **`smooth_flatness_zvd`** (degree 10, $t_{\text{sm}} = 1.18 / f_b$): applies $L(D)^2$ to the degree-10 bell $\frac{693}{256}(1 - 4\tau^2)^5$ for a ZVD-equivalent double zero—holding residual vibration `< 3.0%` across a full `±12.3%` AWD corner-to-center frequency shift (`1.13×` L1 peak) with zero LPV complexity.
 
 ```ini
 [input_shaper]
-shaper_type_x: smooth_flatness
+shaper_type_x: smooth_flatness_zvd
 smoother_freq_x: 123.5
-shaper_type_y: smooth_flatness
-smoother_freq_y: 123.5
+damping_ratio_x: 0.05
+shaper_type_y: smooth_flatness_zvd
+smoother_freq_y: 105.0
+damping_ratio_y: 0.05
 ```
 
 ## Project Structure
