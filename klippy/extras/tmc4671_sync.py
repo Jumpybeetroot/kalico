@@ -235,6 +235,35 @@ def calc_feedforward_params(
     return vel_gain_q16, accel_gain_q16, accel_lpf_alpha_q16, max_vel, max_torque_lsb
 
 
+def calc_divergence_guard_params(
+    sync_rate,
+    divergence_ma=0.0,
+    divergence_ms=250.0,
+    current_scale_ma_lsb=1.272,
+):
+    """Compute MCU integer params ``(div_thresh_lsb, div_ticks)`` for the zero-SPI guard.
+
+    ``divergence_ma=0.0`` disables the guard cleanly (returns ``(0, 0)``).
+    """
+    if sync_rate < 100:
+        raise ValueError("sync_rate must be at least 100 Hz")
+    if current_scale_ma_lsb <= 0.0:
+        raise ValueError("current_scale_ma_lsb must be positive")
+    if not (0.0 <= divergence_ma <= 7000.0):
+        raise ValueError(
+            f"torque_divergence_ma ({divergence_ma}) must be 0.0 (off) or in (0, 7000.0] mA"
+        )
+    if divergence_ma == 0.0:
+        return 0, 0
+    if not (10.0 <= divergence_ms <= 5000.0):
+        raise ValueError(
+            f"torque_divergence_ms ({divergence_ms}) must be in [10.0, 5000.0] ms"
+        )
+    thresh_lsb = max(1, min(65535, int(round(float(divergence_ma) / float(current_scale_ma_lsb)))))
+    ticks = max(1, min(65535, int(round(float(divergence_ms) * float(sync_rate) / 1000.0))))
+    return thresh_lsb, ticks
+
+
 class TMC4671Sync:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -315,6 +344,11 @@ class TMC4671Sync:
             else 1.0
         )
         self.ff_pos_poles = 1.0
+        # Optional zero-SPI persistent torque-divergence E-stop guard (0 = off)
+        self.torque_divergence_ma = config.getfloat(
+            "torque_divergence_ma", 0.0, minval=0.0, maxval=7000.0)
+        self.torque_divergence_ms = config.getfloat(
+            "torque_divergence_ms", 250.0, minval=10.0, maxval=5000.0)
         # Save config defaults so SYNC_TUNE_<NAME> PRESET=config can restore them
         self._config_eq_defaults = {
             "bandwidth_hz": self.equalizer_bandwidth_hz,
@@ -330,6 +364,8 @@ class TMC4671Sync:
             "ff_accel_lpf_hz": self.ff_accel_lpf_hz,
             "ff_max_velocity_rpm": self.ff_max_velocity_rpm,
             "ff_max_torque_ma": self.ff_max_torque_ma,
+            "torque_divergence_ma": self.torque_divergence_ma,
+            "torque_divergence_ms": self.torque_divergence_ms,
         }
         # Optional differential velocity slosh damper for torque_mirror mode (Q8.8)
         slosh_gain = config.getfloat(
@@ -417,6 +453,12 @@ class TMC4671Sync:
             vel_pole_ratio=self.ff_vel_pole_ratio,
             pos_poles=self.ff_pos_poles,
         )
+        self.div_thresh_lsb, self.div_ticks = calc_divergence_guard_params(
+            self.sync_rate,
+            divergence_ma=self.torque_divergence_ma,
+            divergence_ms=self.torque_divergence_ms,
+            current_scale_ma_lsb=self.equalizer_current_scale_ma_lsb,
+        )
 
     def handle_mcu_identify(self):
         # Look up the TMC4671 driver objects
@@ -494,6 +536,11 @@ class TMC4671Sync:
             f"max_vel={self.ff_max_vel} "
             f"max_torque_lsb={self.ff_max_torque_lsb}"
         )
+        mcu.add_config_cmd(
+            f"tmc4671_sync_config_guard oid={self.sync_oid} "
+            f"div_thresh_lsb={self.div_thresh_lsb} "
+            f"div_ticks={self.div_ticks}"
+        )
         # Ensure soft RESTART stops TIM6 before host re-runs TMC4671 register init
         mcu.add_config_cmd(
             f"tmc4671_sync_stop oid={self.sync_oid}", on_restart=True
@@ -515,6 +562,9 @@ class TMC4671Sync:
         self.cmd_sync_config_ff = mcu.lookup_command(
             "tmc4671_sync_config_ff oid=%c vel_gain_q16=%u accel_gain_q16=%u"
             " accel_lpf_alpha_q16=%hu max_vel=%i max_torque_lsb=%hu"
+        )
+        self.cmd_sync_config_guard = mcu.lookup_command(
+            "tmc4671_sync_config_guard oid=%c div_thresh_lsb=%hu div_ticks=%hu"
         )
         self.cmd_sync_stop = mcu.lookup_command("tmc4671_sync_stop oid=%c")
         self.cmd_sync_start = mcu.lookup_command(
@@ -822,6 +872,7 @@ class TMC4671Sync:
                            f"accel={self.ff_accel_ma_per_m_s2:.1f}mA/(m/s^2) "
                            f"(last={last_torque_ff} LSB / {ff_torque_ma:.0f} mA, "
                            f"lpf={self.ff_accel_lpf_hz:.0f}Hz, clamp=+/-{self.ff_max_torque_ma:.0f}mA)\n"
+                           f"Torque Guard: {'off' if self.div_thresh_lsb == 0 else f'{self.torque_divergence_ma:.0f}mA ({self.div_thresh_lsb} LSB) for {self.torque_divergence_ms:.0f}ms ({self.div_ticks} ticks)'}\n"
                            f"Rates: sync={self.sync_rate} Hz "
                            f"trajectory={traj_rate} Hz (decim={self.trajectory_decimation})\n"
                            f"ISR duration: last={last_isr_us:.1f}us "
@@ -850,6 +901,8 @@ class TMC4671Sync:
                 self.ff_accel_lpf_hz = d["ff_accel_lpf_hz"]
                 self.ff_max_velocity_rpm = d["ff_max_velocity_rpm"]
                 self.ff_max_torque_ma = d["ff_max_torque_ma"]
+                self.torque_divergence_ma = d["torque_divergence_ma"]
+                self.torque_divergence_ms = d["torque_divergence_ms"]
             elif preset_key == "baseline":
                 # Pre-hardening baseline: raw 8 Hz equalizer, no LPF, no freeze, no ZOH lead, FF off
                 self.equalizer_bandwidth_hz = 8.0
@@ -920,6 +973,12 @@ class TMC4671Sync:
         ff_max_ma = gcmd.get_float("FF_MAX_MA", None, minval=0.0, maxval=3500.0)
         if ff_max_ma is not None:
             self.ff_max_torque_ma = ff_max_ma
+        div_ma = gcmd.get_float("DIV_MA", None, minval=0.0, maxval=7000.0)
+        if div_ma is not None:
+            self.torque_divergence_ma = div_ma
+        div_ms = gcmd.get_float("DIV_MS", None, minval=10.0, maxval=5000.0)
+        if div_ms is not None:
+            self.torque_divergence_ms = div_ms
 
         try:
             self._recompute_equalizer_params()
@@ -951,6 +1010,12 @@ class TMC4671Sync:
                 self.ff_max_vel,
                 self.ff_max_torque_lsb,
             ])
+            if div_ma is not None or div_ms is not None or (preset is not None and preset.strip().lower() == "config"):
+                self.cmd_sync_config_guard.send([
+                    self.sync_oid,
+                    self.div_thresh_lsb,
+                    self.div_ticks,
+                ])
         finally:
             if self._is_sync_active:
                 self.cmd_sync_resume.send([self.sync_oid])

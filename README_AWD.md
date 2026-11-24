@@ -89,7 +89,7 @@ This protects against catastrophic loss of tracking — e.g., a phase wire disco
 
 For the user's typical config (`rotation_distance = 40`), TMC4671 internal position registers (`0x68` / `0x6B`) scale at **65,536 counts per revolution**, so `16 384` counts corresponds to **0.25 rev (10 mm on 20T / 40 mm/rev pulleys, or 12 mm on 24T / 48 mm/rev pulleys)** of unmatched commanded travel. This is loose enough not to false-trigger during normal acceleration ramps but tight enough to catch real mechanical faults within a single move.
 
-*A future safety-related work item is true torque-divergence detection — comparing `PID_TORQUE_FLUX_ACTUAL` between the two drivers and flagging persistent mismatches. This is not currently implemented; the following-error guard above is the sole runtime safety check.*
+*In `position_equalizer` mode, an optional **zero-SPI persistent torque-divergence E-stop guard** (`torque_divergence_ma` / `torque_divergence_ms`, toggleable via `SYNC_TUNE_<NAME> DIV_MA=... DIV_MS=...`) also monitors `|tau_leader - tau_follower|` every `TIM6` tick and trips `AWD Torque Divergence E-Stop Triggered` if a pulley slip, partial belt strip, or single-motor phase loss sustains excessive fighting before following error reaches 10 mm.*
 
 ### 4. SPI Bus Concurrency & Isolation
 The hardware implementation relies on Klipper's per-transaction SPI locking. The register transfers per cycle are individually atomic, but the full ISR sequence is not bus-locked.

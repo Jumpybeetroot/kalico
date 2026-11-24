@@ -72,6 +72,10 @@ struct tmc4671_sync_s {
     int16_t last_torque_ff;          // latest torque FF written to 0x65
     uint8_t ff_vel_active;           // 1 if 0x67 has been written since last zero
     uint8_t ff_torque_active;        // 1 if 0x65 has been written since last zero
+    // Zero-SPI persistent torque-divergence E-stop guard (position_equalizer)
+    uint16_t div_thresh_lsb;         // |tau_L - tau_F| threshold in LSB (0 = off)
+    uint16_t div_max_ticks;          // consecutive ticks above threshold to trip (0 = off)
+    uint16_t div_active_ticks;       // current consecutive divergence counter
     // Optional differential velocity slosh damper for torque_mirror mode (Q8.8)
     uint16_t slosh_gain_q8;
 };
@@ -120,6 +124,9 @@ void command_config_tmc4671_sync(uint32_t *args) {
     sync->last_torque_ff = 0;
     sync->ff_vel_active = 0;
     sync->ff_torque_active = 0;
+    sync->div_thresh_lsb = 0;
+    sync->div_max_ticks = 0;
+    sync->div_active_ticks = 0;
     sync->last_follower_value = 0;
     sync->paused = 0;
     sync->paused_count = 0;
@@ -177,10 +184,20 @@ void command_tmc4671_sync_config_ff(uint32_t *args) {
     sync->ff_max_torque_lsb = max_torque;
     if (sync->ff_accel_gain_q16 == 0)
         sync->ff_accel_lpf_q16 = 0;
+    sync->div_active_ticks = 0;
 }
 DECL_COMMAND(command_tmc4671_sync_config_ff,
              "tmc4671_sync_config_ff oid=%c vel_gain_q16=%u accel_gain_q16=%u"
              " accel_lpf_alpha_q16=%hu max_vel=%i max_torque_lsb=%hu");
+
+void command_tmc4671_sync_config_guard(uint32_t *args) {
+    struct tmc4671_sync_s *sync = oid_lookup(args[0], command_config_tmc4671_sync);
+    sync->div_thresh_lsb = (uint16_t)args[1];
+    sync->div_max_ticks = (uint16_t)args[2];
+    sync->div_active_ticks = 0;
+}
+DECL_COMMAND(command_tmc4671_sync_config_guard,
+             "tmc4671_sync_config_guard oid=%c div_thresh_lsb=%hu div_ticks=%hu");
 
 void command_tmc4671_sync_start(uint32_t *args) {
     struct tmc4671_sync_s *sync = oid_lookup(args[0], command_config_tmc4671_sync);
@@ -212,6 +229,7 @@ void command_tmc4671_sync_start(uint32_t *args) {
     sync->last_torque_ff = 0;
     sync->ff_vel_active = 0;
     sync->ff_torque_active = 0;
+    sync->div_active_ticks = 0;
     sync->paused = 0;
     sync->pause_ticks_active = 0;
 
@@ -275,6 +293,7 @@ void command_tmc4671_sync_stop(uint32_t *args) {
         sync->ff_torque_active = 0;
     }
     sync->ff_accel_lpf_q16 = 0;
+    sync->div_active_ticks = 0;
 }
 DECL_COMMAND(command_tmc4671_sync_stop, "tmc4671_sync_stop oid=%c");
 
@@ -417,6 +436,7 @@ void TIM6_DAC_IRQHandler(void) {
             sync_global->has_prev_leader_target = 0;
             sync_global->has_prev_delta_target = 0;
             sync_global->ff_accel_lpf_q16 = 0;
+            sync_global->div_active_ticks = 0;
             if (sync_global->max_pause_ticks > 0
                 && ++sync_global->pause_ticks_active >= sync_global->max_pause_ticks) {
                 sync_global->paused = 0;
@@ -531,6 +551,21 @@ void TIM6_DAC_IRQHandler(void) {
                 int32_t delta_p = tmc4671_equalizer_step(
                     sync_global, tau_leader, tau_follower, !eq_frozen);
 
+                // Zero-SPI persistent torque-divergence E-stop guard (catches pulley
+                // slip, partial belt strip, or single-motor phase loss before 10 mm error)
+                if (sync_global->div_thresh_lsb > 0 && sync_global->div_max_ticks > 0) {
+                    int32_t tau_diff = (int32_t)tau_leader - (int32_t)tau_follower;
+                    uint32_t abs_diff = tau_diff < 0
+                        ? (uint32_t)(-tau_diff) : (uint32_t)tau_diff;
+                    if (abs_diff > (uint32_t)sync_global->div_thresh_lsb) {
+                        if (++sync_global->div_active_ticks >= sync_global->div_max_ticks) {
+                            try_shutdown("AWD Torque Divergence E-Stop Triggered");
+                        }
+                    } else {
+                        sync_global->div_active_ticks = 0;
+                    }
+                }
+
                 uint32_t follower_target_u = (uint32_t)leader_target
                                              + (uint32_t)lead
                                              + (uint32_t)sync_global->pos_offset
@@ -595,6 +630,7 @@ void TIM6_DAC_IRQHandler(void) {
                 sync_global->has_prev_leader_target = 0;
                 sync_global->has_prev_delta_target = 0;
                 sync_global->ff_accel_lpf_q16 = 0;
+                sync_global->div_active_ticks = 0;
                 if (sync_global->ff_vel_active) {
                     tmc4671_write_reg_both(sync_global, 0xE7, 0);
                     sync_global->last_vel_ff = 0;

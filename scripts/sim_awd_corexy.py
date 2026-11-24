@@ -314,7 +314,9 @@ void run_sim_1d(
     //   2 = leader mode drop (3 -> 0) at t = 0.40 s
     //   3 = 5% SPI bus contention + 2 ms multiplexed pause burst at t = 0.354 s
     //   4 = 32-bit signed/unsigned wraparound crossing (start_pos_cnt = 0x7FFFFFF0, pos_offset = -500)
+    //   5 = pulley slip / belt jump (1.2 mm offset jump at t=0.40s -> <10mm follow err, trips torque-divergence guard!)
     int fault_mode,
+    uint16_t div_thresh_lsb, uint16_t div_ticks,
     SimResult1D *out)
 {
     memset(out, 0, sizeof(*out));
@@ -390,6 +392,8 @@ void run_sim_1d(
         uint32_t cff[6] = { 1, ff_vel_gain_q16, ff_accel_gain_q16, ff_accel_lpf_alpha_q16,
                             (uint32_t)ff_max_vel, ff_max_torque_lsb };
         command_tmc4671_sync_config_ff(cff);
+        uint32_t cgd[3] = { 1, div_thresh_lsb, div_ticks };
+        command_tmc4671_sync_config_guard(cgd);
         uint32_t st[4] = { 1, 0, 480000, (uint32_t)latched_pos_off };
         command_tmc4671_sync_start(st);
     }
@@ -477,8 +481,9 @@ void run_sim_1d(
         }
 
         double thetaL = xL / r_p, thetaF = xF / r_p;
+        double slip_m = (fault_mode == 5 && t_now >= 0.40) ? 1.2e-3 : 0.0;
         double belt_L = xL + runout_m * sin(thetaL);
-        double belt_F = xF + static_off_m - runout_m * sin(thetaF);
+        double belt_F = xF + static_off_m + slip_m - runout_m * sin(thetaF);
         double v_belt_L = vL + (runout_m / r_p) * cos(thetaL) * vL;
         double v_belt_F = vF - (runout_m / r_p) * cos(thetaF) * vF;
 
@@ -882,7 +887,7 @@ void run_sim_2d_corexy(
         ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
         ctypes.c_double, ctypes.c_double, ctypes.c_double,
         ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
-        ctypes.c_int,
+        ctypes.c_int, ctypes.c_uint16, ctypes.c_uint16,
         ctypes.POINTER(SimResult1D),
     ]
     lib.run_sim_2d_corexy.argtypes = [
@@ -992,7 +997,7 @@ def run_suite_1d(lib, sd, bq, ts, rot_dist_mm=40.0, speed=300.0, accel=50000.0):
                 eq_p[0], eq_p[1], eq_p[2], hg[0], hg[1], hg[2], zoh,
                 ff_p[0], ff_p[1], ff_p[2], ff_p[3], ff_p[4],
                 bq_c[0], bq_c[1], bq_c[3], bq_c[4], bq_c[5],
-                rot_dist_mm, speed, accel, f_plant, zeta, 0.12, 0.05, 0,
+                rot_dist_mm, speed, accel, f_plant, zeta, 0.12, 0.05, 0, 0, 0,
                 ctypes.byref(res),
             )
             assert res.shutdown_triggered == 0, f"Unexpected E-stop in {name}"
@@ -1109,7 +1114,8 @@ def run_fault_injection_suite(lib=None, verbose=True):
         aff_opt = _calc_analytical_accel_ff_ma(0.50, 40.0)
         ff_on = ts.calc_feedforward_params(1000, vel_gain=1.0, accel_ma_per_m_s2=aff_opt, accel_lpf_hz=150.0, max_torque_ma=1500.0)
 
-        def _call(fault_mode, eq_p=eq_hard, hg=hard_g, zoh=1, ff_p=ff_on, bq_c=notch_q29, speed=300.0):
+        def _call(fault_mode, eq_p=eq_hard, hg=hard_g, zoh=1, ff_p=ff_on, bq_c=notch_q29,
+                  speed=300.0, div_lsb=0, div_ticks=0):
             res = SimResult1D()
             lib.run_sim_1d(
                 len(C), arr, t_sm, 1,
@@ -1117,6 +1123,7 @@ def run_fault_injection_suite(lib=None, verbose=True):
                 ff_p[0], ff_p[1], ff_p[2], ff_p[3], ff_p[4],
                 bq_c[0], bq_c[1], bq_c[3], bq_c[4], bq_c[5],
                 40.0, speed, 50000.0, f_tuned, zeta, 0.12, 0.05, fault_mode,
+                div_lsb, div_ticks,
                 ctypes.byref(res),
             )
             return res
@@ -1174,6 +1181,20 @@ def run_fault_injection_suite(lib=None, verbose=True):
                 f"  [PASS] 5. 1x/rev runout immunity: raw 8 Hz overshot to {r5_raw.final_trim_um:+.1f}um "
                 f"(RMS={r5_raw.rms_fight_ma:.1f}mA) vs hardened {r5_hard.final_trim_um:+.1f}um "
                 f"(RMS={r5_hard.rms_fight_ma:.1f}mA, frozen={r5_hard.eq_frozen_count} ticks)"
+            )
+
+        # 6. Sustained Torque-Divergence Guard (1.2 mm pulley slip @ t=0.40s -> <10mm follow err, zero false trips normally)
+        div_lsb, div_ticks = ts.calc_divergence_guard_params(1000, divergence_ma=1500.0, divergence_ms=150.0)
+        r6_normal = _call(fault_mode=0, div_lsb=div_lsb, div_ticks=div_ticks)
+        assert r6_normal.shutdown_triggered == 0, "Torque-divergence guard false-tripped during normal 50k accel print!"
+        r6_slip = _call(fault_mode=5, div_lsb=div_lsb, div_ticks=div_ticks)
+        slip_ms = (r6_slip.shutdown_step - int(0.40 * 25000)) * 0.04
+        assert r6_slip.shutdown_triggered == 1, "Torque-divergence guard failed to trip on 1.2 mm pulley slip!"
+        assert 145.0 <= slip_ms <= 220.0, f"Unexpected divergence trip latency {slip_ms:.1f} ms"
+        if verbose:
+            print(
+                f"  [PASS] 6. Zero-SPI torque-divergence guard (1500 mA / 150 ms): "
+                f"0 false trips on 50k accel, tripped in {slip_ms:.1f} ms on 1.2 mm pulley slip"
             )
         return True
     finally:
