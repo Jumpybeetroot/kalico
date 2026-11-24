@@ -101,22 +101,24 @@ The hardware implementation relies on Klipper's per-transaction SPI locking. The
 The synchronization loop exposes full diagnostic telemetry to the Kalico host without blocking the real-time C loop. Run `DUMP_SYNC_<NAME>` (or the `AWD_DUMP_STATS` macro) at any time:
 
 ```
-TMC4671 Sync 'awd_x_axis' Stats:
+TMC4671 Sync 'awd_a_loop' Stats (mode=position_equalizer):
 Cycles: 3512019
 Overruns: 0
-Last Leader Torque Target: 0
-Rates: torque=10000 Hz trajectory=5000 Hz (decim=2)
-ISR duration: last=32.5us max=54.0us / budget=100.0us
+Torque Target: leader=124 LSB (158 mA) follower=120 LSB (153 mA) diff=4 LSB
+Equalizer Trim: -18 counts (-11.0 um / clamp +/-492)
+Rates: sync=1000 Hz trajectory=500 Hz (decim=2)
+ISR duration: last=48.2us max=64.0us / budget=1000.0us
 ```
 
 Field-by-field:
 
 | Field | Meaning |
 |---|---|
-| `Cycles` | Count of TIM6 ISR fires since `SYNC_START`. 32-bit; wraps after ~119 hours at 10 kHz. |
+| `Cycles` | Count of TIM6 ISR fires since `SYNC_START`. 32-bit; wraps after ~119 hours at 10 kHz (~49 days at 1 kHz). |
 | `Overruns` | Frames dropped because Klipper or host-side code was already using the SPI bus when TIM6 fired. |
-| `Last Leader Torque Target` | The 32-bit value most recently mirrored to the Follower. |
-| `Rates: torque=... trajectory=... (decim=N)` | Confirms what the MCU is actually running. |
+| `Torque Target` | Latest signed 16-bit torque targets (`PID_TORQUE_FLUX_TARGET` upper half) for Leader and Follower in LSB and mA, plus differential `leader - follower`. |
+| `Equalizer Trim` | Current `position_equalizer` trim `delta_p` in TMC4671 counts and micrometers vs. the hard symmetric safety clamp (`±max_trim`). |
+| `Rates: sync=... trajectory=... (decim=N)` | Confirms the active MCU TIM6 rate and decimated trajectory/E-stop rate. |
 | `ISR duration: last / max / budget` | Per-fire ISR work in microseconds vs. the per-fire time window. **This is the canonical CPU-load metric — if `max` approaches `budget`, you are running too aggressive a `sync_rate`.** |
 
 `SYNC_STOP_<NAME>` and `SYNC_START_<NAME>` give you dynamic G-code control to pause and resume the hardware sync — useful for complex homing maneuvers, sensorless probing, or tuning sessions.
@@ -203,5 +205,7 @@ smoother_freq_y: 123.5
 * **`src/tmc4671_sync.c`** — MCU C-module. Owns `TIM6_DAC_IRQHandler` (the hardware-timer ISR), the torque mirror, the decimated trajectory loop, the mode-second safety clamp, the following-error E-stop, and the per-fire `timer_read_time()` instrumentation used by `DUMP_SYNC`.
 * **`src/spicmds.c`** / **`spicmds.h`** — Modified Klipper hardware SPI drivers containing the 500 ns split-transfer implementation for TMC4671 reads, plus the global `kalico_spi_active` lock that prevents host-vs-ISR bus collisions.
 * **`klippy/extras/tmc4671.py`** — Core TMC4671 host driver and source of truth for the AWD build. Supplies SPI accessors used by `tmc4671_sync.py`, keeps `get_status()` zero-SPI, and exposes live current reads only for explicit tuning/alignment paths.
-* **`AGENT.md`** — Architectural rules and gotchas. **Read this before modifying anything in this module.**
-* **`issues.md`** — Historical record of resolved issues with full diagnostic context. Useful when a regression looks similar to something we've already seen.
+* **`klippy/extras/shaper_defs.py`** / **`klippy/extras/extruder_smoother.py`** — Registers the $C^4$ snap-limited differential-flatness smoother (`smooth_flatness`) in Kalico's built-in `INPUT_SMOOTHERS`.
+* **`test/test_tmc4671_sync_config.py`** / **`test/test_smooth_flatness.py`** — Host-compiled C unit tests exercising `src/tmc4671_sync.c` (equalizer math + STM32H7-stubbed `TIM6_DAC_IRQHandler`) and `klippy/chelper/integrate.c` (`smooth_flatness`).
+* **`AGENTS.md`** — Architectural rules, TMC4671 silicon invariants, and verification commands. **Read this before modifying anything in this module.**
+* **`docs/AWD_ARCHITECTURE_HANDOFF.md`** — Full architecture handoff, research findings, open caveats, and code-review checklist.

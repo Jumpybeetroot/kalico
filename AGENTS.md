@@ -1,0 +1,98 @@
+# AGENTS.md — Kalico AWD Closed-Loop FOC Guide
+
+Engineering rules, silicon invariants, and verification commands for the AWD closed-loop FOC extension on this Kalico fork (`feat/awd-equalizer-and-flatness`). Read this before modifying any TMC4671, SPI, AWD sync, or input-smoother code.
+
+---
+
+## 1. System Overview & Target Hardware
+
+- **Goal:** Deterministic, zero-fighting closed-loop All-Wheel Drive (AWD) CoreXY motion control using hardware-level STM32H723 + TMC4671 synchronization and differential-flatness trajectory smoothing.
+- **Controllers:** 2× Isik's Tech Ouroboros boards (each = 1× STM32H723 + 2× TMC4671 on an isolated 8 MHz `spi2` bus, 48 V supply, onboard brake resistors). Board #1 drives CoreXY Loop A (`A1` + `A2`); Board #2 drives Loop B (`B1` + `B2`).
+- **Motors:** 4× NEMA 17 50-pole-pair hybrid steppers with 1000 PPR (4000 CPR) ABN optical encoders (`0.55 N·m` @ 2.5 A rated, `3.5 A` FOC burst, `1.2 Ω`, `1.6 mH`, `82 g·cm²` rotor inertia).
+- **Mechanics:** 300×300 mm Monolith-style AWD CoreXY, 9–10 mm Gates 2GT EPDM (fiberglass) belts, 20T or 24T pulleys (24T extends 48 V / 3.5 A cross-coupling voltage ceiling from 800 to 960 mm/s).
+
+---
+
+## 2. Repository Map (AWD / FOC / Flatness Files)
+
+| File | Responsibility |
+|---|---|
+| `src/tmc4671_sync.c` | STM32H723 `TIM6_DAC_IRQHandler` ISR: `position_equalizer` and `torque_mirror` (+ slosh damper) loops, mode-second gate, dual-motor E-stop, cycle/ISR timing telemetry. |
+| `src/spicmds.c` | `spidev_transfer_tmc4671_read()` (mandatory 500 ns post-address pause for >2 MHz SPI reads) and `kalico_spi_active` collision counter. |
+| `src/stepper.c` | `awd_absolute_target_position_ptr` and `command_stepper_zero_awd_position` (used by `torque_mirror` trajectory loop). |
+| `klippy/extras/tmc4671_sync.py` | Host `[tmc4671_sync <name>]` module: config parsing/clamping, `SYNC_START`/`SYNC_STOP`/`DUMP_SYNC`/`SPI_TEST`, Follower arming/disarming, SPI pause/resume wrappers. |
+| `klippy/extras/kalico_follower_stepper.py` | Optional `[kalico_follower_stepper <name>]` wrapper allowing `tmc4671_sync.py` to unlink/relink the Follower trapq around active sync. |
+| `klippy/extras/tmc4671.py` | Core TMC4671 FOC driver (SPI accessors, PID helpers, Q3.29 biquad config, zero-SPI `get_status()`). |
+| `klippy/extras/shaper_defs.py` | `get_flatness_smoother()` and `INPUT_SMOOTHERS` registration for `smooth_flatness`. |
+| `klippy/extras/extruder_smoother.py` | `EXTURDER_SMOOTHERS` entry for `smooth_flatness`. |
+| `test/test_tmc4671_sync_config.py` | Unit tests + host-compiled C tests for equalizer/slosh math and STM32H7-stubbed `TIM6_DAC_IRQHandler` (`-Wall -Wextra -Werror`). |
+| `test/test_smooth_flatness.py` | Frequency-domain pole-zero cancellation tests + host-compiled `klippy/chelper/integrate.c` parabola pre-lead verification. |
+| `docs/AWD_ARCHITECTURE_HANDOFF.md` | Full architecture handoff, research findings, caveats, and review checklist. |
+| `README_AWD.md` | Operator setup, telemetry interpretation, and stress-testing guide. |
+
+---
+
+## 3. Non-Negotiable Hardware & Firmware Invariants
+
+### A. TMC4671 High-Speed SPI Read Timing (500 ns Rule)
+- TMC4671-LA supports 8 MHz SPI writes unconditionally, but **8 MHz SPI reads strictly require a ≥500 ns pause immediately after the 8-bit address byte** (otherwise reads are limited to 2 MHz and suffer MSB corruption).
+- All ISR reads MUST go through `spidev_transfer_tmc4671_read()` in `src/spicmds.c`. Never remove or shorten the 500 ns `timer_read_time()` delay.
+
+### B. Pipelined Sub-Register Serialization (`pause` / `resume`)
+- TMC4671 uses multiplexed sub-registers (write address to `0x01`/`0x4E`, then access data on `0x00`/`0x4D`). Klipper host executes these as two separate SPI transactions.
+- Interleaving a `TIM6` SPI read between those two transactions corrupts the TMC4671's internal read-fetch state machine.
+- `tmc4671_sync.py` wraps Leader and Follower `get_register` / `set_register` / `set_register_once` in `tmc4671_sync_pause` / `tmc4671_sync_resume` while sync is active. Do not bypass these wrappers during active sync, and keep `tmc4671.py:get_status()` **zero-SPI**.
+
+### C. Mode-Second Safety Gate & 2-Tick Debounce
+- In `TIM6_DAC_IRQHandler`, ALWAYS read `MODE_RAMP_MODE_MOTION` (`0x63`) **after** reading target registers (`0x68` / `0x64`), and require `valid_mode_ticks >= 2` before acting:
+  - In `torque_mirror`: force Follower torque/flux target (`0xE4`) to `0` if `valid_mode_ticks < 2`.
+  - In `position_equalizer`: skip equalizer update, skip Follower `0xE8` write, and skip following-error E-stop if `valid_mode_ticks < 2` (Follower holds its last safe position).
+
+### D. Wrap-Safe 32-Bit Modular Arithmetic & E-Stop Bounds
+- TMC4671 `PID_POSITION_TARGET` (`0x68`) and `PID_POSITION_ACTUAL` (`0x6B`) are 32-bit wrapping counters (65,536 counts/rev).
+- ALWAYS perform position addition/subtraction in `uint32_t` before casting deltas to `int32_t` (avoiding C signed-overflow UB).
+- NEVER negate a signed `int32_t` error before threshold comparison (`-INT32_MIN` overflows and silently bypasses E-stop). Always check `err > 16384 || err < -16384`.
+
+### E. Telemetry Sterilization & Host Integer Clamping
+- `command_tmc4671_sync_start` MUST zero all counters, accumulators, `valid_mode_ticks`, `trim_accum_q16`, `trim_counts`, and `max_isr_cycles` before starting `TIM6`.
+- Every numeric parameter sent over the MCU protocol (`%c`, `%hu`, `%u`, `%i`) MUST be validated and strictly clamped in `klippy/extras/tmc4671_sync.py` (and defensive-clamped in `src/tmc4671_sync.c`) to prevent silent wraparound.
+- Protocol strings in `DECL_COMMAND` / `sendf` (`src/tmc4671_sync.c`) MUST match `add_config_cmd` / `lookup_command` / `lookup_query_command` (`klippy/extras/tmc4671_sync.py`) byte-for-byte.
+
+### F. Jump-Free Engagement & Equalizer Rules
+- On `SYNC_START` in `position_equalizer` mode: unlink Follower trapq first, copy `PID_POSITION_ACTUAL` → `PID_POSITION_TARGET` before writing `MODE_MOTION = 3`, save and zero Follower `PID_POSITION_I` and `PID_VELOCITY_I` (restored on `SYNC_STOP` / disconnect), and latch `pos_offset = wrap_signed_32(follower_actual - leader_target)`.
+- NEVER add an unconditional leak-to-zero term to `trim_accum_q16`—it fights legitimate latched static `pos_offset` and re-injects circulating DC motor current. Hold `delta_p` during any freeze condition.
+
+### G. TMC4671 Biquad & Feedforward Silicon Rules (Datasheet Rev. 2.08)
+- `BIQUAD_F`, `BIQUAD_T`, and `BIQUAD_V` are clocked at `f_PWM` (keep `f_PWM = 25 kHz` and `MODE_PID_SMPL = 0`, Classic `MODE_PID_TYPE = 0`).
+- **`BIQUAD_V` filters velocity command, NOT velocity measurement.** Only **`BIQUAD_T`** sits inside the closed velocity feedback loop and can stabilize the 80–160 Hz belt resonance.
+- TMC4671 recursive coefficients `a1, a2` carry **positive** feedback signs (`y[n] = b0*x[n] + b1*x[n-1] + b2*x[n-2] + a1*y[n-1] + a2*y[n-2]`) in S32 Q3.29 (`2^29`)—negate standard DSP `a1, a2` before quantizing.
+- TMC4671 performs **zero hardware stability checks** and **zero-resets internal biquad state on every coefficient write**:
+  - Never live-schedule `BIQUAD_T` mid-move; call `toolhead.wait_moves()` before modifying biquad registers.
+  - Validate post-quantization integers before any SPI write (S32 bounds, integer Jury stability, `r_max <= 0.999`, DC error `<= 0.1%`, and `|1/A|_inf <= 10,000`).
+  - Use depth-limited (`-10` to `-15 dB`), moderate-Q (`1.5–2.5`) pre-warped bilinear notches in `BIQUAD_T`—never infinite-depth notches on position-varying CoreXY belts.
+- **Do NOT use TMC4671 Q2.30 hardware feedforward registers** (Datasheet §4.8.3 notes insufficient gain). Use MCU software feedforward via `0x67` (`PID_VELOCITY_OFFSET`) and `0x65` (`PID_TORQUE_FLUX_OFFSET`).
+
+### H. `smooth_flatness` Smoother Rules
+- `smooth_flatness` in `klippy/extras/shaper_defs.py` applies $(1 + \frac{2\zeta}{\omega_b}D + \frac{1}{\omega_b^2}D^2)$ to the septic bell $w_0(\tau) = \frac{35}{16}(1-4\tau^2)^3$ over $t_{\text{sm}} = 0.70/f_b$.
+- Must be tuned to the **locked-rotor** belt frequency $f_b$ (not the lower coupled servo+belt ringdown peak).
+- Known open follow-ups tracked in `docs/AWD_ARCHITECTURE_HANDOFF.md`: expose `damping_ratio` in `input_shaper.py` for smoothers (currently hardcoded to `0.05`) and project extruder smoothing onto pure $W_0$ instead of $W_{\text{flat}}$.
+
+---
+
+## 4. Verification Commands
+
+Run these before committing any change to AWD sync, TMC4671, or smoothers:
+
+```bash
+# 1. Host unit + C-compiled ISR & chelper/integrate.c verification tests
+pytest --noconftest test/test_tmc4671_sync_config.py test/test_smooth_flatness.py -v
+
+# 2. Python syntax & whitespace sanity
+python3 -m py_compile klippy/extras/tmc4671_sync.py klippy/extras/tmc4671.py \
+    klippy/extras/shaper_defs.py klippy/extras/extruder_smoother.py \
+    test/test_tmc4671_sync_config.py test/test_smooth_flatness.py
+git diff --check
+```
+
+### Commit Style
+Use conventional scoped commits matching recent history (`feat(awd): ...`, `feat(shaper): ...`, `fix(awd): ...`, `docs(awd): ...`) and keep firmware, host, and doc changes cleanly scoped.
