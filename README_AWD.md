@@ -105,8 +105,11 @@ TMC4671 Sync 'awd_a_loop' Stats (mode=position_equalizer):
 Cycles: 3512019
 Overruns: 0
 Paused frames: 0
+Frozen frames: 412
 Torque Target: leader=124 LSB (158 mA) follower=120 LSB (153 mA) diff=4 LSB
 Equalizer Trim: -18 counts (-11.0 um / clamp +/-492)
+Equalizer Config: bw=2.00Hz lpf=2.50Hz freeze_v=100.0mm/s freeze_a=2000mm/s^2 zoh_lead=on
+Feedforward: vel_gain=1.00 (last=0 RPM) accel=13.1mA/(m/s^2) (last=0 LSB / 0 mA, lpf=150Hz, clamp=+/-1500mA)
 Rates: sync=1000 Hz trajectory=500 Hz (decim=2)
 ISR duration: last=48.2us max=64.0us / budget=1000.0us
 ```
@@ -230,7 +233,13 @@ SYNC_TUNE_AWD_A_LOOP VEL_FF=1.0 ACCEL_FF=10.0 FF_LPF_HZ=150 FF_MAX_MA=1500
 SYNC_TUNE_AWD_A_LOOP VEL_FF=0 ACCEL_FF=0
 ```
 
-See [config/example-awd-ouroboros.cfg](config/example-awd-ouroboros.cfg) for a ready-to-adapt dual-Ouroboros AWD CoreXY template with one-click `AWD_STAGE_*` A/B testing macros, and run `python3 scripts/sim_awd_corexy.py` to benchmark all stages in a 25 kHz coupled C-in-the-loop physics simulation before flashing hardware.
+See [config/example-awd-ouroboros.cfg](config/example-awd-ouroboros.cfg) for a ready-to-adapt dual-Ouroboros AWD CoreXY template with one-click `AWD_STAGE_*` A/B testing macros, and run the 25 kHz coupled C-in-the-loop simulator before flashing hardware:
+
+```bash
+python3 scripts/sim_awd_corexy.py                           # Full 5-suite run (1D, 4-motor 2D CoreXY, 48V bus, faults, advisor)
+python3 scripts/sim_awd_corexy.py --faults                  # 5 mandatory C-ISR fault-injection & wraparound checks
+python3 scripts/sim_awd_corexy.py --recommend --pulley 24 --freq-x 128 --freq-y 98
+```
 
 *(If you still prefer `sync_mode: torque_mirror`, you can now also set `slosh_damp_gain: 0.25` to add differential `(v_leader - v_follower)` velocity damping inside `TIM6` and stabilize the Leader corner.)*
 

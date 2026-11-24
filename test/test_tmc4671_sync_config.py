@@ -1203,3 +1203,12 @@ def test_symmetric_software_ff_params_and_c_isr_safety():
         ]
         lib.test_ff_isr.restype = ctypes.c_int
         assert lib.test_ff_isr(vg, ag, lpf_a, mv, mt) == 0
+
+
+def test_prehardware_fault_injection_suite():
+    """Run all 5 coupled 25 kHz C-ISR fault-injection & wraparound safety scenarios."""
+    sim_path = pathlib.Path(__file__).parents[1] / "scripts" / "sim_awd_corexy.py"
+    spec = importlib.util.spec_from_file_location("sim_awd_corexy_under_test", sim_path)
+    sim_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sim_mod)
+    assert sim_mod.run_fault_injection_suite(verbose=False) is True
