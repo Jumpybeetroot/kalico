@@ -892,6 +892,24 @@ BIQUAD_FILTER_TARGETS = {
         'velocity': 'CONFIG_BIQUAD_V_ENABLE',
         'position': 'CONFIG_BIQUAD_X_ENABLE',
 }
+BIQUAD_COEFF_REGISTERS = {
+        'CONFIG_BIQUAD_X_ENABLE': (
+            'CONFIG_BIQUAD_X_A_1', 'CONFIG_BIQUAD_X_A_2',
+            'CONFIG_BIQUAD_X_B_0', 'CONFIG_BIQUAD_X_B_1', 'CONFIG_BIQUAD_X_B_2',
+        ),
+        'CONFIG_BIQUAD_V_ENABLE': (
+            'CONFIG_BIQUAD_V_A_1', 'CONFIG_BIQUAD_V_A_2',
+            'CONFIG_BIQUAD_V_B_0', 'CONFIG_BIQUAD_V_B_1', 'CONFIG_BIQUAD_V_B_2',
+        ),
+        'CONFIG_BIQUAD_T_ENABLE': (
+            'CONFIG_BIQUAD_T_A_1', 'CONFIG_BIQUAD_T_A_2',
+            'CONFIG_BIQUAD_T_B_0', 'CONFIG_BIQUAD_T_B_1', 'CONFIG_BIQUAD_T_B_2',
+        ),
+        'CONFIG_BIQUAD_F_ENABLE': (
+            'CONFIG_BIQUAD_F_A_1', 'CONFIG_BIQUAD_F_A_2',
+            'CONFIG_BIQUAD_F_B_0', 'CONFIG_BIQUAD_F_B_1', 'CONFIG_BIQUAD_F_B_2',
+        ),
+}
 
 # Filter design formula from 4671 datasheet
 def biquad_lpf_tmc(fs, f, D):
@@ -1723,17 +1741,17 @@ class TMC4671:
                                                         reg_name=reg_name))
 
     def enable_biquad(self, enable_field, *biquad):
-        reg, addr = self.mcu_tmc.name_to_reg[enable_field]
-        for o,i in enumerate(biquad):
-            self.mcu_tmc.tmc_spi.reg_write(reg+1, addr-6+o)
-            self.mcu_tmc.tmc_spi.reg_write(reg, i)
-        self.mcu_tmc.tmc_spi.reg_write(reg+1, addr)
-        self.mcu_tmc.tmc_spi.reg_write(reg, 1)
+        coeff_regs = BIQUAD_COEFF_REGISTERS[enable_field]
+        if len(biquad) != len(coeff_regs):
+            raise ValueError(
+                f"Expected {len(coeff_regs)} biquad coefficients for {enable_field}, got {len(biquad)}"
+            )
+        for reg_name, val in zip(coeff_regs, biquad):
+            self.mcu_tmc.set_register(reg_name, int(val) & 0xFFFFFFFF)
+        self.mcu_tmc.set_register(enable_field, 1)
 
     def disable_biquad(self, enable_field):
-        reg, addr = self.mcu_tmc.name_to_reg[enable_field]
-        self.mcu_tmc.tmc_spi.reg_write(reg+1, addr)
-        self.mcu_tmc.tmc_spi.reg_write(reg, 0)
+        self.mcu_tmc.set_register(enable_field, 0)
 
     def _do_enable(self, print_time):
         try:
@@ -2484,10 +2502,14 @@ class TMC4671:
             type=filter_type, freq=freq, slope=slope,
         )
 
+        # TMC4671 silicon zero-resets internal biquad state on every coefficient
+        # write; wait for queued moves to finish before mutating filter registers.
+        toolhead = self.printer.lookup_object('toolhead')
+        toolhead.wait_moves()
         self._setup_filter(
             BIQUAD_FILTER_TARGETS[biquad_target], self.biquad_filters[biquad_target]
         )
-        self.printer.lookup_object('toolhead').dwell(0.2)
+        toolhead.dwell(0.2)
         gcmd.respond_info(
             f"Configured {biquad_target} biquad filter: filter={filter_type}, "
             f"freq={freq}, slope={slope}, enabled={enabled}"
