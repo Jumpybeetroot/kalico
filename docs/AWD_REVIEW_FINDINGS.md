@@ -316,6 +316,15 @@ Finding 1 means current builds run at twice the configured rate, which halves th
 
 **Owner decision (2026-11-29):** keep the SPI bus at 4.06 MHz for now and correct the docs: the README speed and ISR timing budget, and the `spi_speed` comment in the example config. Don't change the shared H7 clock code. PLL2 stays available as a later speed-up if the ISR budget gets tight.
 
+**Status (2026-11-29): docs corrected, not measured.**
+- `README_AWD.md` now states the 4.0625 MHz bus rate and why, and replaces the old "~28 µs" figure with per-fire bus times computed at 4.0625 MHz. These are lower bounds with driver overhead not included: 30.5 µs for a plain `torque_mirror` fire, 51.2 µs for a `position_equalizer` fire, +20.7 µs for the decimated following-error check, and +39.4 µs with both feedforward terms on.
+- The documented ceiling drops from 10000 Hz to 5000 Hz: at 10 kHz, `position_equalizer` with both feedforward terms needs 111 µs per 100 µs period. The host still accepts `sync_rate` up to 10000; changing that limit would be a code change and was not made.
+- The "≤ 60 µs" stress-test pass criterion is replaced, because `position_equalizer` cannot meet it at 4.0625 MHz.
+- The example config's `spi_speed` comment and header now give the real rate. `spi_speed: 8000000` is kept: anything from 4062500 to 8124999 gives 4.0625 MHz, while 4000000 would drop to 2.03 MHz.
+- `src/stm32/stm32h7.c` is unchanged.
+- Still to do on hardware: scope SCK (PB13) during `SPI_TEST` to confirm 4.06 MHz, and replace the computed table with `DUMP_SYNC` `ISR duration` readings.
+- `AGENTS.md` §1 still says "isolated 8 MHz `spi2` bus". It was left alone because other uncommitted `AGENTS.md` edits exist in the main checkout.
+
 ---
 
 ## 11. Signal placement of BIQUAD_V / BIQUAD_T is disputed

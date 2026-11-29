@@ -5,7 +5,7 @@ The **Kalico TMC4671 AWD Synchronization** module is a high-performance, hardwar
 
 In traditional AWD setups, the host software (Klipper) must calculate and send identical step/torque commands to two separate motor drivers across a USB/CAN bus. Due to micro-timing differences, bus latency, and independent driver clock drifts, mechanical fighting between the two motors is inevitable. This results in resonance, loss of torque, and increased heat.
 
-The **Kalico AWD Sync** module solves this by moving the synchronization off the host and down to the lowest possible level: a dedicated MCU hardware timer interrupt (`TIM6_DAC_IRQHandler`) that drives the SPI bus directly. The current implementation has been validated under live step load to **10 kHz sustained operation** (3.5 M+ ISR fires, zero overruns) on STM32H723.
+The **Kalico AWD Sync** module solves this by moving the synchronization off the host and down to the lowest possible level: a dedicated MCU hardware timer interrupt (`TIM6_DAC_IRQHandler`) that drives the SPI bus directly. An April 2026 build of the `torque_mirror` loop ran under live step load at a configured **10 kHz** (3.5 M+ ISR fires, zero overruns) on STM32H723. That build predates the TIM6 clock fix, so the real rate is uncertain, and the current ISR does more SPI work per fire; see [`sync_rate` and `trajectory_rate`](#sync_rate-and-trajectory_rate) for the computed limits at the real 4.0625 MHz SPI clock.
 
 ## How It Works: Rigid-Coupling Synchronization
 Instead of treating the AWD motors as two independent entities, this architecture establishes a strict **Leader-Follower (Master-Slave)** relationship directly on the MCU.
@@ -46,32 +46,57 @@ trajectory_rate = 2500     # position setpoint refresh rate (Hz). Defaults to sy
 
 These are the two knobs that control CPU load. The torque mirror runs at `sync_rate`; the trajectory loop runs at `trajectory_rate`. Klipper validates that `trajectory_rate` divides `sync_rate` exactly and passes the decimation factor (`sync_rate / trajectory_rate`) to the MCU.
 
-**Per-fire ISR cost** at 8 MHz SPI clock:
+#### Real SPI clock: 4.0625 MHz, not 8 MHz
 
-| Fire type | SPI transfers | Duration |
-|---|---|---|
-| Torque-only fire | 3 | ~28 μs |
-| Torque + trajectory fire | 5 | Re-measure after firmware changes |
+On the Ouroboros (STM32H723 at 520 MHz) the SPI1/2/3 kernel clock is `pll1_q_ck` = 130 MHz, and the H7 SPI driver can only divide it by a power of two, picking the fastest rate that does not exceed `spi_speed`. 130 MHz / 16 = 8.125 MHz is just over 8 MHz, so `spi_speed: 8000000` gives **130 MHz / 32 = 4.0625 MHz**. No setting lands between 4.0625 and 8.125 MHz. Keep `spi_speed: 8000000`: any value from 4062500 to 8124999 gives the same 4.0625 MHz, while `spi_speed: 4000000` drops to 2.03 MHz. A true 8 MHz bus would need PLL2 as the SPI kernel clock, which changes clock code shared by every H7 board and is not done (see `docs/AWD_REVIEW_FINDINGS.md`, finding 10).
+
+#### Per-fire ISR cost (computed, not measured)
+
+The figures below are **computed SPI bus time** at 4.0625 MHz, not measurements. Each byte takes 1.97 µs, so a 5-byte write frame takes 9.85 µs and a read frame takes 10.35 µs (the same 40 clocks plus the 500 ns post-address pause). They are a lower bound: driver overhead per frame (CS toggling, `spi_prepare`, FIFO and end-of-transfer polling) and ISR arithmetic come on top and have not been measured. The `ISR duration` line of `DUMP_SYNC` is the real number; use it to replace these once a board has run.
+
+| Mode | Fire type | Reads + writes | Bus time |
+|---|---|---|---|
+| `torque_mirror` | Every fire | 2 + 1 | 30.5 µs |
+| `torque_mirror` | + slosh damper (`slosh_damp_gain` > 0) | +2 reads | +20.7 µs |
+| `position_equalizer` | Every fire (gate open) | 4 + 1 | 51.2 µs |
+| `position_equalizer` | + velocity and torque feedforward on | +4 writes | +39.4 µs |
+| Both | + decimated following-error check (every `sync_rate / trajectory_rate` fires) | +2 reads | +20.7 µs |
+
+So the worst single fire is 51.2 µs for plain `torque_mirror`, 71.9 µs for `torque_mirror` with the slosh damper or for `position_equalizer`, and 111.3 µs for `position_equalizer` with both feedforward terms on. The old "~28 µs torque-only fire" figure in earlier versions of this README is below the 30.5 µs the bus needs for that fire at 4.0625 MHz, so it did not describe the current ISR at the real bus rate.
+
+The ISR runs at priority 3, above all task-context code, so its average bus time is also CPU taken from Klipper's main loop:
+
+| `sync_rate` / `trajectory_rate` | Period | `torque_mirror` avg / worst | + slosh damper avg / worst | `position_equalizer` avg / worst | + both feedforward terms avg / worst |
+|---|---|---|---|---|---|
+| 1000 / 500 | 1000 µs | 4% / 5% | 6% / 7% | 6% / 7% | 10% / 11% |
+| 2000 / 1000 | 500 µs | 8% / 10% | 12% / 14% | 12% / 14% | 20% / 22% |
+| 5000 / 1000 | 200 µs | 17% / 26% | 28% / 36% | 28% / 36% | 47% / 56% |
+| 5000 / 2500 | 200 µs | 20% / 26% | 31% / 36% | 31% / 36% | 51% / 56% |
+| 10000 / 5000 | 100 µs | 41% / 51% | 62% / 72% | 62% / 72% | **101% / 111%: does not fit** |
+
+"Avg" is average bus time as a share of the period; "worst" is the longest single fire as a share of the period. Both are lower bounds.
 
 **Recommended values** (based on industry CNC and servo-drive practice for matched-motor master/slave torque sharing):
 
-| Profile | `sync_rate` | `trajectory_rate` | Avg CPU | Notes |
+| Profile | `sync_rate` | `trajectory_rate` | Computed avg bus load | Notes |
 |---|---|---|---|---|
-| Conservative / efficient | 5000 | 1000 | Re-test | Plenty of headroom for future MCU work. Position-loop rate matches typical industrial CNC. |
-| **Balanced (recommended)** | **5000** | **2500** | **Re-test** | Recommended first production profile after the 2026-04-28 safety-clamp cleanup. |
-| Aggressive | 10000 | 5000 | Re-test | Previously validated stable before the every-fire mode clamp cleanup. Re-measure before treating this as production headroom. |
-| **Hard ceiling** | 10000 | 5000 | Re-test | Do not exceed until fresh STM32H723 measurements confirm headroom. |
+| `position_equalizer` default | 1000 | 500 | 6% (10% with feedforward) | The equalizer only needs 1000–2000 Hz. Used by `config/example-awd-ouroboros.cfg`. |
+| Conservative / efficient | 5000 | 1000 | 17–47% | Position-loop rate matches typical industrial CNC. |
+| **Balanced (`torque_mirror`)** | **5000** | **2500** | **20–31%** | First production profile for `torque_mirror` after the 2026-04-28 safety-clamp cleanup. In `position_equalizer` with both feedforward terms on this is already 51%. |
+| **Ceiling** | 5000 | 2500 | up to 51% | Do not go above 5000 Hz until `DUMP_SYNC` on a real STM32H723 shows headroom. |
+
+The host still accepts `sync_rate` up to 10000. At 10 kHz the computed bus time takes 41–62% of the CPU with feedforward off, and `position_equalizer` with both feedforward terms needs more than the whole 100 µs period, so the ISR would run back to back and starve the main loop. The April 2026 "validated to 10 kHz" result predates the TIM6 clock fix (finding 1 in `docs/AWD_REVIEW_FINDINGS.md`), so the rate it really ran at is uncertain, and it predates `position_equalizer`, the slosh damper and feedforward.
 
 Why these numbers? The TMC4671 already runs a complete cascaded current/velocity/position controller internally on the chip at 25–100 kHz (PWM rate). Our two "loops" are *outer* setpoint refreshes feeding those internal controllers. Industrial CNC position loops sit at 1–4 kHz; master/slave torque-sharing rates sit at 1–4 kHz; both are well above the mechanical resonance bandwidth of any reasonable gantry. There is no benefit to pushing the configured rates higher than the recommended profile, and significant cost in CPU headroom.
 
 ## Key Technical Features
 
 ### 1. SPI Split-Transfer Read Timing
-The TMC4671 datasheet enforces a strict hardware requirement: when running the SPI bus at high speeds (up to 8 MHz), any SPI read operation requires a mandatory 500 ns pause *immediately after* the 1-byte address is transmitted.
+The TMC4671 datasheet enforces a strict hardware requirement: above 2 MHz (the chip supports up to 8 MHz), any SPI read operation requires a mandatory 500 ns pause *immediately after* the 1-byte address is transmitted. The Ouroboros bus runs at 4.0625 MHz, so the pause is required there too.
 
 To satisfy this without stalling the rest of the MCU or slowing down generic SPI devices, Kalico implements a custom `spidev_transfer_tmc4671_read()` C function. It splits the transfer, injects a precise 500 ns `timer_read_time()` delay after the address byte, and safely retrieves the remaining 4 bytes of telemetry.
 
-*(Note: Klipper's default SPI speed for the TMC4671 is 1 MHz. At 1 MHz, the natural inter-byte gap fulfills the 500 ns requirement without this delay. To actually utilize the high-speed 8 MHz bus and minimize sync latency, you must explicitly set `spi_speed: 8000000` in both your Leader and Follower `[tmc4671]` config blocks.)*
+*(Note: Klipper's default SPI speed for the TMC4671 is 1 MHz, which the H7 driver rounds down to about 0.5 MHz on the Ouroboros. At that rate the natural inter-byte gap fulfills the 500 ns requirement without this delay. To minimize sync latency, set `spi_speed: 8000000` in both your Leader and Follower `[tmc4671]` config blocks. On the Ouroboros that gives 4.0625 MHz, not 8 MHz; see [Real SPI clock](#real-spi-clock-40625-mhz-not-8-mhz).)*
 
 ### 2. Mode-Second Safety Clamp
 Because the sync loop runs continuously, there is a risk of mirroring glitched data if the Leader undergoes a state transition (e.g., during homing, configuration, or emergency stops).
@@ -98,7 +123,7 @@ The hardware implementation relies on Klipper's per-transaction SPI locking. The
 * **Host Polling**: Host accesses to **multiplexed sub-registers** (e.g., `0x4E/0x4D` biquads, `0x01/0x00` chipinfo, `0x6E/0x6F` interim regs) are wrapped in `tmc4671_sync_pause` / `resume` MCU commands so the two-transaction address+data dance cannot be interleaved by `TIM6`. Each paused sub-register access spans a host USB round trip (~1 ms, bounded by a 50 ms MCU auto-resume timeout and reported in `Paused frames`). Single-frame direct registers (such as periodic `STATUS_FLAGS` checks) do **not** pause `TIM6` and are serialized by `kalico_spi_active` (dropping at most a single ISR frame). Avoid aggressive host `DUMP_TMC` polling during high-speed prints.
 
 ### 5. Telemetry & Diagnostics
-The synchronization loop exposes full diagnostic telemetry to the Kalico host without blocking the real-time C loop. Run `DUMP_SYNC_<NAME>` (or the `AWD_DUMP_STATS` macro) at any time:
+The synchronization loop exposes full diagnostic telemetry to the Kalico host without blocking the real-time C loop. Run `DUMP_SYNC_<NAME>` (or the `AWD_DUMP_STATS` macro) at any time. The example below is illustrative, not a measurement; its ISR figures sit just above the computed 4.0625 MHz bus time for this configuration (`position_equalizer` with both feedforward terms on).
 
 ```
 TMC4671 Sync 'awd_a_loop' Stats (mode=position_equalizer):
@@ -111,7 +136,7 @@ Equalizer Trim: -18 counts (-11.0 um / clamp +/-492)
 Equalizer Config: bw=2.00Hz lpf=2.50Hz freeze_v=100.0mm/s freeze_a=2000mm/s^2 zoh_lead=on
 Feedforward: vel_gain=1.00 (last=0 RPM) accel=13.1mA/(m/s^2) (last=0 LSB / 0 mA, lpf=150Hz, clamp=+/-1500mA)
 Rates: sync=1000 Hz trajectory=500 Hz (decim=2)
-ISR duration: last=48.2us max=64.0us / budget=1000.0us
+ISR duration: last=102.0us max=112.5us / budget=1000.0us
 ```
 
 Field-by-field:
@@ -164,7 +189,7 @@ AWD_STRESS DIST=50 FEED=24000             # bigger, faster swings
 AWD_STRESS DIST=10 FEED=36000 COUNT=5000  # short fast oscillations
 ```
 
-While `AWD_STRESS` is running, watch `klippy.log` for retransmits, scheduler complaints, or AWD E-stops, and run `AWD_DUMP_STATS` after the run for the post-stress numbers. Pass criteria: zero overruns, `max` ISR duration ≤ 60 μs, `mcu_awake` near zero, no `Rescheduled timer in the past`.
+While `AWD_STRESS` is running, watch `klippy.log` for retransmits, scheduler complaints, or AWD E-stops, and run `AWD_DUMP_STATS` after the run for the post-stress numbers. Pass criteria: zero overruns, `max` ISR duration no more than half of `budget` and close to the computed worst fire for your mode in the [per-fire table](#per-fire-isr-cost-computed-not-measured) (51–112 µs at 4.0625 MHz; the old 60 µs limit assumed an 8 MHz bus), `mcu_awake` near zero, no `Rescheduled timer in the past`. If `max` is far above the computed figure, the per-frame driver overhead is larger than assumed; record it.
 
 ## Dual-Position + Slow Torque-Equalizer Mode (`sync_mode: position_equalizer`)
 
