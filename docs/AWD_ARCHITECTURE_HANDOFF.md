@@ -15,7 +15,7 @@
   - Board #2: CoreXY Loop B (`B1` Leader + `B2` Follower)
 - **Motors:** 4× Isik's Tech NEMA 17 50-pole-pair hybrid steppers with 1000 PPR (4000 CPR) ABN encoders (`0.55 N·m` @ 2.5 A rated, `3.5 A` FOC burst, `1.2 Ω`, `1.6 mH`, `82 g·cm²` rotor inertia, `1.272 mA/LSB` current scale).
 - **Mechanics:** 300×300 mm Monolith-style AWD CoreXY, 9–10 mm Gates 2GT EPDM (fiberglass) belts, 20T or 24T pulleys.
-  - **48 V Voltage Ceiling Note:** On 50-pole-pair `1.6 mH` motors, 20T pulleys hit `47.5 V` (bus saturation) at `800 mm/s @ 3.5 A` due to $\omega_e L i_q = 35.2\text{ V}$ cross-coupling + `27.6 V` back-EMF. **24T pulleys** extend the 3.5 A full-torque ceiling to `960 mm/s` (`201.6 N/loop`).
+  - **48 V Voltage Ceiling Note:** On 50-pole-pair `1.6 mH` motors, 20T pulleys cross the `46.05 V` usable limit (`PIDOUT_UQ_UD_LIMITS = 31440`) at about `775 mm/s @ 3.5 A`, and are already at `47.5 V` (`1.4 V` over) at `800 mm/s`, due to $\omega_e L i_q = 35.2\text{ V}$ cross-coupling + `27.6 V` back-EMF. **24T pulleys** move the 3.5 A full-torque crossing to about `930 mm/s` (`201.6 N/loop`); `960 mm/s` on 24T is again `1.4 V` over. Figures from `scripts/sim_awd_corexy.py --bus`.
 
 ---
 

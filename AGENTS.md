@@ -9,7 +9,7 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 - **Goal:** Deterministic, zero-fighting closed-loop All-Wheel Drive (AWD) CoreXY motion control using hardware-level STM32H723 + TMC4671 synchronization and differential-flatness trajectory smoothing.
 - **Controllers:** 2× Isik's Tech Ouroboros boards (each = 1× STM32H723 + 2× TMC4671 on an isolated 8 MHz `spi2` bus, 48 V supply, onboard brake resistors). Board #1 drives CoreXY Loop A (`A1` + `A2`); Board #2 drives Loop B (`B1` + `B2`).
 - **Motors:** 4× NEMA 17 50-pole-pair hybrid steppers with 1000 PPR (4000 CPR) ABN optical encoders (`0.55 N·m` @ 2.5 A rated, `3.5 A` FOC burst, `1.2 Ω`, `1.6 mH`, `82 g·cm²` rotor inertia).
-- **Mechanics:** 300×300 mm Monolith-style AWD CoreXY, 9–10 mm Gates 2GT EPDM (fiberglass) belts, 20T or 24T pulleys (24T extends 48 V / 3.5 A cross-coupling voltage ceiling from 800 to 960 mm/s).
+- **Mechanics:** 300×300 mm Monolith-style AWD CoreXY, 9–10 mm Gates 2GT EPDM (fiberglass) belts, 20T or 24T pulleys (24T extends the 48 V / 3.5 A cross-coupling voltage ceiling from about 775 to about 930 mm/s; `scripts/sim_awd_corexy.py --bus`).
 
 ---
 

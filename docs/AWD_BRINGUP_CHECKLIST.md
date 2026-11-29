@@ -10,7 +10,7 @@ A printable, gate-by-gate checklist for bringing up a dual-Ouroboros AWD CoreXY 
 - [ ] **Board Assignment:**
   - Board #1 (`[mcu ouroboros_a]`): CoreXY Loop A (`stepper_x` Leader `A1`, `stepper_x1` Follower `A2`).
   - Board #2 (`[mcu ouroboros_b]`): CoreXY Loop B (`stepper_y` Leader `B1`, `stepper_y1` Follower `B2`).
-- [ ] **48 V Bus & Pulleys:** Confirm `rotation_distance` matches across all 4 motors (`40` for 20T, `48` for 24T). *(20T saturates 48 V @ 800 mm/s & 3.5 A; 24T stays linear through 900+ mm/s.)*
+- [ ] **48 V Bus & Pulleys:** Confirm `rotation_distance` matches across all 4 motors (`40` for 20T, `48` for 24T). *(At 3.5 A, 20T crosses the 46 V usable bus limit near 775 mm/s; 24T near 930 mm/s.)*
 - [ ] **Build & Flash STM32H723 Firmware:**
   ```bash
   make menuconfig   # STM32 -> STM32H723, SPI enabled
