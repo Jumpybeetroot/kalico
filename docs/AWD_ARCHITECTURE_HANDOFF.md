@@ -40,7 +40,9 @@
           │
           ▼  (25 kHz PWM, MODE_PID_SMPL = 0, Classic Q4.12 MODE_PID_TYPE = 0)
 [Silicon: 2× TMC4671 per Loop — Both in Collocated Position Mode (MODE_MOTION = 3)]
-  Pos P (I=0) ─► BIQUAD_V (350–400 Hz LPF) ─► [+0x67] ─► Vel P (I=0) ─► BIQUAD_T (static depth-limited notch)
+  Pos P (I=0) ─► [+0x67] ─► Vel P (I=0) ─► BIQUAD_T (static depth-limited notch)
+                                ▲
+                                └── measured velocity ◄─ BIQUAD_V (feedback path; see note below)
                                                                                  │
                                           [+0x65] ◄──────────────────────────────┘
                                              └─► Torque PI (1.2–1.5 kHz BW, ±3.5 A) ─► SVPWM ─► Motor + Belt
@@ -72,7 +74,7 @@
    - **However**, 1×/rev eccentricity on 20T/24T pulleys sweeps `6.25–25.0 Hz` across `300–1000 mm/s`, and `0.05 mm` anti-phase TIR produces `45.7 mA` differential torque ripple (> `40 mA` deadband), causing an `8 Hz` equalizer to chase runout at `38°–72°` lag.
    - **Required hardening:** lower default `equalizer_bandwidth_hz` to **`2.0 Hz`** (`1.5–2.5 Hz`), insert a **2–3 Hz 1st-order LPF upstream of the deadband**, and **freeze integration (hold `delta_p`, never leak to zero)** above velocity/accel thresholds (computable inside `TIM6` from `leader_target` deltas with zero extra SPI reads).
 2. **TMC4671 Q3.29 Biquad Notch (`klippy/extras/tmc4671.py` — P1):**
-   - `BIQUAD_V` filters velocity *target*, not feedback—only **`BIQUAD_T`** stabilizes the belt loop.
+   - **Corrected 2026-11-29 against the datasheet (19-101065 Rev 1, Figure 36):** `BIQUAD_V` filters the *measured* velocity, not the velocity target, so it is inside the velocity loop too. An earlier version of this document placed a 350–400 Hz `BIQUAD_V` low-pass in the command path; in the feedback path that filter costs about 27° of phase at 120 Hz (calculated for a Butterworth at 375 Hz). The belt notch still belongs in **`BIQUAD_T`** (torque target).
    - Existing `biquad_notch()` is infinite-depth (`-89.8°` phase lag right below $f_0$, unstable when bed resonance shifts `80–160 Hz`). Replace/extend with a **static, depth-limited (`-10` to `-15 dB`), moderate-Q (`1.5–2.5`) pre-warped bilinear notch** (caps lag at `-31.3°` to `-44.3°`).
    - Add the **5-point post-quantization Q3.29 validator** (S32 bounds, integer Jury test, `r_max <= 0.999`, `P(1)` & DC error `<= 0.1%`, `|1/A|_inf <= 10,000`).
    - Call `toolhead.wait_moves()` **before** `_setup_filter()` in `cmd_SET_TMC_BIQUAD_FILTER` (silicon zero-resets biquad states on write).

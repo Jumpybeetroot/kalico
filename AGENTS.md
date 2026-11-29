@@ -69,9 +69,10 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 - On `SYNC_START` in `position_equalizer` mode: unlink Follower trapq first, copy `PID_POSITION_ACTUAL` → `PID_POSITION_TARGET` before writing `MODE_MOTION = 3`, save and zero Follower `PID_POSITION_I` and `PID_VELOCITY_I` (restored on `SYNC_STOP` / disconnect), and latch `pos_offset = wrap_signed_32(follower_actual - leader_target)`.
 - NEVER add an unconditional leak-to-zero term to `trim_accum_q16`—it fights legitimate latched static `pos_offset` and re-injects circulating DC motor current. Hold `delta_p` during any freeze condition.
 
-### G. TMC4671 Biquad & Feedforward Silicon Rules (Datasheet Rev. 2.08)
+### G. TMC4671 Biquad & Feedforward Silicon Rules (Datasheet 19-101065 Rev 1, 02/24)
 - `BIQUAD_F`, `BIQUAD_T`, and `BIQUAD_V` are clocked at `f_PWM` (keep `f_PWM = 25 kHz` and `MODE_PID_SMPL = 0`, Classic `MODE_PID_TYPE = 0`).
-- **`BIQUAD_V` filters velocity command, NOT velocity measurement.** Only **`BIQUAD_T`** sits inside the closed velocity feedback loop and can stabilize the 80–160 Hz belt resonance.
+- **`BIQUAD_V` filters the measured (actual) velocity, NOT the velocity command** (Datasheet Figure 36); `BIQUAD_T` filters the torque target (velocity controller output), `BIQUAD_X` the position target, `BIQUAD_F` the flux target. Both `BIQUAD_V` and `BIQUAD_T` therefore sit inside the closed velocity loop: put the 80–160 Hz belt notch in **`BIQUAD_T`**, and treat any `BIQUAD_V` low-pass as phase lag on the velocity feedback (keep it disabled or well above the velocity bandwidth; never use it as a command smoother).
+- Offsets are added **after** the target input limiters (Datasheet Figure 32): `PID_TORQUE_FLUX_OFFSET` (`0x65`) is not limited by `PID_TORQUE_FLUX_LIMITS` and `PID_VELOCITY_OFFSET` (`0x67`) is not limited by `PID_VELOCITY_LIMIT`, so worst-case commanded current is the torque limit plus the feedforward clamp.
 - TMC4671 recursive coefficients `a1, a2` carry **positive** feedback signs (`y[n] = b0*x[n] + b1*x[n-1] + b2*x[n-2] + a1*y[n-1] + a2*y[n-2]`) in S32 Q3.29 (`2^29`)—negate standard DSP `a1, a2` before quantizing.
 - TMC4671 performs **zero hardware stability checks** and **zero-resets internal biquad state on every coefficient write**:
   - Never live-schedule `BIQUAD_T` mid-move; call `toolhead.wait_moves()` before modifying biquad registers.

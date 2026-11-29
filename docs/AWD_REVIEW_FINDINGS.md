@@ -21,7 +21,7 @@
 | Firmware build for STM32H723 | Not run |
 | Any behaviour on real hardware | Not run |
 | FOCI source, 7 repos (findings 10–15) | Read only; nothing built, flashed or run |
-| TMC4671 datasheet (findings 11, 13) | Not available on the review machine; not checked |
+| TMC4671 datasheet (findings 11, 13, 15) | Read 2026-11-29: Analog Devices `TMC4671 Data Sheet`, IC Version V1.3, document 19-101065 Rev 1 (02/24), 153 pages. Figures 32 and 36 were viewed as images, not only as text. This is not the "Rev. 2.08" that `AGENTS.md` §3.G cites; that revision was not found. |
 
 `pytest` is not installed in the system Python on the review machine. The tests were run with:
 
@@ -43,9 +43,9 @@ uv run --no-project --with pytest python -m pytest --noconftest test/test_tmc467
 | 8 | Equalizer follower target lags by speed × half a sync period | Medium | Medium | Yes |
 | 9 | Smaller items (single sync per MCU, no shutdown handler, hardcoded stiffness, docs, tests) | Low | High | No |
 | 10 | SPI runs at 4.06 MHz, not the configured 8 MHz | Medium | High | Yes (fix touches shared H7 clock code) |
-| 11 | Signal placement of BIQUAD_V / BIQUAD_T is disputed | High if ours is wrong | Low | Yes (changes `AGENTS.md` §3.G) |
+| 11 | BIQUAD_V filters *measured* velocity; `AGENTS.md` §3.G says the opposite. BIQUAD_T placement is as we assumed. | Medium | High (datasheet Figure 36) | Yes (changes `AGENTS.md` §3.G) |
 | 12 | Ouroboros enable pins may be active-high; our configs invert them | High if real | Medium | No |
-| 13 | Torque feedforward clamp ignores the torque limit | Medium | Medium | Yes (choice of headroom policy) |
+| 13 | Torque feedforward clamp ignores the torque limit; the chip adds the offset after the limiter | Medium | High (datasheet Figure 32) | Yes (choice of headroom policy) |
 | 14 | No runtime hardware fault path or chip-reset check during sync | Medium | High | Yes (STATUS pin is shared with homing) |
 | 15 | Smaller items from the FOCI comparison (PI type, PWM, brake, don't-copy list) | Low | High | No |
 
@@ -316,7 +316,31 @@ Finding 1 means current builds run at twice the configured rate, which halves th
 
 ---
 
-## 11. Signal placement of BIQUAD_V / BIQUAD_T is disputed
+## 11. Signal placement of BIQUAD_V / BIQUAD_T
+
+**Resolved against the datasheet (2026-11-29).** Each side had one filter right.
+
+| Filter | Datasheet (Figure 36, p. 64) | Our docs | FOCI's comments |
+|---|---|---|---|
+| `BIQUAD_X` | Position target value | Position target | "feedback" (wrong) |
+| `BIQUAD_F` | Flux target value | — | "feedback" (wrong) |
+| `BIQUAD_T` | Torque target value | Torque target (right) | "Torque-current feedback" (wrong) |
+| `BIQUAD_V` | **Actual velocity** → "filtered actual velocity value" | Velocity command (**wrong**) | "Velocity feedback" (right) |
+
+Section 4.8.1 text agrees with the figure: the velocity biquad "can be used to smoothen the measured velocity", and the torque-target biquad "can be designed to suppress a resonance or anti-resonance", with the "same statements" applying to the velocity biquad. `BIQUAD_T` and `BIQUAD_V` run at the PWM rate; `BIQUAD_X` follows the position controller's down-sampling.
+
+**What this changes:**
+- The planned depth-limited belt notch in `BIQUAD_T` is in the place the design assumed (velocity controller output, inside the velocity loop). No change there.
+- `AGENTS.md` §3.G's sentence "`BIQUAD_V` filters velocity command, NOT velocity measurement. Only `BIQUAD_T` sits inside the closed velocity feedback loop" is wrong on both counts. `BIQUAD_V` is in the velocity feedback path, so it is also inside the loop.
+- `docs/AWD_ARCHITECTURE_HANDOFF.md:43` draws `Pos P ─► BIQUAD_V (350–400 Hz LPF) ─► [+0x67] ─► Vel P` and line 75 repeats the claim. A 350–400 Hz low-pass in `BIQUAD_V` does not smooth the command; it delays the velocity measurement. A Butterworth low-pass at 375 Hz costs about 27° of phase at a 120 Hz belt resonance (calculated, not measured), taken straight out of the velocity loop's margin.
+- `scripts/sim_awd_corexy.py` has no velocity filter in either path, so it is only valid with `BIQUAD_V` disabled.
+- The upstream driver already treats it as a loop filter: `_apply_motion_pid()` sets the velocity biquad to a low-pass tied to the velocity bandwidth.
+
+**Datasheet inconsistency to check on the bench:** the section 4.8.1 text says the velocity biquad is a 200 Hz low-pass "by default" at 25 kHz, while the register table (p. 120) lists every `biquad_v_*` coefficient and `biquad_v_enable` with reset value 0. Read `CONFIG_BIQUAD_V_ENABLE` and the coefficients back after a chip reset before relying on either.
+
+**Still to do (owner decision):** correct `AGENTS.md` §3.G and the handoff doc, and decide what `BIQUAD_V` should be on this machine (disabled, or a low-pass well above the velocity bandwidth).
+
+The original write-up of the dispute follows.
 
 **Location:** `AGENTS.md:74`, `docs/AWD_ARCHITECTURE_HANDOFF.md:43`, `:75`
 
@@ -355,6 +379,15 @@ If that is right, our `!` inversion means Klipper drives the pin high when it be
 ---
 
 ## 13. Torque feedforward clamp ignores the torque limit
+
+**Confirmed against the datasheet (2026-11-29).** Figure 32 (p. 58) draws every PI controller the same way: the target passes through the target input limiter first, and the offset (`X_offset`) is added at the summing node *after* that limiter, together with the subtracted actual value. Section 4.7.5 names the input limiter of the torque/flux controller as `PID_TORQUE_FLUX_LIMITS` (0x5E) and of the velocity controller as `PID_VELOCITY_LIMIT` (0x60). So:
+- `PID_TORQUE_FLUX_OFFSET` (0x65) is **not** limited by `PID_TORQUE_FLUX_LIMITS`. The current the torque controller is asked for can be the limit plus the offset. FOCI's headroom split is the right model.
+- `PID_VELOCITY_OFFSET` (0x67) is likewise added after `PID_VELOCITY_LIMIT`.
+- Only the controller's voltage output is still clipped (`PIDOUT_UQ_UD_LIMITS`).
+
+`scripts/sim_awd_corexy.py` clamps `t_filt + torque_offset` to the current limit, i.e. it models the offset as added *before* the limiter. The simulator therefore understates the worst-case current when torque feedforward is on.
+
+The suggested fix below is unchanged and still needs an owner decision on the headroom policy.
 
 **Location:** `src/tmc4671_sync.c:181-184`; `klippy/extras/tmc4671_sync.py:199-200`, `:234`, `:337-338`
 
@@ -401,7 +434,7 @@ FOCI's design assumes the chip adds the offset *after* the torque limit. `foci-f
 
 **Brake chopper.** FOCI's first bootstrap write sets `ADC_VM_LIMITS = 0xFFFFFFFF`, which effectively disables the TMC4671 BRAKE output (`foci-firmware/src/tmc_control/bootstrap.rs:112-134`). Our default (`brake_enable: False`) does the same (`klippy/extras/tmc4671.py:1676-1679`). Only `brake_enable: True` differs. Before enabling it, check whether the Ouroboros onboard brake resistor is actually switched by the TMC4671 BRAKE pin.
 
-**Writing `PID_POSITION_ACTUAL` also writes `PID_POSITION_TARGET`.** FOCI relies on this datasheet behaviour (`foci-firmware/src/tmc_control/settle.rs:41-44`). Our host writes `0x6B` only during alignment (`klippy/extras/tmc4671.py:1719`, `:2811`), where that is harmless. Any future `0x6B` write during sync would also move the leader's STEP/DIR-owned target.
+**Writing `PID_POSITION_ACTUAL` also writes `PID_POSITION_TARGET`.** FOCI relies on this datasheet behaviour (`foci-firmware/src/tmc_control/settle.rs:41-44`); the register description of 0x6B (p. 101) confirms it: a write to `PID_POSITION_ACTUAL` "writes same value into PID_POSITION_TARGET to avoid unwanted move". Our host writes `0x6B` only during alignment (`klippy/extras/tmc4671.py:1719`, `:2811`), where that is harmless. Any future `0x6B` write during sync would also move the leader's STEP/DIR-owned target.
 
 **Do not copy:**
 - FOCI rewrites biquad coefficients while the motor is enabled, with no stability check (`foci-firmware/src/commission_dispatch/filters.rs:145-177`). That breaks `AGENTS.md` §3.G.
@@ -471,9 +504,9 @@ FOCI's design assumes the chip adds the offset *after* the torque limit. `foci-f
 
 For findings 10–15 (added 2026-11-29):
 
-1. Finding 11 (datasheet check) before any bench work on the `BIQUAD_T` notch, and finding 13's datasheet question in the same pass.
+1. Done 2026-11-29: datasheet check for findings 11 and 13. Follow-ups: correct `AGENTS.md` §3.G and the handoff doc for `BIQUAD_V` (owner decision), and fix the simulator's offset-before-limiter model.
 2. Finding 12 (schematic check of enable polarity) before powering motors on the bench.
-3. Finding 14's chip-reset check at `SYNC_START` (host-only, no owner decision).
+3. Done 2026-11-29: finding 14's chip-reset check at `SYNC_START`.
 4. Finding 10: ask the owner whether to change the H7 clock tree or keep 4.06 MHz; either way, re-measure the ISR cost and correct the README.
 5. Ask the owner about the STATUS-pin interlock (finding 14) and the feedforward headroom policy (finding 13).
 
