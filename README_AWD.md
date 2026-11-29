@@ -128,6 +128,8 @@ Field-by-field:
 
 `SYNC_STOP_<NAME>` and `SYNC_START_<NAME>` give you dynamic G-code control to pause and resume the hardware sync — useful for complex homing maneuvers, sensorless probing, or tuning sessions.
 
+Before it touches either motor, `SYNC_START_<NAME>` reads `CHIPINFO_SI_TYPE` and `MOTOR_TYPE_N_POLE_PAIRS` back from both drivers and compares them with what the host configured. If a TMC4671 does not answer, or has reset and lost its configuration (for example after a supply brownout), the command fails with an error naming the driver and sync stays off. Re-initialize the driver (`INIT_TMC` or `FIRMWARE_RESTART`) and re-align before starting again. `SYNC_START_<NAME> CHIP_CHECK=0` skips the check for a bench or simulator with no TMC4671 attached; never use it with motors powered. The check runs only at start: a reset *during* active sync is still not detected.
+
 ## Stress Testing
 
 A simple oscillation macro suitable for stress-testing the AWD path:

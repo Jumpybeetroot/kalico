@@ -386,6 +386,8 @@ FOCI's design assumes the chip adds the offset *after* the torque limit. `foci-f
 - **STATUS interlock:** `STATUS_MASK` is set to bit 26 (`ADC_I_CLIPPED`) at boot (`ouroboros-fw/src/tmc_control/board.rs:43`). STATUS goes to EXTI2 on PE2 (channel 0) and a TIM15 input capture on PA2 (channel 1), because PA2 and PE2 cannot share EXTI line 2 (`ouroboros-fw/src/board_init.rs:196-232`). The handler stops the step timer and drops both enables within microseconds. A 1 s audit cross-checks the pin against `STATUS_FLAGS`.
 - **Chip-reset sentinel:** before every arm, FOCI reads back `MOTOR_TYPE_N_POLE_PAIRS` (expects `0x00020032`, two-phase with 50 pole pairs) and its PI-representation register, and refuses to arm on a mismatch (`foci-firmware/src/commission_dispatch/lifecycle.rs`). Its boot sequence also checks `CHIPINFO_SI_TYPE = 0x34363731`.
 
+**Status (2026-11-29):** the start-time check below is implemented as `_check_chip_identity()` in `klippy/extras/tmc4671_sync.py`, covered by the host lifecycle test. The runtime items (STATUS-pin interlock, mode-gate auto-stop) are still open, so a reset during active sync is still not detected.
+
 **Suggested fix:**
 - At `SYNC_START`, read `MOTOR_TYPE_N_POLE_PAIRS` (and `CHIPINFO_SI_TYPE`) on both drivers and refuse on mismatch. No owner decision is needed for this part.
 - Owner decision: a runtime STATUS-pin interlock during sync. The pin is already wired as `diag_pin` for homing, so the mask would have to be switched between homing and running, or use bits that homing doesn't need.
