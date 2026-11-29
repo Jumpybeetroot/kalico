@@ -34,20 +34,24 @@ import types
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
+# The AWD target motor (AGENTS.md section 1): Isik's Tech Ouroboros encoder stepper.
+DEFAULT_MOTOR_ID = "components/motors/isik-tech-ouroboros-encstp"
+
+
 def load_printdb_hardware_specs(
-    motor_id: str = "components/motors/ldo-42sth48-2504ac",
+    motor_id: str = DEFAULT_MOTOR_ID,
     belt_id: str = "components/belts/gates-2gt-9mm-ll",
 ):
     """Load motor, belt, and physics constants from PrintDB (with offline fallback)."""
     fallback = {
         "source": "builtin-fallback",
         "motor_id": motor_id,
-        "motor_name": "LDO 42STH48-2504AC",
+        "motor_name": "Isik's Tech Ouroboros Stepper (ENCSTP 1000 PPR)",
         "phase_resistance_ohm": 1.2,
-        "phase_inductance_h": 1.5e-3,
+        "phase_inductance_h": 1.6e-3,
         "n_pole_pairs": 50.0,
         "kt_nm_per_a": 0.22,
-        "rotor_inertia_kg_m2": 8.45e-6,
+        "rotor_inertia_kg_m2": 8.2e-6,
         "rated_current_a": 2.5,
         "belt_id": belt_id,
         "belt_pitch_mm": 2.0,
@@ -1289,7 +1293,7 @@ def run_fault_injection_suite(lib=None, verbose=True, hw_specs=None):
 def run_recommend_advisor(args, hw_specs=None):
     """Compute ready-to-paste printer.cfg values for the user's machine parameters."""
     if hw_specs is None:
-        hw_specs = load_printdb_hardware_specs(motor_id=getattr(args, "motor", "components/motors/ldo-42sth48-2504ac"))
+        hw_specs = load_printdb_hardware_specs(motor_id=getattr(args, "motor", DEFAULT_MOTOR_ID))
     _, bq, ts = _load_kalico_modules()
     rot_mm = float(args.pulley) * hw_specs["belt_pitch_mm"]
     aff_avg = _calc_analytical_accel_ff_ma(0.5 * (args.mass_x + args.mass_y), rot_mm, hw_specs=hw_specs)
@@ -1329,8 +1333,8 @@ def main():
     p.add_argument("--faults", action="store_true", help="Run 5 C-ISR fault-injection checks")
     p.add_argument("--recommend", action="store_true", help="Print tuned printer.cfg recommendations")
     p.add_argument("--pulley", type=int, choices=(20, 24), default=20, help="Pulley tooth count (20 or 24)")
-    p.add_argument("--motor", type=str, default="components/motors/ldo-42sth48-2504ac",
-                   help="PrintDB motor record ID (default: components/motors/ldo-42sth48-2504ac)")
+    p.add_argument("--motor", type=str, default=DEFAULT_MOTOR_ID,
+                   help=f"PrintDB motor record ID (default: {DEFAULT_MOTOR_ID})")
     p.add_argument("--speed", type=float, default=300.0, help="Test cruise speed (mm/s)")
     p.add_argument("--accel", type=float, default=50000.0, help="Test acceleration (mm/s^2)")
     p.add_argument("--mass-x", type=float, default=0.35, help="Toolhead mass on X (kg)")

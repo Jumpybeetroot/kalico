@@ -1394,9 +1394,24 @@ def test_printdb_hardware_specs_and_physics_constants():
     spec = importlib.util.spec_from_file_location("sim_awd_corexy_printdb_test", sim_path)
     sim_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sim_mod)
+    # The simulator defaults to the AWD target motor (Ouroboros encoder stepper,
+    # 1.6 mH / 82 g*cm^2 per AGENTS.md section 1), not the similar LDO 2504AC.
+    awd_motor = db.get("components/motors/isik-tech-ouroboros-encstp")
+    awd_si = awd_motor.to_si()
     hw = sim_mod.load_printdb_hardware_specs()
     assert hw["source"] == "printdb"
-    assert hw["phase_resistance_ohm"] == msi["phase_resistance_ohm"]
-    assert hw["phase_inductance_h"] == msi["phase_inductance_h"]
-    assert hw["rotor_inertia_kg_m2"] == msi["rotor_inertia_kg_m2"]
+    assert hw["motor_id"] == "components/motors/isik-tech-ouroboros-encstp"
+    assert hw["phase_resistance_ohm"] == awd_si["phase_resistance_ohm"]
+    assert hw["phase_inductance_h"] == pytest.approx(1.6e-3)
+    assert hw["rotor_inertia_kg_m2"] == pytest.approx(8.2e-6)
     assert hw["belt_pitch_mm"] == 2.0
+    # An explicit --motor still selects another record
+    hw_ldo = sim_mod.load_printdb_hardware_specs(motor_id="components/motors/ldo-42sth48-2504ac")
+    assert hw_ldo["phase_inductance_h"] == msi["phase_inductance_h"]
+    assert hw_ldo["rotor_inertia_kg_m2"] == msi["rotor_inertia_kg_m2"]
+    # The offline fallback must carry the same motor figures as the PrintDB record
+    fb = sim_mod.load_printdb_hardware_specs(motor_id="components/motors/does-not-exist")
+    assert fb["source"] == "builtin-fallback"
+    for key in ("phase_resistance_ohm", "phase_inductance_h", "n_pole_pairs",
+                "kt_nm_per_a", "rotor_inertia_kg_m2", "rated_current_a"):
+        assert fb[key] == pytest.approx(hw[key]), key
