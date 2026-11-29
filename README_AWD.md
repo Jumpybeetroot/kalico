@@ -134,7 +134,7 @@ Frozen frames: 412
 Torque Target: leader=124 LSB (158 mA) follower=120 LSB (153 mA) diff=4 LSB
 Equalizer Trim: -18 counts (-11.0 um / clamp +/-492)
 Equalizer Config: bw=2.00Hz lpf=2.50Hz freeze_v=100.0mm/s freeze_a=2000mm/s^2 zoh_lead=on
-Feedforward: vel_gain=1.00 (last=0 RPM) accel=13.1mA/(m/s^2) (last=0 LSB / 0 mA, lpf=150Hz, clamp=+/-1500mA)
+Feedforward: vel_gain=1.00 (last=0 RPM) accel=13.1mA/(m/s^2) (last=0 LSB / 0 mA, lpf=150Hz, clamp=+/-1000mA of 1500mA requested, burst headroom 1000mA)
 Rates: sync=1000 Hz trajectory=500 Hz (decim=2)
 ISR duration: last=102.0us max=112.5us / budget=1000.0us
 ```
@@ -257,6 +257,13 @@ SYNC_TUNE_AWD_A_LOOP VEL_FF=1.0 ACCEL_FF=10.0 FF_LPF_HZ=150 FF_MAX_MA=1500
 # Rollback FF to off anytime (zeros 0x67 & 0x65 on both motors):
 SYNC_TUNE_AWD_A_LOOP VEL_FF=0 ACCEL_FF=0
 ```
+
+**Torque feedforward headroom.** The TMC4671 adds the `0x65` torque offset *after* it clips the torque target to `PID_TORQUE_FLUX_LIMITS` (Datasheet Rev 2.08 Fig. 31, p. 57), so the worst-case current target is the limit plus the offset. The host therefore clamps the torque feedforward to `min(ff_max_torque_ma, motor_burst_current_ma − PID_TORQUE_FLUX_LIMITS)`, using the worse of the two drivers:
+- `motor_burst_current_ma` defaults to 3500 (the motors' 3.5 A FOC burst rating).
+- The limit comes from each driver's `run_current` and `homing_current` (whichever is larger). `SYNC_START` also re-reads the live register.
+- While sync is active, any write to `PID_TORQUE_FLUX_LIMITS`, for example `SET_TMC_CURRENT`, re-clamps the feedforward. A raise is clamped on the MCU before the new limit is written; a drop only widens the clamp after the write is read back.
+- With the default `run_current: 2.5` that leaves about 1000 mA, so `FF_MAX_MA=1500` is applied as 1000 mA. With `run_current` at or above 3.5 A the torque feedforward is switched off and `SYNC_START` says so. `DUMP_SYNC` shows the applied clamp next to the requested one.
+- The clamp covers the torque (I_q) axis and assumes no flux current. The flux target is 0 in position mode, and the ISR's `0x65` writes zero `PID_FLUX_OFFSET`, which also overrides any `flux_current` setting while torque feedforward runs.
 
 See [config/example-awd-ouroboros.cfg](config/example-awd-ouroboros.cfg) for a ready-to-adapt dual-Ouroboros AWD CoreXY template with one-click `AWD_STAGE_*` A/B testing macros, and run the 25 kHz coupled C-in-the-loop simulator before flashing hardware:
 

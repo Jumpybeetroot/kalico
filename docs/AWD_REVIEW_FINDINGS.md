@@ -415,6 +415,23 @@ FOCI's design assumes the chip adds the offset *after* the torque limit. `foci-f
 - So the worst-case torque-current target is `PID_TORQUE_FLUX_LIMITS` + |`PID_TORQUE_OFFSET`|. The same structure applies to `PID_VELOCITY_OFFSET` (0x67) and `PID_VELOCITY_LIMIT` (0x60).
 - §4.8.3 (Rev 2.08 p. 62) recommends software feedforward through 0x65/0x67, which is what we do.
 
+**Status (2026-11-29): host clamp implemented and unit-tested, not run on hardware.**
+- `klippy/extras/tmc4671_sync.py` now clamps the torque feedforward to `min(ff_max_torque_ma, motor_burst_current_ma − PID_TORQUE_FLUX_LIMITS)`. It uses the worse of leader and follower, each in its own `current_scale_ma_lsb`, through `calc_ff_torque_headroom_lsb()`.
+- `motor_burst_current_ma` is a new option, default and maximum 3500. Rounding is floored, so limit + clamp never rounds above the burst rating.
+- A limit at or above the burst rating, or a limit that cannot be determined, gives 0 headroom. The torque term is then switched off entirely (`accel_gain_q16 = 0`, so no `0xE5` writes), and `SYNC_START`, `SYNC_TUNE` and the log say why.
+- Feedforward stays off by default; the clamp only matters once `ff_accel_ma_per_m_s2` > 0.
+- The limit is taken from each driver's `run_current` and `homing_current` (the larger), and `SYNC_START` also re-reads the live `PID_TORQUE_FLUX_LIMITS` before starting TIM6.
+- While sync is active, the register wrappers catch every `PID_TORQUE_FLUX_LIMITS` write (`set_register`, `set_register_once`, and FieldProxy `_write_raw`, which covers `SET_TMC_CURRENT` and the homing current).
+  - On a raise, the reduced clamp is sent first. A status query then acts as a barrier, and the host waits 3 sync periods so the ISR has rewritten `0x65`, before the new limit goes out.
+  - On a drop, the clamp is widened only after the write is read back.
+- Consequence for the example config: with `run_current: 2.5` the applied clamp is about 1000 mA (786 LSB), not the requested 1500 mA. At `run_current` ≥ 3.5 A, torque feedforward is off. To use more feedforward, lower `run_current`.
+- Tests: `test/test_tmc4671_sync_safety.py` covers the headroom math (including a limit equal to, just above and far above the burst rating, which all give 0), a sweep showing limit + clamp ≤ burst, config-time and `SYNC_START` clamps, `SYNC_TUNE FF_MAX_MA` above the headroom, and the ordering of runtime limit raises and drops.
+- Not covered:
+  - The flux axis. The clamp assumes zero flux current. The ISR's `0x65` writes also zero `PID_FLUX_OFFSET`, which overrides any `flux_current` setting while torque feedforward runs; that is a separate, pre-existing issue.
+  - The simulator still clips torque after adding the offset (see finding 11 status).
+  - The MCU-side 2750 LSB ceiling in `src/tmc4671_sync.c` is unchanged.
+- Bench check still to do: low `PID_TORQUE_FLUX_LIMITS`, held rotor, large `ACCEL_FF`; read `PID_TORQUE_ACTUAL` and confirm it never exceeds limit + applied clamp.
+
 ---
 
 ## 14. No runtime hardware fault path or chip-reset check during sync
