@@ -10,6 +10,9 @@ SYNC_MODES = {
     "position_equalizer": SYNC_MODE_POSITION_EQUALIZER,
 }
 TMC4671_COUNTS_PER_REV = 65536
+TMC4671_CHIP_ID = 0x34363731  # CHIPINFO_SI_TYPE, ASCII "4671"
+# MOTOR_TYPE_N_POLE_PAIRS (0x1B): N_POLE_PAIRS [15:0], MOTOR_TYPE [23:16]
+TMC4671_MOTOR_CONFIG_MASK = 0x00FFFFFF
 
 
 def wrap_signed_32(val):
@@ -1066,6 +1069,47 @@ class TMC4671Sync:
         self._stop_sync_internal(wait_for_moves=True)
         gcmd.respond_info(f"TMC4671 Sync '{self.name}' stopped.")
 
+    def _check_chip_identity(self, gcmd):
+        """Refuse to start sync on a TMC4671 that is absent or has reset.
+
+        A TMC4671 that resets (for example on a supply brownout) loses every
+        register the host configured. CHIPINFO_SI_TYPE shows whether the chip
+        answers at all; MOTOR_TYPE_N_POLE_PAIRS is the sentinel that shows
+        whether it still holds the configuration written at init. Must be
+        called before the follower trapq is unlinked or the follower is armed,
+        so a refusal leaves nothing to roll back.
+        """
+        for role, name, driver in (
+            ("Leader", self.leader_name, self.leader),
+            ("Follower", self.follower_name, self.follower),
+        ):
+            mcu_tmc = driver.mcu_tmc
+            chip_id = mcu_tmc.get_register("CHIPINFO_SI_TYPE")
+            if chip_id != TMC4671_CHIP_ID:
+                raise gcmd.error(
+                    f"TMC4671 Sync '{self.name}' not started: {role} "
+                    f"'{name}' returned CHIPINFO_SI_TYPE 0x{chip_id:08x} "
+                    f"(expected 0x{TMC4671_CHIP_ID:08x}). The driver is "
+                    f"unpowered, held in reset, or SPI is not working.")
+            expected = mcu_tmc.get_fields().registers.get(
+                "MOTOR_TYPE_N_POLE_PAIRS")
+            if expected is None:
+                raise gcmd.error(
+                    f"TMC4671 Sync '{self.name}' not started: {role} "
+                    f"'{name}' has no configured MOTOR_TYPE_N_POLE_PAIRS "
+                    f"value to check the chip against.")
+            actual = mcu_tmc.get_register("MOTOR_TYPE_N_POLE_PAIRS")
+            if ((actual ^ expected) & TMC4671_MOTOR_CONFIG_MASK) != 0:
+                raise gcmd.error(
+                    f"TMC4671 Sync '{self.name}' not started: {role} "
+                    f"'{name}' reads MOTOR_TYPE_N_POLE_PAIRS "
+                    f"0x{actual & TMC4671_MOTOR_CONFIG_MASK:06x}, but the "
+                    f"host configured "
+                    f"0x{expected & TMC4671_MOTOR_CONFIG_MASK:06x}. The chip "
+                    f"has probably reset and lost its configuration; "
+                    f"re-initialize it (INIT_TMC or FIRMWARE_RESTART) and "
+                    f"re-align before starting sync.")
+
     def cmd_SYNC_START(self, gcmd):
         if not hasattr(self, 'cmd_sync_start'):
             gcmd.respond_info("TMC4671 Sync not fully initialized yet.")
@@ -1079,6 +1123,16 @@ class TMC4671Sync:
         toolhead = self.printer.lookup_object('toolhead', None)
         if toolhead is not None:
             toolhead.wait_moves()
+
+        # Chip-reset sentinel: both drivers must answer and still hold their
+        # configuration. CHIP_CHECK=0 skips this for a bench or simulator with
+        # no TMC4671 attached; never use it with motors powered.
+        if gcmd.get_int("CHIP_CHECK", 1, minval=0, maxval=1):
+            self._check_chip_identity(gcmd)
+        else:
+            gcmd.respond_info(
+                f"TMC4671 Sync '{self.name}': CHIP_CHECK=0, skipping the "
+                f"chip identity and reset check.")
 
         follower_unlinked = False
         sync_started = False
@@ -1154,7 +1208,7 @@ class TMC4671Sync:
 
     def cmd_SPI_TEST(self, gcmd):
         count = gcmd.get_int("COUNT", 1000, minval=1, maxval=100000)
-        expected = 0x34363731  # CHIPINFO_SI_TYPE constant
+        expected = TMC4671_CHIP_ID
 
         leader_errors = 0
         follower_errors = 0
