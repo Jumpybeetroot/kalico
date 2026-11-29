@@ -517,9 +517,11 @@ void run_sim_1d(
             double v_cmd = (double)perr * kp_pos_rpm_per_cnt + (double)vtmc[m].vel_offset;
             double t_raw = (v_cmd - v_rpm[m]) * kp_vel_lsb_per_rpm;
             double t_filt = run_biquad_q29(&vtmc[m], t_raw, bq_a1, bq_a2, bq_b0, bq_b1, bq_b2);
+            // TMC4671 datasheet Fig. 32: PID_TORQUE_FLUX_LIMITS clips the torque
+            // target only; PID_TORQUE_FLUX_OFFSET (0x65) is added after the limiter.
+            if (t_filt > i_max_lsb) t_filt = i_max_lsb;
+            else if (t_filt < -i_max_lsb) t_filt = -i_max_lsb;
             double t_cmd = t_filt + (double)vtmc[m].torque_offset;
-            if (t_cmd > i_max_lsb) t_cmd = i_max_lsb;
-            else if (t_cmd < -i_max_lsb) t_cmd = -i_max_lsb;
             vtmc[m].torque_target = (int16_t)llround(t_cmd);
 
             // Enforce 48 V DQ bus limit on actual stator current
@@ -817,9 +819,11 @@ void run_sim_2d_corexy(
             double v_cmd = (double)perr * kp_pos_rpm_per_cnt + (double)vtmc[m].vel_offset;
             double t_raw = (v_cmd - v_rpm) * kp_vel_lsb_per_rpm;
             double t_filt = run_biquad_q29(&vtmc[m], t_raw, bq_a1, bq_a2, bq_b0, bq_b1, bq_b2);
+            // TMC4671 datasheet Fig. 32: PID_TORQUE_FLUX_LIMITS clips the torque
+            // target only; PID_TORQUE_FLUX_OFFSET (0x65) is added after the limiter.
+            if (t_filt > i_max_lsb) t_filt = i_max_lsb;
+            else if (t_filt < -i_max_lsb) t_filt = -i_max_lsb;
             double t_cmd = t_filt + (double)vtmc[m].torque_offset;
-            if (t_cmd > i_max_lsb) t_cmd = i_max_lsb;
-            else if (t_cmd < -i_max_lsb) t_cmd = -i_max_lsb;
             vtmc[m].torque_target = (int16_t)llround(t_cmd);
 
             double vdq = 0.0;

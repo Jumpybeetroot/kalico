@@ -339,6 +339,13 @@ class TMC4671Sync:
             "ff_max_velocity_rpm", 200000, minval=0, maxval=1000000)
         self.ff_max_torque_ma = config.getfloat(
             "ff_max_torque_ma", 1500.0, minval=0.0, maxval=3500.0)
+        # The TMC4671 adds PID_TORQUE_FLUX_OFFSET (0x65) AFTER the
+        # PID_TORQUE_FLUX_LIMITS input limiter (datasheet Figure 32), so the
+        # worst-case commanded current is that limit plus the feedforward
+        # clamp. Torque feedforward is refused when the sum exceeds this
+        # ceiling (default: the 3.5 A burst rating of the target motors).
+        self.ff_current_ceiling_ma = config.getfloat(
+            "ff_current_ceiling_ma", 3500.0, above=0.0, maxval=7000.0)
         self._ff_vel_pole_ratio_cfg = config.getfloat(
             "ff_vel_pole_ratio", None, above=0.0)
         self.ff_vel_pole_ratio = (
@@ -886,6 +893,19 @@ class TMC4671Sync:
             gcmd.respond_info("TMC4671 Sync not fully initialized yet.")
             return
 
+        # Snapshot every tunable so a rejected update leaves the host state
+        # matching what the MCU is still running.
+        tunables = (
+            "equalizer_bandwidth_hz", "equalizer_max_trim_mm",
+            "equalizer_deadband_ma", "equalizer_lpf_hz",
+            "equalizer_freeze_velocity_mm_s", "equalizer_freeze_accel_mm_s2",
+            "equalizer_zoh_lead", "equalizer_gain_override",
+            "ff_velocity_gain", "ff_accel_ma_per_m_s2", "ff_accel_lpf_hz",
+            "ff_max_velocity_rpm", "ff_max_torque_ma",
+            "torque_divergence_ma", "torque_divergence_ms",
+        )
+        saved_tunables = {k: getattr(self, k) for k in tunables}
+
         preset = gcmd.get("PRESET", None)
         if preset is not None:
             preset_key = preset.strip().lower()
@@ -984,9 +1004,19 @@ class TMC4671Sync:
             self.torque_divergence_ms = div_ms
 
         try:
+            try:
+                self._recompute_equalizer_params()
+            except ValueError as e:
+                raise gcmd.error(str(e))
+            # While sync is running the new feedforward clamp takes effect
+            # immediately; SYNC_START repeats this check otherwise.
+            if self._is_sync_active:
+                self._check_ff_current_headroom(gcmd)
+        except Exception:
+            for k, v in saved_tunables.items():
+                setattr(self, k, v)
             self._recompute_equalizer_params()
-        except ValueError as e:
-            raise gcmd.error(str(e))
+            raise
 
         toolhead = self.printer.lookup_object('toolhead', None)
         if toolhead is not None:
@@ -1110,6 +1140,40 @@ class TMC4671Sync:
                     f"re-initialize it (INIT_TMC or FIRMWARE_RESTART) and "
                     f"re-align before starting sync.")
 
+    def _check_ff_current_headroom(self, gcmd):
+        """Refuse torque feedforward that could exceed the current ceiling.
+
+        The torque offset written to 0x65 bypasses PID_TORQUE_FLUX_LIMITS
+        (datasheet Figure 32: the offset joins after the target input
+        limiter), so each motor can be asked for its torque limit plus the
+        feedforward clamp. Reads the live limit from both drivers; 0x5E is a
+        direct register, so this is safe while sync is active.
+        """
+        if self.ff_accel_gain_q16 == 0 or self.ff_max_torque_lsb == 0:
+            return
+        scale = self.equalizer_current_scale_ma_lsb
+        ff_ma = self.ff_max_torque_lsb * scale
+        for role, name, driver in (
+            ("Leader", self.leader_name, self.leader),
+            ("Follower", self.follower_name, self.follower),
+        ):
+            limit_lsb = driver.mcu_tmc.get_register(
+                "PID_TORQUE_FLUX_LIMITS") & 0xFFFF
+            limit_ma = limit_lsb * scale
+            # One LSB of slack so mA -> LSB rounding cannot cause a refusal.
+            if limit_ma + ff_ma > self.ff_current_ceiling_ma + scale:
+                raise gcmd.error(
+                    f"TMC4671 Sync '{self.name}': torque feedforward "
+                    f"refused. {role} '{name}' has a torque limit of "
+                    f"{limit_ma:.0f} mA (PID_TORQUE_FLUX_LIMITS) and the "
+                    f"feedforward clamp is {ff_ma:.0f} mA. The TMC4671 adds "
+                    f"the feedforward offset after that limit, so the motor "
+                    f"could be asked for {limit_ma + ff_ma:.0f} mA, above "
+                    f"ff_current_ceiling_ma "
+                    f"({self.ff_current_ceiling_ma:.0f} mA). Lower the "
+                    f"driver's run_current or ff_max_torque_ma (FF_MAX_MA), "
+                    f"or turn torque feedforward off (ACCEL_FF=0).")
+
     def cmd_SYNC_START(self, gcmd):
         if not hasattr(self, 'cmd_sync_start'):
             gcmd.respond_info("TMC4671 Sync not fully initialized yet.")
@@ -1133,6 +1197,7 @@ class TMC4671Sync:
             gcmd.respond_info(
                 f"TMC4671 Sync '{self.name}': CHIP_CHECK=0, skipping the "
                 f"chip identity and reset check.")
+        self._check_ff_current_headroom(gcmd)
 
         follower_unlinked = False
         sync_started = False
