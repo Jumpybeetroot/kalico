@@ -40,10 +40,15 @@
           │
           ▼  (25 kHz PWM, MODE_PID_SMPL = 0, Classic Q4.12 MODE_PID_TYPE = 0)
 [Silicon: 2× TMC4671 per Loop — Both in Collocated Position Mode (MODE_MOTION = 3)]
-  Pos P (I=0) ─► BIQUAD_V (350–400 Hz LPF) ─► [+0x67] ─► Vel P (I=0) ─► BIQUAD_T (static depth-limited notch)
-                                                                                 │
-                                          [+0x65] ◄──────────────────────────────┘
-                                             └─► Torque PI (1.2–1.5 kHz BW, ±3.5 A) ─► SVPWM ─► Motor + Belt
+  Pos P (I=0) ─► clip 0x60 ─► Σ(+0x67, −v_meas) ─► Vel P (I=0) ─► BIQUAD_T (static depth-limited notch)
+                              ▲                                       │
+  v_actual ─► BIQUAD_V ───────┘                                       │
+                        ┌─────────────────────────────────────────────┘
+                        ▼
+                      clip 0x5E (±3.5 A) ─► Σ(+0x65, −I_q) ─► Torque PI (1.2–1.5 kHz BW) ─► SVPWM ─► Motor + Belt
+  (Datasheet Rev 2.08 Fig. 31 p. 57 and Fig. 35 p. 62. BIQUAD_V filters the measured velocity, so it sits in the
+   velocity-loop feedback path. The 0x67/0x65 offsets are added after the 0x60/0x5E input limits. The datasheet does
+   not show whether BIQUAD_T sits before or after the 0x5E clip.)
 ```
 
 ---
@@ -72,7 +77,7 @@
    - **However**, 1×/rev eccentricity on 20T/24T pulleys sweeps `6.25–25.0 Hz` across `300–1000 mm/s`, and `0.05 mm` anti-phase TIR produces `45.7 mA` differential torque ripple (> `40 mA` deadband), causing an `8 Hz` equalizer to chase runout at `38°–72°` lag.
    - **Required hardening:** lower default `equalizer_bandwidth_hz` to **`2.0 Hz`** (`1.5–2.5 Hz`), insert a **2–3 Hz 1st-order LPF upstream of the deadband**, and **freeze integration (hold `delta_p`, never leak to zero)** above velocity/accel thresholds (computable inside `TIM6` from `leader_target` deltas with zero extra SPI reads).
 2. **TMC4671 Q3.29 Biquad Notch (`klippy/extras/tmc4671.py` — P1):**
-   - `BIQUAD_V` filters velocity *target*, not feedback—only **`BIQUAD_T`** stabilizes the belt loop.
+   - *Corrected 2026-11-29 (`docs/AWD_REVIEW_FINDINGS.md` finding 11):* `BIQUAD_V` filters the **measured velocity** (feedback), not the velocity target (Datasheet Rev 2.08 Fig. 35 p. 62; ADI Rev 1 Fig. 36 p. 64). `BIQUAD_T` filters the torque target, as this report assumed. The belt notch still belongs in **`BIQUAD_T`**: in the forward path it removes the resonance from both the loop gain and the command path. A `BIQUAD_V` LPF adds phase lag inside the velocity loop.
    - Existing `biquad_notch()` is infinite-depth (`-89.8°` phase lag right below $f_0$, unstable when bed resonance shifts `80–160 Hz`). Replace/extend with a **static, depth-limited (`-10` to `-15 dB`), moderate-Q (`1.5–2.5`) pre-warped bilinear notch** (caps lag at `-31.3°` to `-44.3°`).
    - Add the **5-point post-quantization Q3.29 validator** (S32 bounds, integer Jury test, `r_max <= 0.999`, `P(1)` & DC error `<= 0.1%`, `|1/A|_inf <= 10,000`).
    - Call `toolhead.wait_moves()` **before** `_setup_filter()` in `cmd_SET_TMC_BIQUAD_FILTER` (silicon zero-resets biquad states on write).

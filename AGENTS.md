@@ -71,7 +71,8 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 
 ### G. TMC4671 Biquad & Feedforward Silicon Rules (Datasheet Rev. 2.08)
 - `BIQUAD_F`, `BIQUAD_T`, and `BIQUAD_V` are clocked at `f_PWM` (keep `f_PWM = 25 kHz` and `MODE_PID_SMPL = 0`, Classic `MODE_PID_TYPE = 0`).
-- **`BIQUAD_V` filters velocity command, NOT velocity measurement.** Only **`BIQUAD_T`** sits inside the closed velocity feedback loop and can stabilize the 80–160 Hz belt resonance.
+- **Biquad placement** (Datasheet Rev 2.08 Fig. 35 p. 62; ADI Rev 1 (02/24) Fig. 36 p. 64): `BIQUAD_X` filters the position target, `BIQUAD_F` the flux target, `BIQUAD_T` the torque target (the velocity-PI output in velocity and position mode), and **`BIQUAD_V` the measured (actual) velocity, not the velocity command.** Rev 2.08's text calls it the "velocity target value biquad", contradicting its own figure; ADI Rev 1 corrects the text to "velocity actual value".
+- Both `BIQUAD_T` (forward path) and `BIQUAD_V` (feedback path) sit inside the closed velocity loop, so phase lag from either counts against velocity-loop margin. Put the 80–160 Hz belt notch in **`BIQUAD_T`**: in the forward path it removes the resonance from both the loop gain and the command-to-torque path, whereas a `BIQUAD_V` notch would only remove it from the loop gain. Keep `BIQUAD_V` to a mild LPF and count its lag (a 400 Hz Q = 0.707 LPF costs about 32° at 150 Hz).
 - TMC4671 recursive coefficients `a1, a2` carry **positive** feedback signs (`y[n] = b0*x[n] + b1*x[n-1] + b2*x[n-2] + a1*y[n-1] + a2*y[n-2]`) in S32 Q3.29 (`2^29`)—negate standard DSP `a1, a2` before quantizing.
 - TMC4671 performs **zero hardware stability checks** and **zero-resets internal biquad state on every coefficient write**:
   - Never live-schedule `BIQUAD_T` mid-move; call `toolhead.wait_moves()` before modifying biquad registers.
