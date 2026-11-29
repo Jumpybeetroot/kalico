@@ -230,7 +230,10 @@ SET_INPUT_SHAPER SHAPER_TYPE_X=smooth_mzv SMOOTHER_FREQ_X=120
 
 # 6. Enable symmetric MCU software feedforward into 0x67 (vel) & 0x65 (accel)
 #    (Eliminates I=0 outer-loop following lag symmetrically on both motors; 0 = off)
-SYNC_TUNE_AWD_A_LOOP VEL_FF=1.0 ACCEL_FF=10.0 FF_LPF_HZ=150 FF_MAX_MA=1500
+#    The TMC4671 adds the 0x65 torque offset AFTER its torque limiter, so each motor can be
+#    asked for run_current + FF_MAX_MA. The command is refused if that sum exceeds
+#    ff_current_ceiling_ma (default 3500 mA): with run_current 2.5 A, FF_MAX_MA can be at most 1000.
+SYNC_TUNE_AWD_A_LOOP VEL_FF=1.0 ACCEL_FF=10.0 FF_LPF_HZ=150 FF_MAX_MA=1000
 # Rollback FF to off anytime (zeros 0x67 & 0x65 on both motors):
 SYNC_TUNE_AWD_A_LOOP VEL_FF=0 ACCEL_FF=0
 ```

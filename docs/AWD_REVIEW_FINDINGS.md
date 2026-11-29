@@ -387,7 +387,7 @@ If that is right, our `!` inversion means Klipper drives the pin high when it be
 
 `scripts/sim_awd_corexy.py` clamps `t_filt + torque_offset` to the current limit, i.e. it models the offset as added *before* the limiter. The simulator therefore understates the worst-case current when torque feedforward is on.
 
-The suggested fix below is unchanged and still needs an owner decision on the headroom policy.
+**Status (2026-11-29):** the owner chose "validate and refuse". `_check_ff_current_headroom()` in `klippy/extras/tmc4671_sync.py` reads the live `PID_TORQUE_FLUX_LIMITS` on both drivers at `SYNC_START`, and on `SYNC_TUNE` while sync is active, and refuses torque feedforward when limit + clamp exceeds the new `ff_current_ceiling_ma` option (default 3500 mA). The example config's clamp dropped from 1500 to 1000 mA, because 2.5 A + 1.5 A was over the 3.5 A burst rating. The simulator now adds the offset after the limiter. Not covered: a `run_current` raised while sync is already running with feedforward on is not re-checked until the next `SYNC_TUNE` or `SYNC_START`.
 
 **Location:** `src/tmc4671_sync.c:181-184`; `klippy/extras/tmc4671_sync.py:199-200`, `:234`, `:337-338`
 
