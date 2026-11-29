@@ -314,6 +314,8 @@ Finding 1 means current builds run at twice the configured rate, which halves th
 - Either configure PLL2 for a 32 MHz SPI kernel as FOCI does: set `SPI123SEL` to `PLL2_P` alongside `FDCANSEL` instead of overwriting `D2CCIP1R` at line 179, and make `get_pclock_frequency()` return 32 MHz for SPI1/2/3. FOCI's dividers assume a 25 MHz crystal (`CONFIG_CLOCK_REF_FREQ`); other crystals need other values.
 - Or keep 4.06 MHz and correct the README numbers, the ISR budget and the example config comment.
 
+**Owner decision (2026-11-29):** keep the SPI bus at 4.06 MHz for now and correct the docs: the README speed and ISR timing budget, and the `spi_speed` comment in the example config. Don't change the shared H7 clock code. PLL2 stays available as a later speed-up if the ISR budget gets tight.
+
 ---
 
 ## 11. Signal placement of BIQUAD_V / BIQUAD_T is disputed
@@ -331,6 +333,8 @@ Finding 1 means current builds run at twice the configured rate, which halves th
 **How to confirm:** read the controller-structure figure and the biquad section of the TMC4671 datasheet (Rev 2.08) and note which signal each `CONFIG_BIQUAD_{X,V,T,F}` block sits on.
 
 **Suggested fix:** settle this before any bench work on the `BIQUAD_T` notch. If ours is wrong, update `AGENTS.md` §3.G, the handoff doc and `scripts/sim_awd_corexy.py` together.
+
+**Owner decision (2026-11-29):** settle it from the TMC4671 Rev 2.08 datasheet (controller-structure figure and biquad section) before any bench work on the `BIQUAD_T` notch. Update `AGENTS.md` §3.G, the handoff doc and `scripts/sim_awd_corexy.py` only if our placement turns out to be wrong.
 
 ---
 
@@ -370,6 +374,8 @@ FOCI's design assumes the chip adds the offset *after* the torque limit. `foci-f
 
 **Suggested fix (owner decision):** either clamp `ff_max_torque_lsb` to (burst rating − configured torque limit) on the host, or adopt FOCI's split: reserve headroom by lowering the limit while feedforward is armed, and restore it on `SYNC_STOP`.
 
+**Owner decision (2026-11-29):** clamp the feedforward on the host to (motor burst rating − configured torque limit), so the total can't exceed the burst rating however the chip applies the offset.
+
 ---
 
 ## 14. No runtime hardware fault path or chip-reset check during sync
@@ -390,6 +396,8 @@ FOCI's design assumes the chip adds the offset *after* the torque limit. `foci-f
 - At `SYNC_START`, read `MOTOR_TYPE_N_POLE_PAIRS` (and `CHIPINFO_SI_TYPE`) on both drivers and refuse on mismatch. No owner decision is needed for this part.
 - Owner decision: a runtime STATUS-pin interlock during sync. The pin is already wired as `diag_pin` for homing, so the mask would have to be switched between homing and running, or use bits that homing doesn't need.
 - Consider counting mode-gate closures in the ISR and auto-stopping sync, with a reported reason, if the gate stays closed for N ticks while sync is active.
+
+**Owner decision (2026-11-29):** add both: the `SYNC_START` read-back of `MOTOR_TYPE_N_POLE_PAIRS` and `CHIPINFO_SI_TYPE` (refuse to arm on a mismatch), and a STATUS-pin hardware interlock during sync, with the mask switched between homing and running.
 
 ---
 
