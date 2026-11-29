@@ -6,8 +6,23 @@
 import collections
 import math
 
-SHAPER_VIBRATION_REDUCTION = 20.0
-DEFAULT_DAMPING_RATIO = 0.1
+def _load_printdb_shaper_constants():
+    """Load input-shaping physics constants from PrintDB if installed."""
+    try:
+        import printdb
+        db = printdb.open()
+        ref = db.get("references/dynamics/input-shaping-zv-mzv-ei")
+        consts = ref.data.get("constants", {})
+        v_tol = float(consts.get("ei_tolerable_vibration", 0.05))
+        damping = float(consts.get("default_damping_ratio", 0.1))
+        return 1.0 / v_tol, damping
+    except Exception:
+        return 20.0, 0.1
+
+
+SHAPER_VIBRATION_REDUCTION, DEFAULT_DAMPING_RATIO = (
+    _load_printdb_shaper_constants()
+)
 
 InputShaperCfg = collections.namedtuple(
     "InputShaperCfg", ("name", "init_func", "min_freq")

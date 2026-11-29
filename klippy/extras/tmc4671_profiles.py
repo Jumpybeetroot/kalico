@@ -200,3 +200,46 @@ BUILTIN_BOARDS = {
         'pidout_uq_ud_limits':  31440,
     },
 }
+
+
+def load_printdb_motor_profiles():
+    """Load stepper motor profiles from PrintDB when installed, returning a dict.
+
+    Gracefully returns an empty dict if ``printdb`` is not installed or no local
+    PrintDB checkout is reachable (e.g. on embedded Klipper hosts).
+    """
+    try:
+        import printdb
+        db = printdb.open()
+        records = db.search(category="motors")
+    except Exception:
+        return {}
+
+    profiles = {}
+    for rec in records:
+        try:
+            si = rec.to_si()
+            specs = rec.data.get("specs", {})
+            step_angle = specs.get("step_angle_deg")
+            holding_torque = si.get("holding_torque_nm")
+            rated_current = si.get("rated_current_a")
+            rotor_inertia = si.get("rotor_inertia_kg_m2")
+            if not (step_angle and holding_torque and rated_current and rotor_inertia):
+                continue
+            profile = {
+                'motor_type': 2,
+                'n_pole_pairs': int(round(90.0 / float(step_angle))),
+                'motor_kt': round(float(holding_torque) / float(rated_current), 6),
+                'jmotor': float(rotor_inertia),
+                'rated_current': float(rated_current),
+            }
+            slug = rec.id.rsplit('/', 1)[-1]
+            profiles[slug] = profile
+            profiles[rec.id] = profile
+        except Exception:
+            continue
+    return profiles
+
+
+for _pdb_key, _pdb_profile in load_printdb_motor_profiles().items():
+    BUILTIN_MOTORS.setdefault(_pdb_key, _pdb_profile)

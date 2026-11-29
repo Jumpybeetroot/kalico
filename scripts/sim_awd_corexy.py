@@ -34,6 +34,57 @@ import types
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
+def load_printdb_hardware_specs(
+    motor_id: str = "components/motors/ldo-42sth48-2504ac",
+    belt_id: str = "components/belts/gates-2gt-9mm-ll",
+):
+    """Load motor, belt, and physics constants from PrintDB (with offline fallback)."""
+    fallback = {
+        "source": "builtin-fallback",
+        "motor_id": motor_id,
+        "motor_name": "LDO 42STH48-2504AC",
+        "phase_resistance_ohm": 1.2,
+        "phase_inductance_h": 1.5e-3,
+        "n_pole_pairs": 50.0,
+        "kt_nm_per_a": 0.22,
+        "rotor_inertia_kg_m2": 8.45e-6,
+        "rated_current_a": 2.5,
+        "belt_id": belt_id,
+        "belt_pitch_mm": 2.0,
+        "belt_stiffness_n": 25500.0,
+        "default_damping_ratio": 0.1,
+    }
+    try:
+        import printdb
+        db = printdb.open()
+        motor = db.get(motor_id)
+        msi = motor.to_si()
+        mspecs = motor.data.get("specs", {})
+        belt = db.get(belt_id)
+        bspecs = belt.data.get("specs", {})
+        ref = db.get("references/dynamics/input-shaping-zv-mzv-ei")
+        rconsts = ref.data.get("constants", {})
+        npp = float(round(90.0 / float(mspecs["step_angle_deg"])))
+        kt = float(msi["holding_torque_nm"]) / float(msi["rated_current_a"])
+        return {
+            "source": "printdb",
+            "motor_id": motor.id,
+            "motor_name": motor.name,
+            "phase_resistance_ohm": float(msi["phase_resistance_ohm"]),
+            "phase_inductance_h": float(msi["phase_inductance_h"]),
+            "n_pole_pairs": npp,
+            "kt_nm_per_a": kt,
+            "rotor_inertia_kg_m2": float(msi["rotor_inertia_kg_m2"]),
+            "rated_current_a": float(msi["rated_current_a"]),
+            "belt_id": belt.id,
+            "belt_pitch_mm": float(bspecs.get("pitch_mm", 2.0)),
+            "belt_stiffness_n": float(bspecs.get("tensile_stiffness_n_per_strain", 25500.0)),
+            "default_damping_ratio": float(rconsts.get("default_damping_ratio", 0.1)),
+        }
+    except Exception:
+        return fallback
+
+
 def _load_kalico_modules():
     """Import shaper_defs, tmc4671_biquad, and tmc4671_sync without full Klipper."""
     extras_dir = str(REPO_ROOT / "klippy" / "extras")
@@ -243,13 +294,11 @@ static double run_biquad_q29(VirtualTMC *m, double x,
     return y;
 }
 
-// Compute 48 V DQ bus-limited current target on 50-pole-pair NEMA 17 (R=1.2 Ohm, L=1.6 mH, Kt=0.22 Nm/A)
+// Compute 48 V DQ bus-limited current target from PrintDB motor specs
 static double apply_48v_dq_bus_limit(double i_cmd_a, double omega_mech_rad_s,
-                                     double v_bus_eff, double *out_vdq) {
-    const double R = 1.2;
-    const double L = 1.6e-3;
-    const double npp = 50.0;
-    const double psi_f = 0.22 / npp; // 4.4 mV*s/rad
+                                     double v_bus_eff, double R, double L,
+                                     double npp, double kt, double *out_vdq) {
+    const double psi_f = kt / npp;
     double we = npp * omega_mech_rad_s;
     double bemf = we * psi_f;
     double vq = R * i_cmd_a + bemf;
@@ -317,6 +366,7 @@ void run_sim_1d(
     //   5 = pulley slip / belt jump (1.2 mm offset jump at t=0.40s -> <10mm follow err, trips torque-divergence guard!)
     int fault_mode,
     uint16_t div_thresh_lsb, uint16_t div_ticks,
+    double motor_r_ohm, double motor_l_h, double motor_npp, double motor_kt, double motor_j,
     SimResult1D *out)
 {
     memset(out, 0, sizeof(*out));
@@ -355,8 +405,8 @@ void run_sim_1d(
     const double r_p = (rot_dist_mm * 1e-3) / (2.0 * M_PI);
     const double counts_per_mm = 65536.0 / rot_dist_mm;
     const double ma_per_lsb = 1.272;
-    const double kt = 0.22;
-    const double j_motor = 8.2e-6;
+    const double kt = motor_kt;
+    const double j_motor = motor_j;
     const double m_head = 0.50;
     const double omega_b = 2.0 * M_PI * plant_freq_hz;
     const double k_half = 0.5 * m_head * omega_b * omega_b;
@@ -474,7 +524,9 @@ void run_sim_1d(
 
             // Enforce 48 V DQ bus limit on actual stator current
             double vdq = 0.0;
-            double i_lim_a = apply_48v_dq_bus_limit(t_cmd * ma_per_lsb * 1e-3, w_rad[m], v_bus_eff, &vdq);
+            double i_lim_a = apply_48v_dq_bus_limit(
+                t_cmd * ma_per_lsb * 1e-3, w_rad[m], v_bus_eff,
+                motor_r_ohm, motor_l_h, motor_npp, motor_kt, &vdq);
             if (vdq > out->peak_vdq_v) out->peak_vdq_v = vdq;
             double i_lim_lsb = i_lim_a / (ma_per_lsb * 1e-3);
             *i_ptr[m] += (i_lim_lsb - *i_ptr[m]) * i_alpha;
@@ -575,6 +627,7 @@ void run_sim_2d_corexy(
     int32_t bq_a1, int32_t bq_a2, int32_t bq_b0, int32_t bq_b1, int32_t bq_b2,
     double rot_dist_mm, double speed_mm_s, double accel_mm_s2,
     double m_x_kg, double m_y_kg, double fx_plant_hz, double fy_plant_hz, double zeta,
+    double motor_r_ohm, double motor_l_h, double motor_npp, double motor_kt, double motor_j,
     SimResult2D *out)
 {
     memset(out, 0, sizeof(*out));
@@ -672,8 +725,8 @@ void run_sim_2d_corexy(
     const double r_p = (rot_dist_mm * 1e-3) / (2.0 * M_PI);
     const double counts_per_mm = 65536.0 / rot_dist_mm;
     const double ma_per_lsb = 1.272;
-    const double kt = 0.22;
-    const double j_motor = 8.2e-6;
+    const double kt = motor_kt;
+    const double j_motor = motor_j;
     const double m_rot = j_motor / (r_p * r_p);
     const double v_bus_eff = 48.0 * (31440.0 / 32768.0);
 
@@ -770,7 +823,9 @@ void run_sim_2d_corexy(
             vtmc[m].torque_target = (int16_t)llround(t_cmd);
 
             double vdq = 0.0;
-            double i_lim_a = apply_48v_dq_bus_limit(t_cmd * ma_per_lsb * 1e-3, vm[m] / r_p, v_bus_eff, &vdq);
+            double i_lim_a = apply_48v_dq_bus_limit(
+                t_cmd * ma_per_lsb * 1e-3, vm[m] / r_p, v_bus_eff,
+                motor_r_ohm, motor_l_h, motor_npp, motor_kt, &vdq);
             if (vdq > out->peak_vdq_v) out->peak_vdq_v = vdq;
             im[m] += ((i_lim_a / (ma_per_lsb * 1e-3)) - im[m]) * i_alpha;
         }
@@ -888,6 +943,7 @@ void run_sim_2d_corexy(
         ctypes.c_double, ctypes.c_double, ctypes.c_double,
         ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
         ctypes.c_int, ctypes.c_uint16, ctypes.c_uint16,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
         ctypes.POINTER(SimResult1D),
     ]
     lib.run_sim_2d_corexy.argtypes = [
@@ -900,6 +956,7 @@ void run_sim_2d_corexy(
         ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint16, ctypes.c_int32, ctypes.c_uint16,
         ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
         ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
         ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
         ctypes.POINTER(SimResult2D),
     ]
@@ -941,14 +998,20 @@ class SimResult2D(ctypes.Structure):
     ]
 
 
-def _calc_analytical_accel_ff_ma(m_head_kg, rot_dist_mm, j_motor=8.2e-6, kt=0.22):
+def _calc_analytical_accel_ff_ma(m_head_kg, rot_dist_mm, hw_specs=None):
+    if hw_specs is None:
+        hw_specs = load_printdb_hardware_specs()
+    j_motor = hw_specs["rotor_inertia_kg_m2"]
+    kt = hw_specs["kt_nm_per_a"]
     r_p = (rot_dist_mm * 1e-3) / (2.0 * math.pi)
     m_rot = j_motor / (r_p * r_p)
     m_eff_per_motor = m_rot + 0.5 * m_head_kg
     return (m_eff_per_motor * r_p / kt) * 1000.0  # mA per (m/s^2)
 
 
-def run_suite_1d(lib, sd, bq, ts, rot_dist_mm=40.0, speed=300.0, accel=50000.0):
+def run_suite_1d(lib, sd, bq, ts, rot_dist_mm=40.0, speed=300.0, accel=50000.0, hw_specs=None):
+    if hw_specs is None:
+        hw_specs = load_printdb_hardware_specs()
     f_tuned, zeta = 120.0, 0.05
     fs_pwm = 25000.0
     lpf_q29 = bq.biquad_tmc(*bq.biquad_lpf(fs_pwm, 1200.0, 0.707))
@@ -964,7 +1027,7 @@ def run_suite_1d(lib, sd, bq, ts, rot_dist_mm=40.0, speed=300.0, accel=50000.0):
         rotation_distance=rot_dist_mm,
     )
     ff_off = ts.calc_feedforward_params(1000, rotation_distance=rot_dist_mm)
-    aff_opt = _calc_analytical_accel_ff_ma(0.50, rot_dist_mm)
+    aff_opt = _calc_analytical_accel_ff_ma(0.50, rot_dist_mm, hw_specs=hw_specs)
     ff_on = ts.calc_feedforward_params(
         1000, vel_gain=1.0, accel_ma_per_m_s2=aff_opt, accel_lpf_hz=150.0,
         max_torque_ma=1500.0, rotation_distance=rot_dist_mm,
@@ -998,6 +1061,8 @@ def run_suite_1d(lib, sd, bq, ts, rot_dist_mm=40.0, speed=300.0, accel=50000.0):
                 ff_p[0], ff_p[1], ff_p[2], ff_p[3], ff_p[4],
                 bq_c[0], bq_c[1], bq_c[3], bq_c[4], bq_c[5],
                 rot_dist_mm, speed, accel, f_plant, zeta, 0.12, 0.05, 0, 0, 0,
+                hw_specs["phase_resistance_ohm"], hw_specs["phase_inductance_h"],
+                hw_specs["n_pole_pairs"], hw_specs["kt_nm_per_a"], hw_specs["rotor_inertia_kg_m2"],
                 ctypes.byref(res),
             )
             assert res.shutdown_triggered == 0, f"Unexpected E-stop in {name}"
@@ -1009,7 +1074,9 @@ def run_suite_1d(lib, sd, bq, ts, rot_dist_mm=40.0, speed=300.0, accel=50000.0):
 
 
 def run_suite_2d(lib, sd, bq, ts, rot_dist_mm=40.0, speed=300.0, accel=50000.0,
-                 m_x=0.35, m_y=0.95, fx=125.0, fy=95.0):
+                 m_x=0.35, m_y=0.95, fx=125.0, fy=95.0, hw_specs=None):
+    if hw_specs is None:
+        hw_specs = load_printdb_hardware_specs()
     zeta = 0.05
     fs_pwm = 25000.0
     lpf_q29 = bq.biquad_tmc(*bq.biquad_lpf(fs_pwm, 1200.0, 0.707))
@@ -1026,7 +1093,7 @@ def run_suite_2d(lib, sd, bq, ts, rot_dist_mm=40.0, speed=300.0, accel=50000.0,
         rotation_distance=rot_dist_mm,
     )
     ff_off = ts.calc_feedforward_params(1000, rotation_distance=rot_dist_mm)
-    aff_avg = _calc_analytical_accel_ff_ma(0.5 * (m_x + m_y), rot_dist_mm)
+    aff_avg = _calc_analytical_accel_ff_ma(0.5 * (m_x + m_y), rot_dist_mm, hw_specs=hw_specs)
     ff_on = ts.calc_feedforward_params(
         1000, vel_gain=1.0, accel_ma_per_m_s2=aff_avg, accel_lpf_hz=150.0,
         max_torque_ma=1500.0, rotation_distance=rot_dist_mm,
@@ -1059,6 +1126,8 @@ def run_suite_2d(lib, sd, bq, ts, rot_dist_mm=40.0, speed=300.0, accel=50000.0,
                 ff_p[0], ff_p[1], ff_p[2], ff_p[3], ff_p[4],
                 bq_c[0], bq_c[1], bq_c[3], bq_c[4], bq_c[5],
                 rot_dist_mm, speed, accel, m_x, m_y, fx * shift, fy * shift, zeta,
+                hw_specs["phase_resistance_ohm"], hw_specs["phase_inductance_h"],
+                hw_specs["n_pole_pairs"], hw_specs["kt_nm_per_a"], hw_specs["rotor_inertia_kg_m2"],
                 ctypes.byref(res),
             )
             assert res.shutdown_triggered == 0, f"Unexpected 2D E-stop in {name}"
@@ -1069,15 +1138,22 @@ def run_suite_2d(lib, sd, bq, ts, rot_dist_mm=40.0, speed=300.0, accel=50000.0,
             )
 
 
-def run_suite_bus_48v():
+def run_suite_bus_48v(hw_specs=None):
     """Analyze 48 V DQ bus ceiling (PIDOUT_UQ_UD_LIMITS = 31440 -> 46.06 V) for 20T vs 24T pulleys."""
+    if hw_specs is None:
+        hw_specs = load_printdb_hardware_specs()
     v_bus_eff = 48.0 * (31440.0 / 32768.0)
-    R, L, npp, kt = 1.2, 1.6e-3, 50.0, 0.22
+    R = hw_specs["phase_resistance_ohm"]
+    L = hw_specs["phase_inductance_h"]
+    npp = hw_specs["n_pole_pairs"]
+    kt = hw_specs["kt_nm_per_a"]
+    pitch_mm = hw_specs["belt_pitch_mm"]
     psi_f = kt / npp
-    print(f"\n[SUITE 3] 48 V DQ VOLTAGE SATURATION CEILING (V_eff = {v_bus_eff:.2f} V, 50pp 1.2 Ohm / 1.6 mH)")
+    print(f"\n[SUITE 3] 48 V DQ VOLTAGE SATURATION CEILING (V_eff = {v_bus_eff:.2f} V, "
+          f"{hw_specs['motor_name']} [{hw_specs['source']}]: {int(npp)}pp {R:.2f} Ohm / {L*1e3:.2f} mH)")
     print(f"{'Pulley':<12} | {'Speed':>7} | {'Curr':>5} | {'v_q(BEMF+IR)':>12} | {'v_d(w*L*i)':>10} | {'|V_dq|':>7} | {'Margin':>7} | Status")
     print("-" * 88)
-    for label, rot_mm in [("20T (40mm)", 40.0), ("24T (48mm)", 48.0)]:
+    for label, rot_mm in [(f"20T ({20*pitch_mm:.0f}mm)", 20.0 * pitch_mm), (f"24T ({24*pitch_mm:.0f}mm)", 24.0 * pitch_mm)]:
         r_p = (rot_mm * 1e-3) / (2.0 * math.pi)
         for v_mm_s, i_a in [(400, 3.5), (600, 3.5), (750, 3.5), (800, 3.5), (900, 3.5), (960, 3.5)]:
             w_e = npp * ((v_mm_s * 1e-3) / r_p)
@@ -1092,8 +1168,10 @@ def run_suite_bus_48v():
             )
 
 
-def run_fault_injection_suite(lib=None, verbose=True):
+def run_fault_injection_suite(lib=None, verbose=True, hw_specs=None):
     """Run 5 mandatory pre-hardware C-ISR safety & fault-injection checks. Returns True on all PASS."""
+    if hw_specs is None:
+        hw_specs = load_printdb_hardware_specs()
     sd, bq, ts = _load_kalico_modules()
     own_tmp = None
     if lib is None:
@@ -1111,7 +1189,7 @@ def run_fault_injection_suite(lib=None, verbose=True):
         eq_hard = ts.calc_equalizer_params(1000, bandwidth_hz=2.0)
         eq_base = ts.calc_equalizer_params(1000, bandwidth_hz=8.0)
         hard_g = ts.calc_equalizer_hardening_params(1000, lpf_hz=2.5, freeze_vel_mm_s=100.0, freeze_accel_mm_s2=2000.0)
-        aff_opt = _calc_analytical_accel_ff_ma(0.50, 40.0)
+        aff_opt = _calc_analytical_accel_ff_ma(0.50, 40.0, hw_specs=hw_specs)
         ff_on = ts.calc_feedforward_params(1000, vel_gain=1.0, accel_ma_per_m_s2=aff_opt, accel_lpf_hz=150.0, max_torque_ma=1500.0)
 
         def _call(fault_mode, eq_p=eq_hard, hg=hard_g, zoh=1, ff_p=ff_on, bq_c=notch_q29,
@@ -1124,6 +1202,8 @@ def run_fault_injection_suite(lib=None, verbose=True):
                 bq_c[0], bq_c[1], bq_c[3], bq_c[4], bq_c[5],
                 40.0, speed, 50000.0, f_tuned, zeta, 0.12, 0.05, fault_mode,
                 div_lsb, div_ticks,
+                hw_specs["phase_resistance_ohm"], hw_specs["phase_inductance_h"],
+                hw_specs["n_pole_pairs"], hw_specs["kt_nm_per_a"], hw_specs["rotor_inertia_kg_m2"],
                 ctypes.byref(res),
             )
             return res
@@ -1202,19 +1282,25 @@ def run_fault_injection_suite(lib=None, verbose=True):
             own_tmp.cleanup()
 
 
-def run_recommend_advisor(args):
+def run_recommend_advisor(args, hw_specs=None):
     """Compute ready-to-paste printer.cfg values for the user's machine parameters."""
+    if hw_specs is None:
+        hw_specs = load_printdb_hardware_specs(motor_id=getattr(args, "motor", "components/motors/ldo-42sth48-2504ac"))
     _, bq, ts = _load_kalico_modules()
-    rot_mm = 48.0 if args.pulley == 24 else 40.0
-    aff_avg = _calc_analytical_accel_ff_ma(0.5 * (args.mass_x + args.mass_y), rot_mm)
+    rot_mm = float(args.pulley) * hw_specs["belt_pitch_mm"]
+    aff_avg = _calc_analytical_accel_ff_ma(0.5 * (args.mass_x + args.mass_y), rot_mm, hw_specs=hw_specs)
     f_notch = round(0.5 * (args.freq_x + args.freq_y), 1)
     q_notch, depth_db = 1.8, -12.0
     a1, a2, _, b0, b1, b2 = bq.biquad_tmc(*bq.biquad_notch_depth(25000.0, f_notch, q_notch, depth_db))
     metrics = bq.validate_tmc_biquad_q29(a1, a2, b0, b1, b2)
 
     r_p = (rot_mm * 1e-3) / (2.0 * math.pi)
-    w_e = 50.0 * ((args.max_speed * 1e-3) / r_p)
-    vdq_35 = math.hypot(w_e * 1.6e-3 * 3.5, 1.2 * 3.5 + w_e * (0.22 / 50.0))
+    npp = hw_specs["n_pole_pairs"]
+    R = hw_specs["phase_resistance_ohm"]
+    L = hw_specs["phase_inductance_h"]
+    kt = hw_specs["kt_nm_per_a"]
+    w_e = npp * ((args.max_speed * 1e-3) / r_p)
+    vdq_35 = math.hypot(w_e * L * 3.5, R * 3.5 + w_e * (kt / npp))
     v_eff = 48.0 * (31440.0 / 32768.0)
 
     print("\n[SUITE 5] RECOMMENDED PRINTER.CFG TUNING ADVISOR")
@@ -1239,6 +1325,8 @@ def main():
     p.add_argument("--faults", action="store_true", help="Run 5 C-ISR fault-injection checks")
     p.add_argument("--recommend", action="store_true", help="Print tuned printer.cfg recommendations")
     p.add_argument("--pulley", type=int, choices=(20, 24), default=20, help="Pulley tooth count (20 or 24)")
+    p.add_argument("--motor", type=str, default="components/motors/ldo-42sth48-2504ac",
+                   help="PrintDB motor record ID (default: components/motors/ldo-42sth48-2504ac)")
     p.add_argument("--speed", type=float, default=300.0, help="Test cruise speed (mm/s)")
     p.add_argument("--accel", type=float, default=50000.0, help="Test acceleration (mm/s^2)")
     p.add_argument("--mass-x", type=float, default=0.35, help="Toolhead mass on X (kg)")
@@ -1250,8 +1338,9 @@ def main():
     p.add_argument("--max-speed", type=float, default=800.0, help="Target peak speed for 48 V check (mm/s)")
     args = p.parse_args()
 
+    hw_specs = load_printdb_hardware_specs(motor_id=args.motor)
     run_all = not (args.run_1d or args.run_2d or args.bus or args.faults or args.recommend)
-    rot_mm = 48.0 if args.pulley == 24 else 40.0
+    rot_mm = float(args.pulley) * hw_specs["belt_pitch_mm"]
     sd, bq, ts = _load_kalico_modules()
 
     needs_c = run_all or args.run_1d or args.run_2d or args.faults
@@ -1259,23 +1348,23 @@ def main():
         with tempfile.TemporaryDirectory() as tmp:
             lib = _compile_sim_library(pathlib.Path(tmp))
             if run_all or args.run_1d:
-                run_suite_1d(lib, sd, bq, ts, rot_mm, args.speed, args.accel)
+                run_suite_1d(lib, sd, bq, ts, rot_mm, args.speed, args.accel, hw_specs=hw_specs)
             if run_all or args.run_2d:
                 run_suite_2d(
                     lib, sd, bq, ts, rot_mm, args.speed, args.accel,
-                    args.mass_x, args.mass_y, args.freq_x, args.freq_y,
+                    args.mass_x, args.mass_y, args.freq_x, args.freq_y, hw_specs=hw_specs,
                 )
             if run_all or args.bus:
-                run_suite_bus_48v()
+                run_suite_bus_48v(hw_specs=hw_specs)
             if run_all or args.faults:
-                run_fault_injection_suite(lib=lib, verbose=True)
+                run_fault_injection_suite(lib=lib, verbose=True, hw_specs=hw_specs)
             if run_all or args.recommend:
-                run_recommend_advisor(args)
+                run_recommend_advisor(args, hw_specs=hw_specs)
     else:
         if args.bus:
-            run_suite_bus_48v()
+            run_suite_bus_48v(hw_specs=hw_specs)
         if args.recommend:
-            run_recommend_advisor(args)
+            run_recommend_advisor(args, hw_specs=hw_specs)
 
 
 if __name__ == "__main__":

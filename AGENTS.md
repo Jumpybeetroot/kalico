@@ -94,15 +94,18 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 Run these before committing any change to AWD sync, TMC4671, or smoothers:
 
 ```bash
-# 1. Host unit + C-compiled ISR & chelper/integrate.c verification tests
-pytest --noconftest test/test_tmc4671_sync_config.py test/test_smooth_flatness.py -v
+# 1. Host unit + C-compiled ISR & chelper/integrate.c verification tests (via .venv with PrintDB installed)
+.venv/bin/pytest --noconftest test/test_tmc4671_sync_config.py test/test_smooth_flatness.py test/test_awd_host_boot.py -v
 
 # 2. Python syntax & whitespace sanity
-python3 -m py_compile klippy/extras/tmc4671_sync.py klippy/extras/tmc4671.py \
-    klippy/extras/shaper_defs.py klippy/extras/extruder_smoother.py \
-    test/test_tmc4671_sync_config.py test/test_smooth_flatness.py
+.venv/bin/python -m py_compile klippy/extras/tmc4671_sync.py klippy/extras/tmc4671.py \
+    klippy/extras/tmc4671_profiles.py klippy/extras/shaper_defs.py klippy/extras/extruder_smoother.py \
+    scripts/sim_awd_corexy.py test/test_tmc4671_sync_config.py test/test_smooth_flatness.py
 git diff --check
 ```
+
+### Hardware Specs & Physics Constants (`PrintDB`)
+- `klippy/extras/tmc4671_profiles.py`, `klippy/extras/shaper_defs.py`, and `scripts/sim_awd_corexy.py` load motor/belt hardware specs and input-shaping physics constants from `printdb` (`uv pip install -e /Users/jumpybeetroot/Projects/PrintDB` in `.venv`) when available, with graceful offline fallbacks for embedded Klipper hosts.
 
 ### Commit Style
 Use conventional scoped commits matching recent history (`feat(awd): ...`, `feat(shaper): ...`, `fix(awd): ...`, `docs(awd): ...`) and keep firmware, host, and doc changes cleanly scoped.

@@ -1280,3 +1280,45 @@ def test_wire_protocol_parity_and_non_stm32h7_c99_build():
              f"-I{tmp}", str(tmp / "tmc4671_sync.c"), "-o", str(tmp / "t.o")],
             check=True,
         )
+
+
+def test_printdb_hardware_specs_and_physics_constants():
+    """Verify PrintDB provides motor specs, belt specs, and shaper constants when installed."""
+    import printdb
+
+    db = printdb.open()
+    motor = db.get("components/motors/ldo-42sth48-2504ac")
+    msi = motor.to_si()
+    extras_dir = pathlib.Path(__file__).parents[1] / "klippy" / "extras"
+
+    prof_spec = importlib.util.spec_from_file_location(
+        "tmc4671_profiles_printdb_test", extras_dir / "tmc4671_profiles.py"
+    )
+    prof = importlib.util.module_from_spec(prof_spec)
+    prof_spec.loader.exec_module(prof)
+    assert "ldo-42sth48-2504ac" in prof.BUILTIN_MOTORS
+    assert "components/motors/ldo-42sth48-2504ac" in prof.BUILTIN_MOTORS
+    entry = prof.BUILTIN_MOTORS["ldo-42sth48-2504ac"]
+    assert entry["n_pole_pairs"] == 50
+    assert entry["jmotor"] == msi["rotor_inertia_kg_m2"]
+    assert entry["rated_current"] == msi["rated_current_a"]
+
+    sd_spec = importlib.util.spec_from_file_location(
+        "shaper_defs_printdb_test", extras_dir / "shaper_defs.py"
+    )
+    sd = importlib.util.module_from_spec(sd_spec)
+    sd_spec.loader.exec_module(sd)
+    ref = db.get("references/dynamics/input-shaping-zv-mzv-ei")
+    assert sd.DEFAULT_DAMPING_RATIO == ref.data["constants"]["default_damping_ratio"]
+    assert sd.SHAPER_VIBRATION_REDUCTION == 1.0 / ref.data["constants"]["ei_tolerable_vibration"]
+
+    sim_path = pathlib.Path(__file__).parents[1] / "scripts" / "sim_awd_corexy.py"
+    spec = importlib.util.spec_from_file_location("sim_awd_corexy_printdb_test", sim_path)
+    sim_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sim_mod)
+    hw = sim_mod.load_printdb_hardware_specs()
+    assert hw["source"] == "printdb"
+    assert hw["phase_resistance_ohm"] == msi["phase_resistance_ohm"]
+    assert hw["phase_inductance_h"] == msi["phase_inductance_h"]
+    assert hw["rotor_inertia_kg_m2"] == msi["rotor_inertia_kg_m2"]
+    assert hw["belt_pitch_mm"] == 2.0
