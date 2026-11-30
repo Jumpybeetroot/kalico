@@ -409,6 +409,19 @@ typedef struct {
     int ff_table_entry_ticks; // ff_table: sync ticks between entries (1 = one entry per tick)
     int ff_table_invert;    // ff_table: the host signs its values against the drive's counts
     int ff_table_polarity;  // ff_table: 0 = firmware learns it, 1 = same sign, 2 = opposite
+    // --chain: a belt whose frequency changes along the axis, and what the host knows of it
+    int map_on;             // the true belt frequency follows the bed position
+    int map_smoother;       // the smoother's stretch term follows the host's map
+    int map_ff;             // the feedforward load model follows the host's map
+    int st_n;               // stretch kernel (shaper_defs.get_flatness_stretch_kernel)
+    double map_origin_mm;   // bed position of the simulated x = 0
+    double map_span_mm;     // bed length the frequency changes over
+    double map_f0, map_f1;  // true belt frequency at bed position 0 and at map_span (Hz)
+    double map_known_scale; // what a resonance test reads over the true belt frequency
+    double map_error;       // fractional error of the host's map
+    double map_f_ref;       // frequency the smoother kernel is tuned to (Hz)
+    double st_t_sm;
+    double st_a[12];
 } MachineCfg;
 
 typedef struct {
@@ -427,10 +440,44 @@ typedef struct {
 static const MachineCfg *g_mach_cfg = NULL;
 static MachineOut *g_mach_out = NULL;
 
+// True belt frequency at a bed position: linear in compliance (1 / f^2) between the two
+// ends, as the belt-frequency map interpolates it
+static double map_true_freq(const MachineCfg *mc, double pos_mm) {
+    double u = mc->map_span_mm > 0.0 ? pos_mm / mc->map_span_mm : 0.0;
+    if (u < 0.0) u = 0.0;
+    else if (u > 1.0) u = 1.0;
+    double c0 = 1.0 / (mc->map_f0 * mc->map_f0), c1 = 1.0 / (mc->map_f1 * mc->map_f1);
+    return 1.0 / sqrt(c0 + (c1 - c0) * u);
+}
+
+// The frequency the host's map holds for that position
+static double map_known_freq(const MachineCfg *mc, double pos_mm) {
+    return map_true_freq(mc, pos_mm) * mc->map_known_scale * (1.0 + mc->map_error);
+}
+
+static struct smoother g_stretch_sm;
+static int g_stretch_on = 0;
+
 void sim_set_machine(const MachineCfg *cfg, MachineOut *out) {
     g_mach_cfg = (cfg && out) ? cfg : NULL;
     g_mach_out = (cfg && out) ? out : NULL;
 }
+
+// Smoothed motor command of the 1D suites. With a stretch map (--chain) the belt-stretch
+// term follows the host's map, as klippy/chelper/kin_shaper.c does it: the smoother plus
+// gain(position) times the stretch kernel, gain = (f_ref / f_local)^2 - 1.
+static double eval_cmd_x(const struct smoother *sm, const struct move *moves, double t) {
+    double x = eval_smoothed_axis(sm, moves, 8, 'x', t);
+    if (g_stretch_on) {
+        const MachineCfg *mc = g_mach_cfg;
+        double f = map_known_freq(mc, mc->map_origin_mm + x);
+        double gain = (mc->map_f_ref / f) * (mc->map_f_ref / f) - 1.0;
+        if (gain)
+            x += gain * eval_smoothed_axis(&g_stretch_sm, moves, 8, 'x', t);
+    }
+    return x;
+}
+
 
 static int solve_small(double *G, double *b, int n) {
     for (int i = 0; i < n; i++) {
@@ -617,6 +664,17 @@ void run_sim_1d(
         return;
     }
 
+    // --chain: the stretch kernel shares the smoother's window and time offset
+    g_stretch_on = 0;
+    if (g_mach_cfg && g_mach_cfg->map_on && g_mach_cfg->map_smoother && g_mach_cfg->st_n) {
+        if (init_smoother_raw(g_mach_cfg->st_n, g_mach_cfg->st_a, g_mach_cfg->st_t_sm,
+                              sm.t_offs, &g_stretch_sm) != 0) {
+            out->shutdown_triggered = -1;
+            return;
+        }
+        g_stretch_on = 1;
+    }
+
     struct move moves[8];
     memset(moves, 0, sizeof(moves));
     double a = accel_mm_s2, v = speed_mm_s, t_acc = v / a;
@@ -771,7 +829,7 @@ void run_sim_1d(
         sim_current_step = step;
         sim_clock = tb_clock_base + (uint32_t)step * TB_CLOCK_PER_STEP;
         double t_now = step * dt;
-        double cmd_mm = eval_smoothed_axis(&sm, moves, 8, 'x', t_now);
+        double cmd_mm = eval_cmd_x(&sm, moves, t_now);
         int32_t rel_cmd_cnt = (int32_t)llround(cmd_mm * counts_per_mm);
         uint32_t cmd_cnt_u = base_cnt_u + (uint32_t)rel_cmd_cnt;
 
@@ -845,12 +903,13 @@ void run_sim_1d(
         if (ff_table) {
             // "Host": exact two-mass feedforward for the time TB_LEAD_STEPS ahead
             double tg = t_now + TB_LEAD_STEPS * dt;
-            double xg = eval_smoothed_axis(&sm, moves, 8, 'x', tg) * 1e-3;
+            double xg = eval_cmd_x(&sm, moves, tg) * 1e-3;
             if (step == 0) { tb_prev_x = xg; tb_xh = xg; }
             double vg = (xg - tb_prev_x) / dt;
             double ag = (vg - tb_prev_v) / dt;
             tb_prev_x = xg; tb_prev_v = vg;
-            double wm = 2.0 * M_PI * mc->ff_model_hz;
+            double wm = 2.0 * M_PI * ((mc->map_on && mc->map_ff)
+                ? map_known_freq(mc, mc->map_origin_mm + xg * 1e3) : mc->ff_model_hz);
             double acc_h = wm * wm * (xg - tb_xh) + 2.0 * mc->ff_model_zeta * wm * (vg - tb_vh);
             tb_vh += acc_h * dt; tb_xh += tb_vh * dt;
             int entry_div = 25 * (mc->ff_table_entry_ticks > 1 ? mc->ff_table_entry_ticks : 1);
@@ -896,8 +955,8 @@ void run_sim_1d(
             if (mc->ff_lookahead) {
                 // Planned motion at the middle of the coming hold interval, from targets up
                 // to one tick ahead
-                double xb = eval_smoothed_axis(&sm, moves, 8, 'x', t_now + 0.5 * T) * 1e-3;
-                double xe = eval_smoothed_axis(&sm, moves, 8, 'x', t_now + T) * 1e-3;
+                double xb = eval_cmd_x(&sm, moves, t_now + 0.5 * T) * 1e-3;
+                double xe = eval_cmd_x(&sm, moves, t_now + T) * 1e-3;
                 vc = (xe - xc) / T;
                 ac = (xe - 2.0 * xb + xc) / (0.25 * T * T);
                 xm_eval = xb;
@@ -913,7 +972,8 @@ void run_sim_1d(
                 ac = fx_a_lpf;
             }
             // Planned load behind the planned motor, advanced to this evaluation point
-            double wm = 2.0 * M_PI * mc->ff_model_hz;
+            double wm = 2.0 * M_PI * ((mc->map_on && mc->map_ff)
+                ? map_known_freq(mc, mc->map_origin_mm + xm_eval * 1e3) : mc->ff_model_hz);
             int n_sub = ff_div > 1 ? 4 : 1;
             double hs = T / n_sub, vm_seg = (xm_eval - fx_xm_prev) / T, acc_h = 0.0;
             if (ff_div == 1) vm_seg = vc;
@@ -1063,8 +1123,17 @@ void run_sim_1d(
         double v_belt_L = vL + (runout_m / r_p) * cos(thetaL) * vL;
         double v_belt_F = vF - (runout_m / r_p) * cos(thetaF) * vF;
 
-        double F_L = k_lead * (belt_L - xH) + c_lead * (v_belt_L - vH);
-        double F_F = k_half * (belt_F - xH) + c_half * (v_belt_F - vH);
+        double k_h = k_half, c_h = c_half, k_l = k_lead, c_l = c_lead;
+        if (mc && mc->map_on) {
+            // The belt's stiffness is what changes with the free belt length
+            double w_true = 2.0 * M_PI * map_true_freq(mc, mc->map_origin_mm + xH * 1e3);
+            k_h = 0.5 * m_head * w_true * w_true;
+            c_h = 0.5 * (2.0 * plant_zeta * w_true * m_head);
+            k_l = single ? 2.0 * k_h : k_h;
+            c_l = single ? 2.0 * c_h : c_h;
+        }
+        double F_L = k_l * (belt_L - xH) + c_l * (v_belt_L - vH);
+        double F_F = k_h * (belt_F - xH) + c_h * (v_belt_F - vH);
         if (single) F_F = 0.0;
         double F_em_L = (iL_lsb * ma_per_lsb * 1e-3) * kt / r_p;
         double F_em_F = (iF_lsb * ma_per_lsb * 1e-3) * kt / r_p;
@@ -2585,6 +2654,19 @@ class MachineCfg(ctypes.Structure):
         ("ff_table_entry_ticks", ctypes.c_int),
         ("ff_table_invert", ctypes.c_int),
         ("ff_table_polarity", ctypes.c_int),
+        ("map_on", ctypes.c_int),
+        ("map_smoother", ctypes.c_int),
+        ("map_ff", ctypes.c_int),
+        ("st_n", ctypes.c_int),
+        ("map_origin_mm", ctypes.c_double),
+        ("map_span_mm", ctypes.c_double),
+        ("map_f0", ctypes.c_double),
+        ("map_f1", ctypes.c_double),
+        ("map_known_scale", ctypes.c_double),
+        ("map_error", ctypes.c_double),
+        ("map_f_ref", ctypes.c_double),
+        ("st_t_sm", ctypes.c_double),
+        ("st_a", ctypes.c_double * 12),
     ]
 
 
@@ -2813,7 +2895,7 @@ def machine_current_limits(mach, feedforward):
 
 def run_machine_case(lib, sd, bq, ts, mach, axis, drive, feedforward, smoother_name,
                      accel, f_scale=1.0, speed=300.0, pos_bw_hz=MACHINE_POS_BW_HZ,
-                     kernel=None):
+                     kernel=None, bed=None):
     """Run one single-axis move on one machine configuration; returns a dict.
 
     ``kernel(f_tuned, zeta)`` returning ``(coeffs, t_sm)`` replaces the named
@@ -2823,6 +2905,15 @@ def run_machine_case(lib, sd, bq, ts, mach, axis, drive, feedforward, smoother_n
     feedforward at the PWM rate with no tick delay: simulator only, an upper
     bound on what the drive could be made to do) or a dict of simulator-side
     feedforward settings, see ``FF_EXACT``.
+
+    ``bed`` (the --chain suite) makes the belt frequency change along the axis:
+    a dict with ``origin`` (bed position of the start of the move, mm),
+    ``span`` (bed length, mm), ``spread`` (the frequency runs from
+    ``f * (1 + spread)`` at 0 to ``f * (1 - spread)`` at ``span``), ``error``
+    (fractional error of the host's map), ``mapped`` (the smoother's stretch
+    term and the feedforward load model follow the map) and ``window`` (the
+    smooth_flatness window the stretch kernel is built for). ``f_scale`` is
+    not used with it.
     """
     lp = machine_loop_params(mach, axis)
     m = mach["motor"]
@@ -2900,6 +2991,27 @@ def run_machine_case(lib, sd, bq, ts, mach, axis, drive, feedforward, smoother_n
         cfg.v_bus_eff = m["v_supply"] * (31440.0 / 32768.0)
     else:
         cfg.v_bus_eff = m["v_supply"] * MACHINE_STEPPER_BUS_FRACTION
+    plant_freq = lp["f_locked"] * f_scale
+    if bed is not None:
+        cfg.map_on = 1
+        cfg.map_origin_mm = float(bed["origin"])
+        cfg.map_span_mm = float(bed["span"])
+        cfg.map_f0 = lp["f_locked"] * (1.0 + bed["spread"])
+        cfg.map_f1 = lp["f_locked"] * (1.0 - bed["spread"])
+        # A resonance test reads the coupled frequency on an open-loop machine
+        cfg.map_known_scale = f_tuned / lp["f_locked"]
+        cfg.map_error = float(bed.get("error", 0.0))
+        cfg.map_f_ref = f_tuned
+        plant_freq = lp["f_locked"]
+        if bed.get("mapped"):
+            st_c, st_t = sd.get_flatness_stretch_kernel(
+                f_tuned, normalize_coeffs=False, window_alpha=bed.get("window"))
+            cfg.map_smoother = 1
+            cfg.map_ff = 1
+            cfg.st_n = len(st_c)
+            cfg.st_t_sm = st_t
+            for i, c in enumerate(st_c):
+                cfg.st_a[i] = c
     cfg.pos_bw_hz = pos_bw_hz
     cfg.step_run_a = m["run_a"]
     cfg.step_damp = 2.0 * MACHINE_STEPPER_ZETA * math.sqrt(lp["k_motor"] * lp["m_rot"])
@@ -2912,7 +3024,7 @@ def run_machine_case(lib, sd, bq, ts, mach, axis, drive, feedforward, smoother_n
             eq_p[0], eq_p[1], eq_p[2], hg[0], hg[1], hg[2], zoh,
             ff_p[0], ff_p[1], ff_p[2], ff_p[3], ff_p[4],
             bq_c[0], bq_c[1], bq_c[3], bq_c[4], bq_c[5],
-            rot, speed, accel, lp["f_locked"] * f_scale, ax["zeta"],
+            rot, speed, accel, plant_freq, ax["zeta"],
             # Pulley runout: the pair's two pulleys are modelled with opposite phase, so it
             # mostly cancels at the toolhead; on a single motor it would add a fixed
             # +/-50 um position error that has nothing to do with acceleration
@@ -3373,6 +3485,171 @@ def run_suite_feedforward(lib, sd, bq, ts, machines, corner_limit_um=100.0,
     return rows
 
 
+# ---------------------------------------------------------------------------
+# Suite 10 (--chain): the whole chain against the calibrator's recommendation
+# ---------------------------------------------------------------------------
+# SHAPER_CALIBRATE USABLE_ACCEL=1 predicts, from a kernel's moments and residual
+# vibration alone, the acceleration at which smooth_flatness with a belt-frequency
+# map rounds and rings no more than smooth_mzv does at its stock recommendation.
+# This suite checks that prediction on a belt whose frequency really changes along
+# the axis, with the mapped smoother, the map-following feedforward and the servo.
+
+CHAIN_SPREADS = (None, 0.05, 0.03, 0.02)   # belt-frequency error the map leaves; None = no map
+CHAIN_BED_SPAN_MM = 300.0
+# Where on the bed the test move starts. It runs about 110 mm out and back, so these put
+# the corner and the final stop at both ends of the frequency range and in between.
+CHAIN_ORIGINS_MM = (0.0, 95.0, 190.0, 285.0)
+# Multiples of the predicted acceleration tried
+CHAIN_FACTORS = (0.5, 0.625, 0.75, 0.875, 1.0, 1.125, 1.25)
+CHAIN_SPEED_RANGE = (300.0, 700.0)
+# The ring left after a move depends on how the two acceleration phases line up with the
+# belt period, so every figure is the worst over a few corner speeds
+CHAIN_SPEED_FACTORS = (0.85, 1.0, 1.15)
+CHAIN_TOLERANCE = (1.10, 3.0)              # "no worse than the anchor": factor, plus microns
+# (label, drive, feedforward)
+CHAIN_DRIVES = (
+    ("FOC, host feedforward table", "foc", FF_TABLE),
+    ("Open-loop steppers", "stepper", False),
+)
+
+
+def _load_calibrator():
+    """(numpy, shaper_calibrate, usable_accel, shaper_defs) from the klippy package."""
+    import numpy
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from klippy.extras import shaper_calibrate, shaper_defs, usable_accel
+    return numpy, shaper_calibrate, usable_accel, shaper_defs
+
+
+def chain_worst(cases):
+    """Worst corner error and ring of a set of runs, and whether any failed outright."""
+    return {
+        "corner_um": max(c["corner_um"] for c in cases),
+        "ring_um": max(c["ring_um"] for c in cases),
+        "failed": any(c["lost_sync"] or c["shutdown"] or c["nonfinite"]
+                      or c.get("table_fault") for c in cases),
+    }
+
+
+def chain_holds(candidate, anchor):
+    """True when the candidate is no worse than the anchor in corner error and ring."""
+    factor, slack = CHAIN_TOLERANCE
+    return (not candidate["failed"]
+            and candidate["corner_um"] <= anchor["corner_um"] * factor + slack
+            and candidate["ring_um"] <= anchor["ring_um"] * factor + slack)
+
+
+def run_suite_chain(lib, sd, bq, ts, machines, bed_spread=0.123,
+                    pos_bw_hz=MACHINE_POS_BW_HZ, max_motor_accel=None,
+                    spreads=CHAIN_SPREADS, drives=CHAIN_DRIVES, verbose=True):
+    """Simulated check of the toolhead-side recommendation; returns the rows."""
+    np, sc, ua, sdp = _load_calibrator()
+    helper = sc.ShaperCalibrate(printer=None)
+    if max_motor_accel is None:
+        max_motor_accel = ua.DEFAULT_MAX_MOTOR_ACCEL_FACTOR
+    rows = []
+    if verbose:
+        print("\n[SUITE 10] WHOLE CHAIN AGAINST THE TOOLHEAD-SIDE RECOMMENDATION")
+        print(f"  Belt frequency changes along each axis by +/-{bed_spread * 100.0:.1f}% over "
+              f"{CHAIN_BED_SPAN_MM:.0f} mm (linear in compliance).")
+        print("  Anchor: smooth_mzv tuned to the mid frequency, at its stock max_accel, no map.")
+        print("  Candidate: smooth_flatness at the window and acceleration SHAPER_CALIBRATE"
+              " USABLE_ACCEL=1 recommends")
+        print("   for a map good to the row's error. Its stretch term and the feedforward load"
+              " model follow the map,")
+        print("   which is wrong by that error in either direction. Each figure is the worst of"
+              f" {len(CHAIN_ORIGINS_MM)} bed positions")
+        print(f"   and {len(CHAIN_SPEED_FACTORS)} corner speeds.")
+        print("  'holds in sim' is the highest tried multiple of the predicted acceleration at"
+              " which the candidate's")
+        print("   corner error and ring are both within "
+              f"{(CHAIN_TOLERANCE[0] - 1.0) * 100.0:.0f}% + {CHAIN_TOLERANCE[1]:.0f} um of the"
+              " anchor's, as a multiple of the anchor.")
+        print(f"  FOC position loop {pos_bw_hz:.0f} Hz; the FOC rows use the firmware's real"
+              " feedforward table code.")
+        print("  One belt mode per axis, a linear belt, an ideal open-loop stepper. Not"
+              " hardware-verified.")
+    for mach in machines:
+        if verbose:
+            print(f"\n--- {mach['label']} ---")
+        for d_label, drive, feedforward in drives:
+            for axis in ("x", "y"):
+                lp = machine_loop_params(mach, axis)
+                zeta = mach["axes"][axis]["zeta"]
+                f_ref = lp["f_locked"] if drive == "foc" else lp["f_stepper"]
+                ref_smoother = sdp.get_mzv_smoother(f_ref, zeta)
+                a_ref = helper.find_max_accel(ref_smoother, 5.0, helper._get_smoother_smoothing)
+                if verbose:
+                    print(f"\n  {d_label}, {axis.upper()} axis: tuned {f_ref:.1f} Hz, anchor "
+                          f"smooth_mzv at {round(a_ref / 500.0) * 500.0:.0f} mm/s^2")
+                    print(f"  {'map good to':<12} | {'window':>6} | {'predicted':>16} | "
+                          f"{'anchor c/r um':>13} | {'candidate c/r um':>16} | holds in sim")
+                    print("  " + "-" * 96)
+                for spread in spreads:
+                    rec = ua.recommend(
+                        np, sc.estimate_smoother,
+                        lambda f, z, w: sdp.get_flatness_smoother(f, z, window_alpha=w),
+                        f_ref, zeta, ref_smoother, a_ref, bed_spread=bed_spread,
+                        mapped_spread=spread, max_motor_accel_factor=max_motor_accel)
+                    name = "no map" if spread is None else "+/-%.0f%%" % (spread * 100.0)
+                    best = rec["best"]
+                    row = {"machine": mach["label"], "drive": d_label, "axis": axis,
+                           "spread": spread, "reference_accel": a_ref, "best": best}
+                    if best is None:
+                        rows.append(row)
+                        if verbose:
+                            print(f"  {name:<12} | {'-':>6} | {'no gain predicted':>16} |")
+                        continue
+                    window, a_pred = best["window"], best["accel"]
+                    speed = min(max(1.3 * a_pred * window / f_ref, CHAIN_SPEED_RANGE[0]),
+                                CHAIN_SPEED_RANGE[1])
+
+                    def bed(origin, **extra):
+                        return dict({"origin": origin, "span": CHAIN_BED_SPAN_MM,
+                                     "spread": bed_spread}, **extra)
+
+                    speeds = [speed * k for k in CHAIN_SPEED_FACTORS]
+                    anchor = chain_worst([
+                        run_machine_case(lib, sd, bq, ts, mach, axis, drive, feedforward,
+                                         "smooth_mzv", a_ref, speed=v,
+                                         pos_bw_hz=pos_bw_hz, bed=bed(origin))
+                        for origin in CHAIN_ORIGINS_MM for v in speeds])
+                    kernel = stretch_comp_kernel(sd, window)
+                    errors = (0.0,) if spread is None else (spread, -spread)
+                    tried = {}
+                    for factor in CHAIN_FACTORS:
+                        tried[factor] = chain_worst([
+                            run_machine_case(
+                                lib, sd, bq, ts, mach, axis, drive, feedforward,
+                                "smooth_mzv", a_pred * factor, speed=v,
+                                pos_bw_hz=pos_bw_hz, kernel=kernel,
+                                bed=bed(origin, mapped=spread is not None, window=window,
+                                        error=err))
+                            for origin in CHAIN_ORIGINS_MM for err in errors
+                            for v in speeds])
+                    held = [f for f in CHAIN_FACTORS if chain_holds(tried[f], anchor)]
+                    sim_gain = max(held) * a_pred / a_ref if held else 0.0
+                    row.update({"window": window, "predicted_accel": a_pred,
+                                "predicted_gain": best["gain"], "speed": speed,
+                                "anchor": anchor, "candidate": tried[1.0],
+                                "tried": tried, "sim_gain": sim_gain})
+                    rows.append(row)
+                    if verbose:
+                        cand = tried[1.0]
+                        flag = " FAILED" if cand["failed"] else ""
+                        held_txt = ("below %.2fx" % (CHAIN_FACTORS[0] * best["gain"],)
+                                    if not held else
+                                    "%s%.2fx" % (">= " if max(held) == CHAIN_FACTORS[-1] else "",
+                                                 sim_gain))
+                        print(f"  {name:<12} | {window:>6.2f} | "
+                              f"{round(a_pred / 500.0) * 500.0:>8.0f} ({best['gain']:.2f}x) | "
+                              f"{anchor['corner_um']:>7.0f} / {anchor['ring_um']:>3.0f} | "
+                              f"{cand['corner_um']:>10.0f} / {cand['ring_um']:>3.0f}{flag} | "
+                              f"{held_txt}")
+    return rows
+
+
 def run_recommend_advisor(args, hw_specs=None):
     """Compute ready-to-paste printer.cfg values for the user's machine parameters."""
     if hw_specs is None:
@@ -3422,6 +3699,9 @@ def main():
                    help="Run the belt-stretch compensation study (short smoothing window, K error sweep)")
     p.add_argument("--feedforward", action="store_true",
                    help="Run the feedforward study (what stretch compensation needs from the FOC feedforward)")
+    p.add_argument("--chain", action="store_true",
+                   help="Run the whole chain (varying belt, mapped smoother and feedforward) against the "
+                        "calibrator's toolhead-side recommendation")
     p.add_argument("--ring-limit", type=float, default=STRETCH_RING_LIMIT_UM,
                    help="--stretch / --feedforward: residual ring limit that defines usable accel (um)")
     p.add_argument("--machine", action="append", default=[], metavar="LABEL=SPEC[,key=value,...]",
@@ -3455,12 +3735,13 @@ def main():
 
     hw_specs = load_printdb_hardware_specs(motor_id=args.motor)
     run_all = not (args.run_1d or args.run_2d or args.bus or args.faults or args.recommend
-                   or args.damping or args.machines or args.stretch or args.feedforward)
+                   or args.damping or args.machines or args.stretch or args.feedforward
+                   or args.chain)
     rot_mm = float(args.pulley) * hw_specs["belt_pitch_mm"]
     sd, bq, ts = _load_kalico_modules()
 
     needs_c = (run_all or args.run_1d or args.run_2d or args.faults or args.damping
-               or args.machines or args.stretch or args.feedforward)
+               or args.machines or args.stretch or args.feedforward or args.chain)
     if needs_c:
         with tempfile.TemporaryDirectory() as tmp:
             lib = _compile_sim_library(pathlib.Path(tmp))
@@ -3479,7 +3760,7 @@ def main():
                 run_recommend_advisor(args, hw_specs=hw_specs)
             if args.damping:
                 run_suite_damping(lib, sd, bq, ts, rot_mm, hw_specs=hw_specs)
-            if args.machines or args.stretch or args.feedforward:
+            if args.machines or args.stretch or args.feedforward or args.chain:
                 wanted = ([parse_machine_arg(text) for text in args.machine]
                           or list(DEFAULT_MACHINES))
                 machines = [
@@ -3501,6 +3782,9 @@ def main():
                                       corner_limit_um=args.corner_limit,
                                       ring_limit_um=args.ring_limit, speed=args.speed,
                                       pos_bw_hz=args.pos_bw)
+            if args.chain:
+                run_suite_chain(lib, sd, bq, ts, machines, bed_spread=args.freq_spread,
+                                pos_bw_hz=args.pos_bw)
     else:
         if args.bus:
             run_suite_bus_48v(hw_specs=hw_specs)

@@ -319,3 +319,118 @@ def test_firmware_table_leaves_later_runs_alone(sim, env):
     after = _case(sim, env, mach, "foc", True, 30000.0)
     for key in ("corner_um", "ring_um", "follow_um", "peak_cur_ma"):
         assert after[key] == before[key]
+
+
+# ----------------------------------------------------------------------
+# --chain: a belt whose frequency changes along the axis, mapped smoother and feedforward
+# ----------------------------------------------------------------------
+
+BED = {"span": 300.0, "spread": 0.123}
+
+
+def _bed(origin, **extra):
+    return dict(BED, origin=origin, **extra)
+
+
+@pytest.mark.parametrize("drive,feedforward", [("foc", {"table": True}), ("stepper", False)])
+def test_a_uniform_belt_through_the_map_path_changes_nothing(sim, env, drive, feedforward):
+    mach = _machine(sim, "2wd")
+    kernel = sim.stretch_comp_kernel(env["sd"], 0.65)
+    plain = _case(sim, env, mach, drive, feedforward, 30000.0, kernel=kernel)
+    flat = {"origin": 40.0, "span": 300.0, "spread": 0.0}
+    same_plant = _case(sim, env, mach, drive, feedforward, 30000.0, kernel=kernel, bed=flat)
+    mapped = _case(sim, env, mach, drive, feedforward, 30000.0, kernel=kernel,
+                   bed=dict(flat, mapped=True, window=0.65))
+    for key in ("corner_um", "ring_um", "follow_um", "peak_cur_ma"):
+        # Same frequency everywhere: the varying-plant code gives the fixed plant back...
+        assert same_plant[key] == pytest.approx(plain[key], rel=1e-9, abs=1e-9)
+        # ...and a map at the tuned frequency has a stretch gain of zero
+        assert mapped[key] == pytest.approx(plain[key], rel=1e-9, abs=1e-9)
+
+
+@pytest.mark.parametrize("drive,feedforward", [("foc", {"table": True}), ("stepper", False)])
+def test_an_exact_map_makes_the_corner_the_same_everywhere_on_the_bed(sim, env, drive,
+                                                                     feedforward):
+    mach = _machine(sim, "2wd")
+    kernel = sim.stretch_comp_kernel(env["sd"], 0.65)
+    origins = (0.0, 95.0, 190.0)
+    unmapped = [_case(sim, env, mach, drive, feedforward, 40000.0, speed=500.0,
+                      kernel=kernel, bed=_bed(o))["corner_um"] for o in origins]
+    mapped = [_case(sim, env, mach, drive, feedforward, 40000.0, speed=500.0, kernel=kernel,
+                    bed=_bed(o, mapped=True, window=0.65)) for o in origins]
+    corners = [c["corner_um"] for c in mapped]
+    # One stretch term for the whole bed is right in one place only
+    assert max(unmapped) - min(unmapped) > 8.0
+    # Following the map, the corner error no longer depends on where it is printed
+    assert max(corners) - min(corners) < 5.0
+    assert max(corners) - min(corners) < 0.4 * (max(unmapped) - min(unmapped))
+    assert all(not c["shutdown"] and not c["lost_sync"] for c in mapped)
+    if drive == "foc":
+        assert all(c["table_rejected"] == 0 and not c["table_fault"] for c in mapped)
+
+
+def test_a_wrong_map_costs_ringing_and_corner_error(sim, env):
+    mach = _machine(sim, "2wd")
+    kernel = sim.stretch_comp_kernel(env["sd"], 0.65)
+
+    def worst(error):
+        cases = [_case(sim, env, mach, "stepper", False, 50000.0, speed=500.0, kernel=kernel,
+                       bed=_bed(o, mapped=True, window=0.65, error=e))
+                 for o in (0.0, 95.0, 190.0) for e in (error, -error)]
+        return sim.chain_worst(cases)
+    exact, off5, off12 = worst(0.0), worst(0.05), worst(0.12)
+    assert exact["ring_um"] < off5["ring_um"] < off12["ring_um"]
+    assert exact["corner_um"] < off12["corner_um"]
+    assert not exact["failed"]
+
+
+def test_chain_holds_compares_both_figures():
+    import importlib.util as _ilu
+    spec = _ilu.spec_from_file_location("sim_chain_holds", SIM_PATH)
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    anchor = {"corner_um": 60.0, "ring_um": 5.0, "failed": False}
+    assert mod.chain_holds({"corner_um": 60.0, "ring_um": 5.0, "failed": False}, anchor)
+    assert mod.chain_holds({"corner_um": 68.0, "ring_um": 8.0, "failed": False}, anchor)
+    assert not mod.chain_holds({"corner_um": 75.0, "ring_um": 5.0, "failed": False}, anchor)
+    assert not mod.chain_holds({"corner_um": 40.0, "ring_um": 12.0, "failed": False}, anchor)
+    assert not mod.chain_holds({"corner_um": 10.0, "ring_um": 1.0, "failed": True}, anchor)
+    worst = mod.chain_worst([
+        {"corner_um": 5.0, "ring_um": 9.0, "lost_sync": False, "shutdown": False,
+         "nonfinite": False},
+        {"corner_um": 7.0, "ring_um": 2.0, "lost_sync": False, "shutdown": False,
+         "nonfinite": False, "table_fault": True}])
+    assert worst == {"corner_um": 7.0, "ring_um": 9.0, "failed": True}
+
+
+def test_chain_suite_runs_and_tracks_the_prediction(sim, env):
+    pytest.importorskip("numpy")
+    machines = [_machine(sim, "2wd")]
+    rows = sim.run_suite_chain(env["lib"], env["sd"], env["bq"], env["ts"], machines,
+                               spreads=(None, 0.03), verbose=False)
+    assert len(rows) == len(sim.CHAIN_DRIVES) * 2 * 2
+    for r in rows:
+        assert r["reference_accel"] > 5000.0
+        if r["best"] is None:
+            continue
+        assert r["predicted_accel"] == pytest.approx(
+            r["predicted_gain"] * r["reference_accel"])
+        assert set(r["tried"]) == set(sim.CHAIN_FACTORS)
+        assert not r["anchor"]["failed"]
+    mapped = [r for r in rows if r["spread"] == 0.03]
+    assert all(r["best"] is not None and r["predicted_gain"] > 2.0 for r in mapped)
+    # With a map the simulated chain beats the anchor on every row, by a good part of
+    # what the calibrator predicts, and never by more than was tried. (How large a part
+    # depends on the machine: this canned one holds half on its worst row, limited by a
+    # few microns of ring.)
+    for r in mapped:
+        assert 0.45 * r["predicted_gain"] <= r["sim_gain"] <= 1.25 * r["predicted_gain"] + 1e-9
+        assert r["sim_gain"] > 1.2
+        # At the predicted acceleration itself the chain is close to the anchor
+        assert r["candidate"]["corner_um"] < 2.0 * r["anchor"]["corner_um"]
+        assert r["candidate"]["ring_um"] < r["anchor"]["ring_um"] + 20.0
+    assert sum(r["sim_gain"] for r in mapped) / len(mapped) > 1.6
+    # Without a map nothing much is predicted, and nothing is lost either
+    for r in rows:
+        if r["spread"] is None and r["best"] is not None:
+            assert r["predicted_gain"] < 1.3
