@@ -293,6 +293,27 @@ def calc_ff_torque_headroom_lsb(burst_current_ma, drivers):
     return max(0, headroom)
 
 
+def calc_ff_accel_coverage_mm_s2(ff_clamp_ma, accel_ma_per_m_s2,
+                                 motor_accel_factor=1.0):
+    """Largest commanded toolhead acceleration (mm/s^2) whose inertial
+    torque feedforward still fits inside the 0x65 clamp.
+
+    The feedforward current is ``accel_ma_per_m_s2`` times the acceleration
+    of the motor, which exceeds the commanded toolhead acceleration by
+    ``motor_accel_factor``: the L1 norm of the active input smoother (the
+    belt-stretch pre-lead of an inverse-model smoother asks the motor for up
+    to 1.09-1.17x) times sqrt(2) on CoreXY, where a diagonal move puts the
+    whole acceleration on one motor pair. Above the returned value the
+    feedforward is clipped and the servo lag it removes comes back.
+
+    Returns None when torque feedforward is off.
+    """
+    if accel_ma_per_m_s2 <= 0.0 or ff_clamp_ma <= 0.0:
+        return None
+    return (1000.0 * float(ff_clamp_ma)
+            / (float(accel_ma_per_m_s2) * max(1.0, float(motor_accel_factor))))
+
+
 def describe_motor_type_n_pole_pairs(val):
     val = int(val) & MOTOR_TYPE_N_POLE_PAIRS_MASK
     return "0x%08x (MOTOR_TYPE %d, N_POLE_PAIRS %d)" % (
@@ -606,6 +627,77 @@ class TMC4671Sync:
 
     def _ff_clamp_ma(self):
         return self.ff_max_torque_lsb * self.equalizer_current_scale_ma_lsb
+
+    def _lookup_optional(self, name):
+        """lookup_object() that returns None for a missing object."""
+        try:
+            return self.printer.lookup_object(name, None)
+        except Exception:
+            return None
+
+    def _smoother_accel_factor(self):
+        """Worst motor/commanded acceleration ratio of the active smoothers."""
+        factor = 1.0
+        input_shaper = self._lookup_optional('input_shaper')
+        get_shapers = getattr(input_shaper, 'get_shapers', None)
+        if get_shapers is None:
+            return factor
+        try:
+            for shaper in get_shapers():
+                func = getattr(shaper, 'get_motor_accel_factor', None)
+                if func is not None:
+                    factor = max(factor, float(func()))
+        except Exception:
+            logging.exception("TMC4671 Sync '%s': could not read the input "
+                              "smoother acceleration factor", self.name)
+        return factor
+
+    def _kinematics_accel_factor(self):
+        """sqrt(2) on CoreXY: a diagonal move loads one motor pair alone."""
+        toolhead = self._lookup_optional('toolhead')
+        get_kin = getattr(toolhead, 'get_kinematics', None)
+        if get_kin is None:
+            return 1.0
+        try:
+            kin_module = type(get_kin()).__module__
+        except Exception:
+            return 1.0
+        return math.sqrt(2.0) if 'corexy' in kin_module else 1.0
+
+    def _ff_accel_coverage(self):
+        """(coverage_mm_s2 or None, smoother_factor, kinematics_factor)."""
+        smoother = self._smoother_accel_factor()
+        kin = self._kinematics_accel_factor()
+        accel_ff = self.ff_accel_ma_per_m_s2 if self.ff_accel_gain_q16 > 0 else 0.0
+        coverage = calc_ff_accel_coverage_mm_s2(
+            self._ff_clamp_ma(), accel_ff, smoother * kin)
+        return coverage, smoother, kin
+
+    def _ff_accel_coverage_text(self):
+        coverage, smoother, kin = self._ff_accel_coverage()
+        if coverage is None:
+            return "n/a (torque feedforward off)"
+        return (f"{coverage:.0f} mm/s^2 (smoother {smoother:.2f}x, "
+                f"kinematics {kin:.2f}x)")
+
+    def _ff_accel_coverage_msg(self):
+        """Warn when max_accel asks for more torque feedforward than the
+        clamp allows, or None."""
+        coverage, smoother, kin = self._ff_accel_coverage()
+        if coverage is None:
+            return None
+        toolhead = self._lookup_optional('toolhead')
+        max_accel = getattr(toolhead, 'max_accel', None)
+        if max_accel is None or float(max_accel) <= coverage:
+            return None
+        return (f"TMC4671 Sync '{self.name}': torque feedforward saturates "
+                f"above {coverage:.0f} mm/s^2 (clamp {self._ff_clamp_ma():.0f} "
+                f"mA at {self.ff_accel_ma_per_m_s2:.1f} mA/(m/s^2), input "
+                f"smoother motor acceleration {smoother:.2f}x, kinematics "
+                f"{kin:.2f}x), but max_accel is {float(max_accel):.0f} "
+                f"mm/s^2. Beyond that the feedforward is clipped and the "
+                f"servo following error it removes returns. Lower max_accel, "
+                f"or raise FF_MAX_MA if the burst headroom allows.")
 
     def _ff_torque_requested(self):
         """True when ACCEL_FF and FF_MAX_MA both ask for torque feedforward."""
@@ -1409,6 +1501,7 @@ class TMC4671Sync:
                            f"lpf={self.ff_accel_lpf_hz:.0f}Hz, clamp=+/-{self._ff_clamp_ma():.0f}mA "
                            f"of {self.ff_max_torque_ma:.0f}mA requested, "
                            f"burst headroom {self.ff_torque_headroom_lsb * self.equalizer_current_scale_ma_lsb:.0f}mA)\n"
+                           f"Feedforward accel coverage: {self._ff_accel_coverage_text()}\n"
                            f"Torque Guard: {'off' if self.div_thresh_lsb == 0 else f'{self.torque_divergence_ma:.0f}mA ({self.div_thresh_lsb} LSB) for {self.torque_divergence_ms:.0f}ms ({self.div_ticks} ticks)'}\n"
                            f"Rates: sync={self.sync_rate} Hz "
                            f"trajectory={traj_rate} Hz (decim={self.trajectory_decimation})\n"
@@ -1593,6 +1686,9 @@ class TMC4671Sync:
         msg = self._ff_torque_trim_msg()
         if msg is not None:
             gcmd.respond_info(msg)
+        msg = self._ff_accel_coverage_msg()
+        if msg is not None:
+            gcmd.respond_info(msg)
 
     def _stop_sync_internal(self, wait_for_moves=True):
         if wait_for_moves:
@@ -1740,6 +1836,9 @@ class TMC4671Sync:
         trim_msg = self._ff_torque_trim_msg()
         if trim_msg is not None:
             gcmd.respond_info(trim_msg)
+        coverage_msg = self._ff_accel_coverage_msg()
+        if coverage_msg is not None:
+            gcmd.respond_info(coverage_msg)
 
     def cmd_SPI_TEST(self, gcmd):
         count = gcmd.get_int("COUNT", 1000, minval=1, maxval=100000)
