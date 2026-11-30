@@ -370,7 +370,7 @@ What it shows on the two default machines (simulator only, not hardware-verified
 - **Past targets / one tick ahead.** The firmware differences the sampled position target, so its speed is half a tick old and its acceleration a full tick old before the offset is held for another tick. "One tick ahead" takes speed and acceleration at the middle of the coming tick from planned targets up to one tick ahead.
 - **One mass / two-mass.** The firmware sends `(rotor + load) × motor acceleration`. With a pre-lead kernel the motor accelerates much harder than the load, so the right torque is the rotor's own inertia torque plus the belt force of a planned load, which a two-state model at the tuned belt frequency supplies.
 - The rows between the first (the real firmware step) and the host table are a simulator-side block with the offsets rounded to the register LSBs.
-- **Host table.** A simulated host computes the two-mass feedforward ahead of time and queues it through the firmware's real table code (next section), which the sync tick interpolates at mid-tick. It lands on the "1 kHz, one tick ahead, two-mass" row: about 22 µm follow error on the 2WD stand-in against about 250 µm today.
+- **Host table.** A simulated host computes the two-mass feedforward ahead of time and queues it through the firmware's real table code (next section), which the sync tick interpolates at mid-tick. It lands on the "1 kHz, one tick ahead, two-mass" row: about 20 µm follow error on the 2WD stand-in against about 250 µm today. The simulated host is C code inside the simulator, not the Python generator; the generator is tested separately against Kalico's kinematics and smoother code.
 
 What it shows (simulator only, not hardware-verified):
 
@@ -379,20 +379,58 @@ What it shows (simulator only, not hardware-verified):
 - Read the follow-error column with the usable figures. A feedforward that lags throws the toolhead long, which cancels kernel rounding in the corner metric, so the "past targets" rows at 2-4 kHz can read higher than exact without being better.
 - Look-ahead inside the MCU would need planned targets one tick in the future, which the sync ISR does not have: it reads the position target back from the TMC4671. The host does have them, so the feedforward is computed on the host and played back by the MCU (next section).
 
-### Host-computed feedforward table (firmware side only, off by default)
+### Host-computed feedforward table (`ff_source: host_table`, off by default)
 
-`src/tmc4671_sync.c` can take the two offsets from a table the host sends instead of from its own target differences. This is the MCU half of the look-ahead, two-mass feedforward above. **Nothing sends entries yet**: the host generator is not written, no config option turns the table on, and none of it has run on a board.
+The look-ahead, two-mass feedforward above is computed on the host and played back by the MCU. **It has not run on a board, and the firmware has only been compiled for the host test builds.** Treat it as experimental and bring it up with the steps at the end of this section.
+
+```
+[tmc4671_sync awd_a_loop]
+sync_mode: position_equalizer
+ff_source: host_table                # default: internal (the feedforward built into the MCU)
+ff_velocity_gain: 1.0                # share of the planned speed sent to 0x67
+ff_max_torque_ma: 1000.0             # clamp, trimmed against burst current as before
+ff_table_rotor_ma_per_m_s2: 5.9      # rotor inertia: mA per m/s^2 of motor (belt) acceleration
+ff_table_load_x_ma_per_m_s2: 2.7     # this motor's share of the X load: mA per m/s^2 of X
+ff_table_load_y_ma_per_m_s2: 6.9     # ... and of the Y load
+ff_table_belt_freq_x: 128.0          # belt frequency the input smoother is tuned to on X (Hz)
+ff_table_belt_freq_y: 98.0
+#ff_table_damping_ratio_x: 0.05
+#ff_table_damping_ratio_y: 0.05
+#ff_table_polarity: auto             # auto | same | opposite, see below
+#ff_table_entry_ticks: 1             # sync ticks between entries (1-8)
+#ff_table_time_offset: 0.0           # seconds added to every entry time (+/- 5 ms)
+```
+
+**What the host does** (`klippy/extras/tmc4671_ff_table.py`). On every motion flush it samples the planned positions of this pair's motor and of the two primary steppers (four samples per sync tick, the same kinematics and input smoother the step generator uses). From those it makes one entry per tick:
+
+- speed offset = planned motor speed × `ff_velocity_gain`, in the `0x67` unit;
+- torque offset = `rotor` gain × planned motor acceleration + `load_x` gain × planned X load acceleration ± `load_y` gain × planned Y load acceleration, clamped to the burst-trimmed `ff_max_torque_ma`. On CoreXY the Y term is added for the `stepper_x` belt (x+y) and subtracted for the `stepper_y` belt (x−y); on a Cartesian machine a motor only gets its own axis.
+- The planned load accelerations come from a two-mass model per axis (toolhead on the belt spring at `ff_table_belt_freq_*`) driven by the planned motor-side motion. With an inverse-model smoother tuned to the same frequency the planned load does not ring.
+
+Entries are sent on their own command queue, paced so at most about 20 are queued on the MCU. Idle time is not streamed: a stream ends on one zero entry. A planned position that changes faster than three times `max_velocity` is treated as a position jump (homing or `SET_KINEMATIC_POSITION`), not motion: the stream is closed with a zero entry and picked up again behind it. If the generator ever fails it stops itself, the MCU table runs dry and zeroes the offsets, and `DUMP_SYNC` says so; it never raises into motion.
+
+**Gains.** `tmc4671_ff_table.calc_table_gains(mass_x, mass_y, motors_per_belt, rotation_distance, kt, rotor_inertia)` gives the three gains from masses. `rotor + load_x` equals the one-mass `ff_accel_ma_per_m_s2` for a pure X move, so an existing calibration of that value can be split in the ratio of rotor mass (`J / r²`) to load share.
+
+**What the MCU does** (`src/tmc4671_sync.c`).
 
 - `tmc4671_sync_queue_ff oid clock vel torque` queues one entry: the planned `0x67` and `0x65` values at MCU clock `clock`. The queue holds 31 entries. An entry that is not after the newest queued one, or that finds the queue full, is dropped and counted; it never stops the print.
-- `tmc4671_sync_config_ff_table oid enable max_gap_ticks` selects the source (0 = in-ISR differences, the default) and empties the queue.
+- `tmc4671_sync_config_ff_table oid enable max_gap_ticks polarity guard_ticks min_delta` selects the source (0 = in-ISR differences, the default), empties the queue and resets the polarity logic.
 - Each sync tick in `position_equalizer` mode interpolates linearly between the two entries around the **middle of the tick** (the offset is held for a tick, so mid-tick is the value with no average delay) and writes both motors only when the value changed. The result does not depend on the phase between the entry clocks and the tick, and entries may be up to `max_gap_ticks` (default 16, at most 64) ticks apart.
-- The existing clamps still apply to table values: `ff_max_velocity_rpm`, and the torque clamp that the host trims against burst current before every `tmc4671_sync_config_ff` send.
+- **Polarity and the sign guard.** Table values are signed along the planned direction; the drive counts in its own direction. With `ff_table_polarity: auto` the ISR compares the sign of the table speed with the sign of the target delta it measures each tick, plays nothing until four moving ticks agree, then keeps that mapping. Whatever the setting, eight consecutive moving ticks that disagree trip a guard: the offsets are zeroed and the table is ignored until the next `SYNC_START`. `DUMP_SYNC` shows `polarity=` and `GUARD TRIPPED`. `auto` costs the feedforward for the first few ticks of the first move after `SYNC_START`; set `same` or `opposite` (as `DUMP_SYNC` reported) to avoid that.
+- The existing clamps still apply to table values: `ff_max_velocity_rpm`, and the torque clamp that the host trims against burst current before every `tmc4671_sync_config_ff` send. `SYNC_START` refuses table torque feedforward when the trim leaves 0, as it does for the built-in one.
 - When the table has nothing for a tick (empty, not started, or a gap longer than `max_gap_ticks`), live offsets are written to zero once and no further SPI is used. If the offsets were non-zero at that moment it counts as an underrun. A last entry is held for one tick.
 - Offsets are also zeroed and the queue discarded when the mode gate closes (`valid_mode_ticks < 2`) and on `SYNC_STOP`; `SYNC_START` clears the queue and its counters. With the table off, nothing is queued, read or written: zero extra SPI.
-- `tmc4671_sync_ff_table_status` reports queued, applied, underrun and rejected counts; `DUMP_SYNC` prints them as `Feedforward table:` when the table is on.
+- `DUMP_SYNC` prints `Feedforward table:` with queued, applied, underrun and rejected counts, the polarity, and the number of entries the host has sent.
 - Bus cost when playing is the same four writes per tick as the built-in feedforward (39.4 µs computed), or fewer when a value repeats. The interpolation adds one 64-bit division per tick, not yet measured on a board.
 
-Still to do before this can be used: the host generator (planned motor speed and acceleration per tick, X and Y load models at the mapped belt frequency, mapped onto the A/B motors, queued in clock order), single-motor support for 2WD, and a first run on hardware to measure message rate, clock alignment and motor follow error.
+**Limits.**
+
+- CoreXY and Cartesian only; `SYNC_START` refuses anything else before it changes any state. The Leader must be a `stepper_x*` or `stepper_y*` driver.
+- One belt frequency per axis. The frequency changes across the bed (about ±12% corner to centre on an AWD CoreXY); a map by position is not implemented.
+- `[tmc4671_sync]` still needs a Leader/Follower pair, so a 2WD machine cannot use it yet.
+- About 1000 entries per second per board are sent from Python. That host load, the USB message rate and the alignment of entry clocks with the step stream are unmeasured. `ff_table_entry_ticks: 2` halves the rate.
+
+**First run on hardware, in this order:** (1) build and flash, and check `DUMP_SYNC` ISR duration with `ff_source: internal`; (2) `ff_source: host_table` with `ff_velocity_gain: 0` and all three torque gains 0: the table plays zeros, check `applied` counts up during moves and `underruns` / `rejected` stay 0; (3) `ff_velocity_gain: 1.0` at low speed and low acceleration: check `polarity=` settles and the guard does not trip, and compare motor following error with the built-in feedforward; (4) add the torque gains.
 
 ### Scoring the inverse-model smoothers (`SHAPER_CALIBRATE`)
 
