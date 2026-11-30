@@ -1856,7 +1856,9 @@ all others. `USABLE_ACCEL=1` additionally prints a toolhead-side
 acceleration recommendation: corner rounding and ringing as the toolhead
 sees them, anchored to `smooth_mzv` at its stock `max_accel` on an
 unmapped bed, with the best smoothing window for `smooth_flatness`. It
-does not change the stock results. `MAPPED_SPREAD` is the `+/-` belt
+does not change the stock results. The recommendation scores corners
+and reversals; fine detail (short segments) holds less, and nothing
+without a belt-frequency map (see README_AWD.md). `MAPPED_SPREAD` is the `+/-` belt
 frequency error a belt-frequency map leaves and `BED_SPREAD` the spread
 of an unmapped bed (defaults: taken from `[belt_frequency_map]` if
 there is one, otherwise no map and `0.123`); `MAX_MOTOR_ACCEL` is the

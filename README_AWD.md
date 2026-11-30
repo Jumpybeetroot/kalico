@@ -298,6 +298,7 @@ python3 scripts/sim_awd_corexy.py --machines                # Usable accel per m
 python3 scripts/sim_awd_corexy.py --stretch                 # Belt-stretch compensation with a shortened smoothing window, swept over belt-frequency error (not in the default run)
 python3 scripts/sim_awd_corexy.py --feedforward             # What the FOC feedforward needs for stretch compensation: tick rate, look-ahead, two-mass model (not in the default run)
 python3 scripts/sim_awd_corexy.py --chain                   # Whole chain on a belt whose frequency changes along the axis, against the toolhead-side recommendation (not in the default run)
+python3 scripts/sim_awd_corexy.py --paths                   # Fine detail: whole 2D paths (short segments, zigzag, staircase, notch, small circle) against the toolhead-side recommendation (~3 min, not in the default run)
 python3 scripts/sim_awd_corexy.py --recommend --pulley 24 --freq-x 128 --freq-y 98
 python3 scripts/analyze_awd_resonances.py --x resonances_x_*.csv --y resonances_y_*.csv
 ```
@@ -495,7 +496,7 @@ A fixed kernel sees the whole bed spread. `smooth_flatness` sees `MAPPED_SPREAD`
 
 So the map is what buys acceleration: without it the stretch-compensating kernel is no better than `smooth_mzv`, and the double-zero `smooth_flatness_zvd` scores about half the anchor because it rounds more. Apply a recommendation with `smoother_window_x` / `smoother_window_y` (below).
 
-These figures assume one belt mode per axis, a linear belt, and a drive that follows its command (see the feedforward sections). They are not measured on a machine.
+These figures assume one belt mode per axis, a linear belt, and a drive that follows its command (see the feedforward sections). They are not measured on a machine. The rule scores corners and reversals; fine detail holds less (see "Checked on fine detail" below).
 
 **Checked against the whole chain in the simulator (`--chain`).** `scripts/sim_awd_corexy.py --chain` takes the recommended window and acceleration and runs them on a belt whose frequency changes by ±12.3% along the axis, with the mapped smoother, the map-following feedforward (through the firmware's real table code on FOC) and the servo. The map is wrong by the stated error in either direction, and each figure is the worst over four bed positions and three corner speeds. "Holds" is the highest acceleration at which corner error and ring are both within 10% + 3 µm of `smooth_mzv` at its stock recommendation on the same belt.
 
@@ -506,7 +507,25 @@ These figures assume one belt mode per axis, a linear belt, and a drive that fol
 | ±3% | 2.5× | 2.16× | 1.85× | 2.55× | 2.23× |
 | ±2% | 3.0-3.1× | 2.64× | 2.27× | 2.73× | 2.34× |
 
-So on these two machines the full simulation holds about 75-100% of the predicted gain (a different test machine held only half on its worst axis, limited by a few microns of ring). At the predicted acceleration itself the corner error is typically 15-25% above the anchor's and the ring a few microns more: the prediction is for a drive that follows its command exactly, and the servo and the motor's own compliance add error that grows with acceleration. With an exact map the corner error is the same at every bed position. Read the calibrator's figure as an upper estimate and take about 0.85 of its gain. In absolute terms on Y: the 2WD stand-in goes from 16,000 to about 27,000 (±5%) or 34,500 (±3%), the AWD preset from 28,000 to about 55,000 or 71,000.
+So on these two machines the full simulation holds about 75-100% of the predicted gain (a different test machine held only half on its worst axis, limited by a few microns of ring). At the predicted acceleration itself the corner error is typically 15-25% above the anchor's and the ring a few microns more: the prediction is for a drive that follows its command exactly, and the servo and the motor's own compliance add error that grows with acceleration. With an exact map the corner error is the same at every bed position. Read the calibrator's figure as an upper estimate and take about 0.85 of its gain.
+
+**Checked on fine detail (`--paths`).** The rule and `--chain` both test corners and reversals whose acceleration phases are at least as long as the kernel. `scripts/sim_awd_corexy.py --paths` runs whole 2D paths instead: a 20 mm square (the plain corner), a 45° corner, a 2 mm square, a 1 mm zigzag, a staircase of 0.5 mm steps, a 1 mm notch in a wall, a 3 mm circle and a walk of random 0.3-2 mm segments. They are planned the way the host plans them (`square_corner_velocity` 5 mm/s, look-ahead, `minimum_cruise_ratio` 0.5), and both axes go through the kernel and the belt of the axis under test with an ideal motor. The error of a path is the larger of how far the toolhead strays from it and how far any part of it is from where the toolhead went, so a feature that is smoothed away counts. "Holds" is the highest acceleration, in steps of an eighth of the anchor's, before the error first exceeds that of `smooth_mzv` at its stock recommendation on the same path by more than 2% + 1 µm.
+
+| Y axis, map good to | Calibrator | Plain corner | Fine detail, 2WD stand-in | Fine detail, AWD preset | Worst path |
+|---|---|---|---|---|---|
+| no map | 1.03× | 1.0-1.1× | 0.88× | 0.88× | random short segments |
+| ±5% | 1.9-2.0× | 1.75-2.4× | 1.38-1.50× | 1.38-1.50× | 1 mm notch |
+| ±3% | 2.5× | 2.4× and up | 2.12× | 2.12× | notch, staircase |
+| ±2% | 3.0-3.1× | 3.0× and up | 3.00× | 2.50× | staircase, notch |
+
+The ranges cover 150, 300 and 500 mm/s; X gives the same picture (1.0×, 1.4-1.75×, 2.0-2.25×, 2.5-2.9×).
+
+- **Fine detail is the harder test.** Short segments repeat at a rate that rises with acceleration and approaches the belt frequency. A kernel that tolerates a belt-frequency error has to remove motion there in proportion to that error, so the detail is smoothed away. The plain corner holds the calibrator's figure; fine detail holds less.
+- **Without a map there is no gain.** The window the calibrator recommends for an unmapped ±12.3% bed is worse than `smooth_mzv` on fine detail at the anchor's own acceleration. The 1.15-1.3× that `--chain` shows for "no map" is a corner figure.
+- **With a map the gain survives, lower at ±5%.** About 1.4-1.5× at ±5% (the calibrator says 1.9-2.0×, `--chain` about 1.7×), 2.1× at ±3% and 2.5-3.0× at ±2%, where `--chain` is the lower of the two.
+- **A bed that varies less needs less.** With `--freq-spread 0.03` (belt frequency within ±3% over the whole bed) the unmapped recommendation holds 1.4-1.5× on fine detail and a ±2% map 1.6-1.75×.
+
+Take the smaller of the `--chain` and `--paths` figures as the expectation: no gain without a map, about 1.4-1.5× with a map good to ±5%, 1.9-2.1× at ±3%, 2.3-2.5× at ±2%. In absolute terms on Y: the 2WD stand-in goes from 16,000 to about 23,000 (±5%) or 30,000-34,000 (±3%), the AWD preset from 28,000 to about 40,000 or 59,000. `--paths` has an ideal motor and one belt mode; the drive, a second mode and a non-linear belt can only lower these.
 
 ### Belt-frequency map (`[belt_frequency_map]`)
 
