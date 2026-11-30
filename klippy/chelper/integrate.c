@@ -111,3 +111,34 @@ init_smoother(int n, const double a[], double t_sm, struct smoother* sm)
     sm->t_offs = sm->pm_diff.it1;
     return 0;
 }
+
+// Initialise a kernel as given: its area is not normalised (it may be
+// zero) and its time offset is supplied. For a term that is added to a
+// normalised kernel and has to share that kernel's window and timing.
+int
+init_smoother_raw(int n, const double a[], double t_sm, double t_offs
+                  , struct smoother* sm)
+{
+    if (n < 2 || n > ARRAY_SIZE(sm->c0) || t_sm <= 0.)
+        return -1;
+    memset(sm, 0, sizeof(*sm));
+    sm->n = n;
+    sm->hst = 0.5 * t_sm;
+    double inv_t_sm = 1. / t_sm;
+    double inv_t_sm_n = inv_t_sm;
+    int i, symm = n & 1;
+    for (i = 0; i < n; ++i) {
+        if ((i & 1) && a[i]) symm = 0;
+        double c = a[i] * inv_t_sm_n;
+        sm->c0[n-1-i] = c * coeffs[i];
+        sm->c1[n-1-i] = c * coeffs[i+1];
+        sm->c2[n-1-i] = c * coeffs[i+2];
+        inv_t_sm_n *= inv_t_sm;
+    }
+    sm->symm = symm;
+    sm->p_hst = calc_antiderivatives(sm, sm->hst);
+    sm->m_hst = calc_antiderivatives(sm, -sm->hst);
+    sm->pm_diff = diff_antiderivatives(&sm->m_hst, &sm->p_hst);
+    sm->t_offs = t_offs;
+    return 0;
+}

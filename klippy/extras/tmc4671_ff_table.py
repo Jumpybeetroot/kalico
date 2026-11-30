@@ -81,6 +81,18 @@ class PlannedLoad:
         self.defl = 0.0
         self.defl_rate = 0.0
 
+    def set_freq(self, freq_hz):
+        """Follow a belt frequency that changes with the toolhead position.
+
+        The damping ratio is kept. The state is the physical belt deflection,
+        which does not jump when the stiffness changes, so it is left alone.
+        """
+        if freq_hz <= 0.0:
+            return
+        omega = 2.0 * math.pi * freq_hz
+        self.damping *= omega / self.omega
+        self.omega = omega
+
     def accel(self):
         """Load acceleration for the present state (mm/s^2)."""
         return self.omega * self.omega * self.defl + self.damping * self.defl_rate
@@ -107,11 +119,14 @@ class FFTableGenerator:
     in LSB (it changes when the host trims it against burst current).
     ``max_speed`` (mm/s) is the fastest change of a planned position still treated
     as motion; anything faster is a position jump and restarts the generator at rest.
+    ``belt_freq(axis, x, y)`` returns the belt frequency (Hz) of axis ``"x"`` or
+    ``"y"`` at a toolhead position; when given, the load models follow it.
     """
 
     def __init__(self, tick_time, vel_per_mm_s, vel_gain, rotor_gain, load_gains,
                  load_signs, loads, ma_per_lsb, clamp_lsb, kinematics="corexy",
-                 entry_ticks=1, time_offset=0.0, max_speed=MAX_SPEED_MM_S):
+                 entry_ticks=1, time_offset=0.0, max_speed=MAX_SPEED_MM_S,
+                 belt_freq=None):
         if kinematics not in SUPPORTED_KINEMATICS:
             raise ValueError("feedforward table supports %s kinematics only"
                              % (" and ".join(SUPPORTED_KINEMATICS),))
@@ -129,6 +144,8 @@ class FFTableGenerator:
         self.clamp_lsb = clamp_lsb
         self.kinematics = kinematics
         self.time_offset = time_offset
+        # belt_freq(axis, x, y) -> Hz: the load models follow a belt-frequency map
+        self.belt_freq = belt_freq
         # Largest change of a planned position between two samples that is still motion
         self.max_step = max_speed * self.h
         self.jumps = 0
@@ -237,6 +254,9 @@ class FFTableGenerator:
                 self.last_sent_nonzero = nonzero
             # Advance the planned loads to index j with the motor-side Cartesian
             # acceleration at index j - 1
+            if self.belt_freq is not None:
+                load_x.set_freq(self.belt_freq("x", c1[0], c1[1]))
+                load_y.set_freq(self.belt_freq("y", c1[0], c1[1]))
             load_x.advance((c0[0] - 2.0 * c1[0] + c2[0]) / (h * h), h)
             load_y.advance((c0[1] - 2.0 * c1[1] + c2[1]) / (h * h), h)
             p2, p1 = p1, p0

@@ -208,6 +208,11 @@ defs_kin_shaper = """
         , int n, double a[], double t[]);
     int input_shaper_set_smoother_params(struct stepper_kinematics *sk
         , char axis, int n, double a[], double t_sm);
+    int input_shaper_set_stretch_params(struct stepper_kinematics *sk
+        , char axis, int n, double a[], double t_sm);
+    int input_shaper_set_stretch_map(struct stepper_kinematics *sk
+        , int nx, int ny, double xs[], double ys[]
+        , double gain_x[], double gain_y[]);
     int input_shaper_set_sk(struct stepper_kinematics *sk
         , struct stepper_kinematics *orig_sk);
     void input_shaper_update_sk(struct stepper_kinematics *sk);

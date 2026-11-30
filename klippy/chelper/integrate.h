@@ -15,6 +15,8 @@ struct smoother {
 struct move;
 
 int init_smoother(int n, const double a[], double t_sm, struct smoother* sm);
+int init_smoother_raw(int n, const double a[], double t_sm, double t_offs
+                      , struct smoother* sm);
 
 double integrate_move(const struct move* m, int axis, double base, double t0
                       , const smoother_antiderivatives* s);

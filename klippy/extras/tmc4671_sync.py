@@ -540,13 +540,16 @@ class TMC4671Sync:
                 raise config.error(
                     f"[tmc4671_sync {self.name}]: ff_source: host_table needs "
                     f"sync_mode: position_equalizer")
+            has_map = config.has_section("belt_frequency_map")
             for axis in ("x", "y"):
                 load = getattr(self, f"ff_table_load_{axis}_ma_per_m_s2")
-                if load > 0.0 and getattr(self, f"ff_table_belt_freq_{axis}") is None:
+                if (load > 0.0 and not has_map
+                        and getattr(self, f"ff_table_belt_freq_{axis}") is None):
                     raise config.error(
                         f"[tmc4671_sync {self.name}]: ff_table_load_{axis}_ma_per_m_s2 "
                         f"needs ff_table_belt_freq_{axis} (the belt frequency the "
-                        f"input smoother is tuned to on that axis)")
+                        f"input smoother is tuned to on that axis) or a "
+                        f"[belt_frequency_map]")
         self._ff_table_gen = None
         self._ff_table_sender = None
         self._ff_table_samplers = None
@@ -974,13 +977,23 @@ class TMC4671Sync:
             load_signs = (1.0, 1.0) if own_axis == 0 else (1.0, -1.0)
         else:
             load_signs = (1.0, 0.0) if own_axis == 0 else (0.0, 1.0)
+        # With a [belt_frequency_map] the load models follow the local frequency;
+        # the configured value (or the middle of the map) is only where they start
+        belt_map = self._lookup_optional('belt_frequency_map')
+        start = {}
+        for axis in ("x", "y"):
+            freq = getattr(self, f"ff_table_belt_freq_{axis}")
+            if freq is None and belt_map is not None:
+                freq = belt_map.get_mid_freq(axis)
+            # A load gain of 0 makes the frequency irrelevant; 100 Hz is a placeholder
+            start[axis] = freq or 100.0
         return {
             "toolhead": toolhead, "kinematics": kin_module,
             "own": own, "a": steppers["stepper_x"], "b": steppers["stepper_y"],
             "load_signs": load_signs,
-            # A load gain of 0 makes the frequency irrelevant; 100 Hz is a placeholder
-            "belt": ((self.ff_table_belt_freq_x or 100.0, self.ff_table_damping_ratio_x),
-                     (self.ff_table_belt_freq_y or 100.0, self.ff_table_damping_ratio_y)),
+            "belt": ((start["x"], self.ff_table_damping_ratio_x),
+                     (start["y"], self.ff_table_damping_ratio_y)),
+            "belt_freq": belt_map.get_freq if belt_map is not None else None,
         }
 
     def _make_ff_table_samplers(self, setup):
@@ -1031,7 +1044,8 @@ class TMC4671Sync:
             lambda: self.ff_max_torque_lsb, kinematics=setup["kinematics"],
             entry_ticks=self.ff_table_entry_ticks,
             time_offset=self.ff_table_time_offset,
-            max_speed=self._ff_table_max_speed(setup["toolhead"], mod))
+            max_speed=self._ff_table_max_speed(setup["toolhead"], mod),
+            belt_freq=setup["belt_freq"])
         max_gap_ticks = clamp_ff_table_max_gap_ticks(
             max(FF_TABLE_DEFAULT_MAX_GAP_TICKS, 4 * self.ff_table_entry_ticks))
         sender = mod.FFTableSender(

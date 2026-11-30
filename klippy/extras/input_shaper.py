@@ -300,11 +300,19 @@ class TypedInputSmootherParams:
         self.smoother_type = smoother_type
         self.smoother_freq = 0.0
         self.damping_ratio = shaper_defs.DEFAULT_DAMPING_RATIO
+        # Smoothing window of smooth_flatness in belt periods; None = default
+        self.smoother_window = None
         if config is not None:
             if smoother_type not in self.smoothers:
                 raise config.error(
                     "Unsupported shaper type: %s" % (smoother_type,)
                 )
+            self.smoother_window = config.getfloat(
+                "smoother_window_" + axis,
+                None,
+                minval=shaper_defs.FLATNESS_WINDOW_ALPHA_MIN,
+                maxval=shaper_defs.FLATNESS_WINDOW_ALPHA_MAX,
+            )
             # Accept shaper_freq_* as an alias: SHAPER_CALIBRATE and other
             # tools store smoother recommendations under that name
             shaper_freq = config.getfloat(
@@ -339,25 +347,59 @@ class TypedInputSmootherParams:
         self.damping_ratio = gcmd.get_float(
             "DAMPING_RATIO_" + axis, self.damping_ratio, minval=0.0, maxval=1.0
         )
+        self.smoother_window = gcmd.get_float(
+            "SMOOTHER_WINDOW_" + axis,
+            self.smoother_window,
+            minval=shaper_defs.FLATNESS_WINDOW_ALPHA_MIN,
+            maxval=shaper_defs.FLATNESS_WINDOW_ALPHA_MAX,
+        )
         self.smoother_type = smoother_type
+
+    def _window_alpha(self):
+        """Window override, which only smooth_flatness has."""
+        if self.smoother_type != "smooth_flatness":
+            return None
+        return self.smoother_window
 
     def get_smoother(self):
         if not self.smoother_freq:
             C, tsm = shaper_defs.get_none_smoother()
+        elif self._window_alpha() is not None:
+            C, tsm = shaper_defs.get_flatness_smoother(
+                self.smoother_freq,
+                self.damping_ratio,
+                normalize_coeffs=False,
+                window_alpha=self._window_alpha(),
+            )
         else:
             C, tsm = self.smoothers[self.smoother_type](
                 self.smoother_freq, self.damping_ratio, normalize_coeffs=False
             )
         return len(C), C, tsm
 
+    def get_stretch_kernel(self):
+        """(n, coeffs, t_sm, reference freq) of the belt-stretch term that a
+        belt-frequency map scales, or None when this smoother has none."""
+        if self.smoother_type != "smooth_flatness" or not self.smoother_freq:
+            return None
+        C, tsm = shaper_defs.get_flatness_stretch_kernel(
+            self.smoother_freq,
+            normalize_coeffs=False,
+            window_alpha=self._window_alpha(),
+        )
+        return len(C), C, tsm, self.smoother_freq
+
     def get_status(self):
-        return collections.OrderedDict(
+        status = collections.OrderedDict(
             [
                 ("shaper_type", self.smoother_type),
                 ("smoother_freq", "%.3f" % (self.smoother_freq,)),
                 ("damping_ratio", "%.6f" % (self.damping_ratio,)),
             ]
         )
+        if self._window_alpha() is not None:
+            status["smoother_window"] = "%.3f" % (self._window_alpha(),)
+        return status
 
 
 class CustomInputSmootherParams:
@@ -468,6 +510,13 @@ class AxisInputSmoother:
                 sk, axis, self.n, self.coeffs, self.smooth_time
             )
         return success
+
+    def get_stretch_kernel(self):
+        """The belt-stretch term a belt-frequency map scales, or None."""
+        get = getattr(self.params, "get_stretch_kernel", None)
+        if get is None or not self.is_enabled():
+            return None
+        return get()
 
     def update_extruder_kinematics(self, sk, exact_mode):
         ffi_main, ffi_lib = chelper.get_ffi()
@@ -681,6 +730,7 @@ class InputShaper:
                     continue
                 if not shaper.update_stepper_kinematics(is_sk):
                     failed_shapers.append(shaper)
+            self._update_stretch_map(is_sk)
         for e in self.extruders:
             for es in e.get_extruder_steppers():
                 failed_shapers.extend(
@@ -694,6 +744,38 @@ class InputShaper:
                 "Failed to configure shaper(s) %s with given parameters"
                 % (", ".join([s.get_name() for s in failed_shapers]))
             )
+
+    def _update_stretch_map(self, is_sk):
+        """Make the belt-stretch term of smooth_flatness follow the
+        [belt_frequency_map], if there is one. Setting a smoother clears its
+        stretch kernel in the C code, so without a map nothing is left on."""
+        ffi_main, ffi_lib = chelper.get_ffi()
+        belt_map = self.printer.lookup_object("belt_frequency_map", None)
+        kernels = {}
+        if belt_map is not None:
+            for shaper in self.shapers:
+                get = getattr(shaper, "get_stretch_kernel", None)
+                kernel = get() if get is not None else None
+                if kernel is not None:
+                    kernels[shaper.get_axis()] = kernel
+        if not kernels:
+            ffi_lib.input_shaper_set_stretch_map(is_sk, 0, 0, [], [], [], [])
+            return
+        xs, ys = belt_map.get_points()
+        gains = {}
+        for axis in ("x", "y"):
+            if axis in kernels:
+                n, coeffs, t_sm, ref_freq = kernels[axis]
+                res = ffi_lib.input_shaper_set_stretch_params(
+                    is_sk, axis.encode(), n, coeffs, t_sm
+                )
+                if res == 0:
+                    gains[axis] = belt_map.stretch_gains(axis, ref_freq)
+                    continue
+            gains[axis] = [0.0] * (len(xs) * len(ys))
+        ffi_lib.input_shaper_set_stretch_map(
+            is_sk, len(xs), len(ys), xs, ys, gains["x"], gains["y"]
+        )
 
     def disable_shaping(self):
         for shaper in self.shapers:
