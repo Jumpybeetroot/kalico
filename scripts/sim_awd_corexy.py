@@ -393,6 +393,10 @@ typedef struct {
     int n_motors;           // motors on this belt loop: 1 (2WD) or 2 (AWD)
     int drive;              // 0 = TMC4671 FOC cascade, 1 = open-loop stepper
     int ff_single;          // FOC without sync: run the firmware feedforward step per motor
+    int ff_exact;           // --stretch only: two-mass feedforward at the PWM rate (not in firmware)
+    double ff_model_hz;     // ff_exact: belt frequency the feedforward model assumes (Hz)
+    double ff_model_zeta;   // ff_exact: belt damping ratio the feedforward model assumes
+    double ff_clamp_lsb;    // ff_exact: clamp on the torque feedforward (LSB)
 } MachineCfg;
 
 typedef struct {
@@ -692,6 +696,10 @@ void run_sim_1d(
     int32_t ffs_prev_delta = 0;
     int ffs_ticks = 0;
     double step_prev_cmd_m = 0.0;
+    // --stretch: exact feedforward state (planned motor motion and the planned load behind it)
+    const int ff_exact = mc && mc->ff_exact && !open_loop;
+    double fx_prev_x = 0.0, fx_prev_v = 0.0, fx_xh = 0.0, fx_vh = 0.0;
+    double fx_vel_rpm = 0.0, fx_trq_lsb = 0.0;
 
     // --damping suite state (dc == NULL for every other suite: no effect on them)
     const DampCfg *dc = g_damp_cfg;
@@ -781,6 +789,28 @@ void run_sim_1d(
             ffs_prev_tgt = tgt;
             ffs_prev_delta = delta;
             if (ffs_ticks < 2) ffs_ticks++;
+        }
+
+        if (ff_exact) {
+            // What a feedforward with no tick delay and a two-mass model would send: the
+            // planned motor speed, plus the torque for the rotor's own planned acceleration
+            // and for the belt force that the planned motor motion puts on the load. The
+            // model uses the tuned belt frequency, not the plant's, so a frequency error
+            // shows up here as it would on a machine.
+            double xc = cmd_mm * 1e-3;
+            if (step == 0) { fx_prev_x = xc; fx_xh = xc; }
+            double vc = (xc - fx_prev_x) / dt;
+            double ac = (vc - fx_prev_v) / dt;
+            fx_prev_x = xc; fx_prev_v = vc;
+            double wm = 2.0 * M_PI * mc->ff_model_hz;
+            double acc_h = wm * wm * (xc - fx_xh) + 2.0 * mc->ff_model_zeta * wm * (vc - fx_vh);
+            fx_vh += acc_h * dt; fx_xh += fx_vh * dt;
+            double f_motor = (j_motor / (r_p * r_p)) * ac + 0.15 * vc
+                             + m_head * acc_h / (single ? 1.0 : 2.0);
+            fx_trq_lsb = f_motor * r_p / kt / (ma_per_lsb * 1e-3);
+            if (fx_trq_lsb > mc->ff_clamp_lsb) fx_trq_lsb = mc->ff_clamp_lsb;
+            else if (fx_trq_lsb < -mc->ff_clamp_lsb) fx_trq_lsb = -mc->ff_clamp_lsb;
+            fx_vel_rpm = vc / (rot_dist_mm * 1e-3) * 60.0;
         }
 
         if (dc) {
@@ -875,6 +905,7 @@ void run_sim_1d(
         for (int m = 0; m < 2; m++) {
             int32_t perr = (int32_t)((uint32_t)vtmc[m].pos_target - (uint32_t)vtmc[m].pos_actual);
             double v_cmd = (double)perr * kp_pos_rpm_per_cnt + (double)vtmc[m].vel_offset;
+            if (ff_exact) v_cmd += fx_vel_rpm;
             double t_raw = (v_cmd - v_rpm[m]) * kp_vel_lsb_per_rpm;
             double t_filt = run_biquad_q29(&vtmc[m], t_raw, bq_a1, bq_a2, bq_b0, bq_b1, bq_b2);
             // TMC4671 datasheet Fig. 32: PID_TORQUE_FLUX_LIMITS clips the torque
@@ -885,6 +916,7 @@ void run_sim_1d(
             if (t_filt > i_max_lsb) t_filt = i_max_lsb;
             else if (t_filt < -i_max_lsb) t_filt = -i_max_lsb;
             double t_cmd = t_filt + (double)vtmc[m].torque_offset;
+            if (ff_exact) t_cmd += fx_trq_lsb;
             if (dc) {
                 t_cmd += vtmc[m].damp_offset;
                 if (fabs(t_cmd) > dout->peak_cmd_lsb) dout->peak_cmd_lsb = fabs(t_cmd);
@@ -2390,6 +2422,10 @@ class MachineCfg(ctypes.Structure):
         ("n_motors", ctypes.c_int),
         ("drive", ctypes.c_int),
         ("ff_single", ctypes.c_int),
+        ("ff_exact", ctypes.c_int),
+        ("ff_model_hz", ctypes.c_double),
+        ("ff_model_zeta", ctypes.c_double),
+        ("ff_clamp_lsb", ctypes.c_double),
     ]
 
 
@@ -2612,8 +2648,17 @@ def machine_current_limits(mach, feedforward):
 
 
 def run_machine_case(lib, sd, bq, ts, mach, axis, drive, feedforward, smoother_name,
-                     accel, f_scale=1.0, speed=300.0, pos_bw_hz=MACHINE_POS_BW_HZ):
-    """Run one single-axis move on one machine configuration; returns a dict."""
+                     accel, f_scale=1.0, speed=300.0, pos_bw_hz=MACHINE_POS_BW_HZ,
+                     kernel=None):
+    """Run one single-axis move on one machine configuration; returns a dict.
+
+    ``kernel(f_tuned, zeta)`` returning ``(coeffs, t_sm)`` replaces the named
+    smoother when given (the --stretch suite uses it for window lengths that
+    are not registered smoothers). ``feedforward`` is False, True (the firmware
+    feedforward step at the 1 kHz sync tick) or ``"exact"`` (a two-mass
+    feedforward at the PWM rate with no tick delay: simulator only, an upper
+    bound on what the drive could be made to do).
+    """
     lp = machine_loop_params(mach, axis)
     m = mach["motor"]
     ax = mach["axes"][axis]
@@ -2623,12 +2668,16 @@ def run_machine_case(lib, sd, bq, ts, mach, axis, drive, feedforward, smoother_n
     # A calibration finds the locked-rotor frequency on a servo (project rule) and
     # the coupled motor-spring + belt frequency on an open-loop machine
     f_tuned = lp["f_locked"] if foc else lp["f_stepper"]
-    smoother_func = {cfg.name: cfg.init_func for cfg in sd.INPUT_SMOOTHERS}[smoother_name]
-    C, t_sm = smoother_func(f_tuned, ax["zeta"], normalize_coeffs=False)
+    if kernel is not None:
+        C, t_sm = kernel(f_tuned, ax["zeta"])
+    else:
+        smoother_func = {cfg.name: cfg.init_func for cfg in sd.INPUT_SMOOTHERS}[smoother_name]
+        C, t_sm = smoother_func(f_tuned, ax["zeta"], normalize_coeffs=False)
     arr = (ctypes.c_double * len(C))(*C)
 
     limit_ma, clamp_ma = machine_current_limits(mach, feedforward)
-    if foc and feedforward:
+    exact_ff = foc and feedforward == "exact"
+    if foc and feedforward and not exact_ff:
         ff_p = ts.calc_feedforward_params(
             1000, vel_gain=1.0, accel_ma_per_m_s2=lp["aff_ma"], accel_lpf_hz=150.0,
             max_torque_ma=clamp_ma, rotation_distance=rot)
@@ -2653,7 +2702,11 @@ def run_machine_case(lib, sd, bq, ts, mach, axis, drive, feedforward, smoother_n
     cfg.i_max_lsb = limit_ma / 1.272
     cfg.n_motors = lp["n_loop"]
     cfg.drive = 0 if foc else 1
-    cfg.ff_single = 1 if (foc and feedforward and not pair) else 0
+    cfg.ff_single = 1 if (foc and feedforward and not exact_ff and not pair) else 0
+    cfg.ff_exact = 1 if exact_ff else 0
+    cfg.ff_model_hz = f_tuned
+    cfg.ff_model_zeta = ax["zeta"]
+    cfg.ff_clamp_lsb = clamp_ma / 1.272
     if foc:
         cfg.v_bus_eff = m["v_supply"] * (31440.0 / 32768.0)
     else:
@@ -2671,7 +2724,10 @@ def run_machine_case(lib, sd, bq, ts, mach, axis, drive, feedforward, smoother_n
             ff_p[0], ff_p[1], ff_p[2], ff_p[3], ff_p[4],
             bq_c[0], bq_c[1], bq_c[3], bq_c[4], bq_c[5],
             rot, speed, accel, lp["f_locked"] * f_scale, ax["zeta"],
-            0.12 if (pair and foc) else 0.0, 0.05, 0, 0, 0,
+            # Pulley runout: the pair's two pulleys are modelled with opposite phase, so it
+            # mostly cancels at the toolhead; on a single motor it would add a fixed
+            # +/-50 um position error that has nothing to do with acceleration
+            0.12 if (pair and foc) else 0.0, 0.05 if pair else 0.0, 0, 0, 0,
             m["r_ohm"], m["l_h"], m["npp"], lp["kt"], m["j_kg_m2"],
             ctypes.byref(res),
         )
@@ -2692,7 +2748,7 @@ def run_machine_case(lib, sd, bq, ts, mach, axis, drive, feedforward, smoother_n
     }
 
 
-def machine_case_failure(case, corner_limit_um):
+def machine_case_failure(case, corner_limit_um, ring_limit_um=None):
     """Why a case does not count as usable, or None."""
     if case["nonfinite"]:
         return "diverged"
@@ -2702,11 +2758,13 @@ def machine_case_failure(case, corner_limit_um):
         return "E-stop"
     if case["corner_um"] > corner_limit_um:
         return "corner error"
+    if ring_limit_um is not None and case["ring_um"] > ring_limit_um:
+        return "ring"
     return None
 
 
 def find_usable_accel(run_case, corner_limit_um, freq_spread, grid=MACHINE_ACCEL_GRID,
-                      refine_steps=4):
+                      refine_steps=4, ring_limit_um=None):
     """Highest acceleration at which every axis and bed position passes.
 
     ``run_case(axis, accel, f_scale)`` returns a case dict. The search walks the
@@ -2722,7 +2780,7 @@ def find_usable_accel(run_case, corner_limit_um, freq_spread, grid=MACHINE_ACCEL
         for axis in ("x", "y"):
             for scale in scales:
                 case = run_case(axis, accel, scale)
-                reason = machine_case_failure(case, corner_limit_um)
+                reason = machine_case_failure(case, corner_limit_um, ring_limit_um)
                 if reason is not None:
                     return {"axis": axis, "f_scale": scale, "reason": reason,
                             "accel": accel, "case": case}
@@ -2868,6 +2926,154 @@ def run_suite_machines(lib, sd, bq, ts, machines, corner_limit_um=100.0, freq_sp
     return rows
 
 
+# ---------------------------------------------------------------------------
+# Suite 8 (--stretch): belt-stretch compensation with a short smoothing window
+# ---------------------------------------------------------------------------
+# smooth_flatness sends the motor "smoothed path + K * acceleration", K = 1 / (2 pi f)^2,
+# which puts back the belt stretch. With that term present the smoothing window no
+# longer has to be about one belt period long. This suite shortens the window and asks
+# how much acceleration that buys on each machine and drive, as a function of how well
+# the belt frequency (and so K) is known where the toolhead is.
+
+STRETCH_WINDOWS = (0.70, 0.55, 0.45, 0.35)        # window as a multiple of the belt period
+STRETCH_FREQ_ERRORS = (0.0, 0.01, 0.02, 0.05, 0.123)
+STRETCH_REFERENCE = "smooth_mzv"
+STRETCH_RING_LIMIT_UM = 50.0
+# (label, drive, feedforward)
+STRETCH_DRIVES = (
+    ("Open-loop steppers", "stepper", False),
+    ("FOC, firmware feedforward", "foc", True),
+    ("FOC, exact feedforward (simulator only)", "foc", "exact"),
+)
+_STRETCH_LIMIT_CODE = {"corner error": "c", "ring": "r", "lost steps": "s", "E-stop": "e",
+                       "diverged": "d"}
+
+
+def stretch_comp_coeffs(alpha, damping_ratio):
+    """Descending-power coefficients of the stretch-compensating kernel in tau.
+
+    The belt inverse ``1 + (2 zeta / w) D + D^2 / w^2`` applied to the sextic bell
+    ``(35/16) (1 - 4 tau^2)^3`` over a window of ``alpha`` belt periods. At
+    ``alpha = FLATNESS_WINDOW_ALPHA`` this is ``smooth_flatness`` exactly.
+    """
+    scale = 35.0 / 16.0
+    inv_w2 = 1.0 / ((2.0 * math.pi * alpha) ** 2)
+    damp_c = damping_ratio / (math.pi * alpha)
+    return [
+        scale * (-64.0),
+        scale * (-384.0 * damp_c),
+        scale * (48.0 - 1920.0 * inv_w2),
+        scale * (192.0 * damp_c),
+        scale * (-12.0 + 576.0 * inv_w2),
+        scale * (-24.0 * damp_c),
+        scale * (1.0 - 24.0 * inv_w2),
+    ]
+
+
+def stretch_comp_kernel(sd, alpha):
+    """Kernel factory for run_machine_case: (shaper_freq, zeta) -> (coeffs, t_sm)."""
+    def kernel(shaper_freq, damping_ratio):
+        return sd.init_smoother(stretch_comp_coeffs(alpha, damping_ratio),
+                                alpha / shaper_freq, False)
+    return kernel
+
+
+def stretch_motor_accel_factor(sd, alpha, damping_ratio=0.05):
+    """Worst-case motor acceleration as a multiple of the toolhead's (kernel L1 norm)."""
+    C, t_sm = sd.init_smoother(stretch_comp_coeffs(alpha, damping_ratio), alpha / 100.0, True)
+    return sd.get_smoother_l1_norm(C, t_sm)
+
+
+def _fmt_stretch_cell(usable, failure, grid_max):
+    code = "" if failure is None else _STRETCH_LIMIT_CODE.get(failure["reason"], "?")
+    return ("%s %s" % (_fmt_accel(usable, grid_max), code)).strip()
+
+
+def run_suite_stretch(lib, sd, bq, ts, machines, corner_limit_um=100.0,
+                      ring_limit_um=STRETCH_RING_LIMIT_UM, speed=300.0,
+                      pos_bw_hz=MACHINE_POS_BW_HZ, windows=STRETCH_WINDOWS,
+                      freq_errors=STRETCH_FREQ_ERRORS, drives=STRETCH_DRIVES,
+                      grid=MACHINE_ACCEL_GRID, verbose=True):
+    """Usable acceleration with a short stretch-compensating kernel; returns the rows."""
+    grid_max = grid[-1]
+    kernels = [(STRETCH_REFERENCE, None, None)]
+    kernels += [("stretch comp, window %.2f / f" % a, a, stretch_comp_kernel(sd, a))
+                for a in windows]
+    rows = []
+    if verbose:
+        print("\n[SUITE 8] BELT-STRETCH COMPENSATION WITH A SHORT SMOOTHING WINDOW")
+        print("  Kernel: motor = smoothed path + K * acceleration, K = 1 / (2 pi f)^2 (the"
+              " smooth_flatness form),")
+        print("   with the smoothing window shortened from 0.70 belt periods."
+              f" Reference: {STRETCH_REFERENCE}.")
+        print(f"  Usable accel: highest acceleration with corner error <= {corner_limit_um:.0f} um"
+              f" and ring <= {ring_limit_um:.0f} um on X and Y,")
+        print(f"   no lost steps and no E-stop ({speed:.0f} mm/s reversal), with the belt"
+              " frequency off by the column's error")
+        print("   in both directions. The error column stands for how well K is known where the"
+              " toolhead is:")
+        print("   12.3% is one K for the whole bed of an AWD CoreXY, the smaller ones are a K"
+              " mapped by position.")
+        print("  After each figure: c = corner error, r = ring, s = lost steps, e = E-stop"
+              " stopped it.")
+        print("  Motor accel x: worst-case motor acceleration as a multiple of the toolhead's"
+              " (back-to-back short moves).")
+        print(f"  FOC position loop {pos_bw_hz:.0f} Hz. 'Exact feedforward' is a two-mass"
+              " feedforward at the PWM rate with no")
+        print("   tick delay: the firmware does not have it (its feedforward runs at the 1 kHz"
+              " sync tick and treats")
+        print("   motor and toolhead as one mass). It shows what the drive could do, not what"
+              " it does today.")
+        print("  Other model limits are those of the --machines suite. Not hardware-verified.")
+    for mach in machines:
+        if verbose:
+            print(f"\n--- {mach['label']} ---")
+            for axis in ("x", "y"):
+                lp = machine_loop_params(mach, axis)
+                print(f"  {axis.upper()}: locked-rotor {lp['f_locked']:.1f} Hz, open-loop coupled "
+                      f"{lp['f_stepper']:.1f} Hz")
+        for d_label, drive, feedforward in drives:
+            if verbose:
+                head = " | ".join("%9s" % ("+/-%.1f%%" % (e * 100.0)) for e in freq_errors)
+                print(f"\n  {d_label}")
+                print(f"  {'kernel':<30} | {'motor accel x':>13} | {head}")
+                print("  " + "-" * (50 + 12 * len(freq_errors)))
+            by_error = {e: {} for e in freq_errors}
+            for k_label, alpha, kernel in kernels:
+                cells = []
+                for err in freq_errors:
+                    def run_case(axis, accel, f_scale, _k=kernel):
+                        return run_machine_case(
+                            lib, sd, bq, ts, mach, axis, drive, feedforward,
+                            STRETCH_REFERENCE, accel, f_scale=f_scale, speed=speed,
+                            pos_bw_hz=pos_bw_hz, kernel=_k)
+                    usable, failure = find_usable_accel(
+                        run_case, corner_limit_um, err, grid=grid, ring_limit_um=ring_limit_um)
+                    rows.append({"machine": mach["label"], "drive": d_label, "kernel": k_label,
+                                 "window": alpha, "freq_error": err, "usable_accel": usable,
+                                 "failure": failure})
+                    by_error[err][k_label] = usable
+                    cells.append("%9s" % _fmt_stretch_cell(usable, failure, grid_max))
+                if verbose:
+                    factor = 1.0 if alpha is None else stretch_motor_accel_factor(sd, alpha)
+                    print(f"  {k_label:<30} | {factor:>12.2f}x | " + " | ".join(cells))
+            if verbose:
+                gains = []
+                for err in freq_errors:
+                    ref = by_error[err][STRETCH_REFERENCE]
+                    best = max(v for k, v in by_error[err].items() if k != STRETCH_REFERENCE)
+                    if ref <= 0.0:
+                        gains.append("%9s" % "n/a")
+                    else:
+                        txt = "%.1fx" % (best / ref)
+                        if best >= grid_max:
+                            txt = ">=" + txt
+                        gains.append("%9s" % txt)
+                print(f"  {'best window vs ' + STRETCH_REFERENCE:<30} | {'':>13} | "
+                      + " | ".join(gains))
+    return rows
+
+
 def run_recommend_advisor(args, hw_specs=None):
     """Compute ready-to-paste printer.cfg values for the user's machine parameters."""
     if hw_specs is None:
@@ -2913,6 +3119,10 @@ def main():
                    help="Run belt ring damping study (ringdown fit, observer injection, recoil cancel)")
     p.add_argument("--machines", action="store_true",
                    help="Compare machines from PrintSim specs: usable accel per drive configuration")
+    p.add_argument("--stretch", action="store_true",
+                   help="Run the belt-stretch compensation study (short smoothing window, K error sweep)")
+    p.add_argument("--ring-limit", type=float, default=STRETCH_RING_LIMIT_UM,
+                   help="--stretch: residual ring limit that defines usable accel (um)")
     p.add_argument("--machine", action="append", default=[], metavar="LABEL=SPEC[,key=value,...]",
                    help="Machine for --machines: a PrintSim YAML spec (absolute, or relative to the "
                         "PrintSim folder) plus optional dotted-key overrides. Repeatable. "
@@ -2944,12 +3154,12 @@ def main():
 
     hw_specs = load_printdb_hardware_specs(motor_id=args.motor)
     run_all = not (args.run_1d or args.run_2d or args.bus or args.faults or args.recommend
-                   or args.damping or args.machines)
+                   or args.damping or args.machines or args.stretch)
     rot_mm = float(args.pulley) * hw_specs["belt_pitch_mm"]
     sd, bq, ts = _load_kalico_modules()
 
     needs_c = (run_all or args.run_1d or args.run_2d or args.faults or args.damping
-               or args.machines)
+               or args.machines or args.stretch)
     if needs_c:
         with tempfile.TemporaryDirectory() as tmp:
             lib = _compile_sim_library(pathlib.Path(tmp))
@@ -2968,17 +3178,23 @@ def main():
                 run_recommend_advisor(args, hw_specs=hw_specs)
             if args.damping:
                 run_suite_damping(lib, sd, bq, ts, rot_mm, hw_specs=hw_specs)
-            if args.machines:
+            if args.machines or args.stretch:
                 wanted = ([parse_machine_arg(text) for text in args.machine]
                           or list(DEFAULT_MACHINES))
                 machines = [
                     load_printsim_machine(label, spec, overrides, printsim_dir=args.printsim_dir)
                     for label, spec, overrides in wanted
                 ]
+            if args.machines:
                 run_suite_machines(lib, sd, bq, ts, machines,
                                    corner_limit_um=args.corner_limit,
                                    freq_spread=args.freq_spread, speed=args.speed,
                                    pos_bw_hz=args.pos_bw, detail=args.detail)
+            if args.stretch:
+                run_suite_stretch(lib, sd, bq, ts, machines,
+                                  corner_limit_um=args.corner_limit,
+                                  ring_limit_um=args.ring_limit, speed=args.speed,
+                                  pos_bw_hz=args.pos_bw)
     else:
         if args.bus:
             run_suite_bus_48v(hw_specs=hw_specs)
