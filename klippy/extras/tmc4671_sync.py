@@ -186,6 +186,27 @@ def calc_equalizer_hardening_params(
     return lpf_alpha_q16, freeze_vel_counts, freeze_accel_counts
 
 
+FF_TABLE_QUEUE_SIZE = 32            # src/tmc4671_sync.c TMC_SYNC_FF_QUEUE_SIZE
+FF_TABLE_MAX_GAP_TICKS = 64         # src/tmc4671_sync.c TMC_SYNC_FF_MAX_GAP_TICKS
+FF_TABLE_DEFAULT_MAX_GAP_TICKS = 16
+FF_TABLE_MAX_VEL = 1000000          # same ceiling as ff_max_velocity_rpm
+FF_TABLE_MAX_TORQUE_LSB = 2750      # 3.5 A at 1.272 mA/LSB, the MCU hard ceiling
+
+
+def clamp_ff_table_max_gap_ticks(max_gap_ticks):
+    """Longest span (in sync ticks) the MCU may interpolate two table entries over."""
+    return max(1, min(FF_TABLE_MAX_GAP_TICKS, int(max_gap_ticks)))
+
+
+def clamp_ff_table_entry(vel_rpm, torque_lsb):
+    """Integer (vel, torque) for tmc4671_sync_queue_ff, clamped to the protocol ranges."""
+    vel = int(round(float(vel_rpm)))
+    torque = int(round(float(torque_lsb)))
+    vel = max(-FF_TABLE_MAX_VEL, min(FF_TABLE_MAX_VEL, vel))
+    torque = max(-FF_TABLE_MAX_TORQUE_LSB, min(FF_TABLE_MAX_TORQUE_LSB, torque))
+    return vel, torque
+
+
 def calc_feedforward_params(
     sync_rate,
     vel_gain=0.0,
@@ -464,6 +485,7 @@ class TMC4671Sync:
         self._ff_max_torque_lsb_requested = 0
         self._ff_accel_gain_q16_requested = 0
         self.ff_torque_headroom_lsb = 0
+        self.ff_table_enabled = False
         self._isr_max_carry = 0
         self._ff_vel_pole_ratio_cfg = config.getfloat(
             "ff_vel_pole_ratio", None, above=0.0)
@@ -781,6 +803,43 @@ class TMC4671Sync:
             "leader": self._driver_torque_limit(self.leader, read_live),
             "follower": self._driver_torque_limit(self.follower, read_live),
         }
+
+    def set_ff_table(self, enable, max_gap_ticks=FF_TABLE_DEFAULT_MAX_GAP_TICKS):
+        """Select the MCU feedforward source: host table (True) or in-ISR differences.
+
+        The MCU empties its table queue on every call. The torque clamp sent by
+        tmc4671_sync_config_ff keeps applying to table values, so the burst-current
+        trim stays in force whichever source is active.
+        """
+        max_gap_ticks = clamp_ff_table_max_gap_ticks(max_gap_ticks)
+        self.ff_table_enabled = bool(enable)
+        self.cmd_sync_config_ff_table.send(
+            [self.sync_oid, 1 if self.ff_table_enabled else 0, max_gap_ticks])
+
+    def queue_ff_entry(self, clock, vel_rpm, torque_lsb, minclock=0):
+        """Queue one host-computed feedforward entry for MCU clock ``clock``.
+
+        Values are clamped here to what the MCU accepts; the MCU clamps again to
+        the configured velocity and (burst-trimmed) torque limits.
+        """
+        vel, torque = clamp_ff_table_entry(vel_rpm, torque_lsb)
+        self.cmd_sync_queue_ff.send(
+            [self.sync_oid, int(clock) & 0xFFFFFFFF, vel, torque],
+            minclock=minclock, reqclock=clock)
+
+    def get_ff_table_status(self):
+        return self.cmd_sync_ff_table_status.send([self.sync_oid])
+
+    def _ff_table_text(self):
+        """DUMP_SYNC line for the host feedforward table; empty while it is off."""
+        if not self.ff_table_enabled:
+            return ""
+        params = self.get_ff_table_status()
+        if not isinstance(params, dict):
+            return "Feedforward table: on (no status from MCU)\n"
+        return ("Feedforward table: on, queued=%d applied=%d underruns=%d rejected=%d\n"
+                % (params.get('queued', 0), params.get('applied', 0),
+                   params.get('underruns', 0), params.get('rejected', 0)))
 
     def _send_ff_config(self):
         self.cmd_sync_config_ff.send([
@@ -1159,6 +1218,19 @@ class TMC4671Sync:
         self.cmd_sync_config_guard = mcu.lookup_command(
             "tmc4671_sync_config_guard oid=%c div_thresh_lsb=%hu div_ticks=%hu"
         )
+        # Host-computed feedforward table (off by default; nothing sends entries yet)
+        self.cmd_sync_config_ff_table = mcu.lookup_command(
+            "tmc4671_sync_config_ff_table oid=%c enable=%c max_gap_ticks=%c"
+        )
+        self.cmd_sync_queue_ff = mcu.lookup_command(
+            "tmc4671_sync_queue_ff oid=%c clock=%u vel=%i torque=%hi"
+        )
+        self.cmd_sync_ff_table_status = mcu.lookup_query_command(
+            "tmc4671_sync_ff_table_status oid=%c",
+            "tmc4671_sync_ff_table_status_response oid=%c enable=%c queued=%c"
+            " applied=%u underruns=%u rejected=%u",
+            oid=self.sync_oid
+        )
         self.cmd_sync_stop = mcu.lookup_command("tmc4671_sync_stop oid=%c")
         self.cmd_sync_start = mcu.lookup_command(
             "tmc4671_sync_start oid=%c clock=%u rest_ticks=%u pos_offset=%i")
@@ -1502,6 +1574,7 @@ class TMC4671Sync:
                            f"of {self.ff_max_torque_ma:.0f}mA requested, "
                            f"burst headroom {self.ff_torque_headroom_lsb * self.equalizer_current_scale_ma_lsb:.0f}mA)\n"
                            f"Feedforward accel coverage: {self._ff_accel_coverage_text()}\n"
+                           f"{self._ff_table_text()}"
                            f"Torque Guard: {'off' if self.div_thresh_lsb == 0 else f'{self.torque_divergence_ma:.0f}mA ({self.div_thresh_lsb} LSB) for {self.torque_divergence_ms:.0f}ms ({self.div_ticks} ticks)'}\n"
                            f"Rates: sync={self.sync_rate} Hz "
                            f"trajectory={traj_rate} Hz (decim={self.trajectory_decimation})\n"

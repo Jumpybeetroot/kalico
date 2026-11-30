@@ -25,6 +25,18 @@ enum {
     TMC_SYNC_MODE_POSITION_EQUALIZER = 1,
 };
 
+// Host-computed feedforward table: a small ring of time-stamped offsets that
+// the ISR interpolates at the middle of each tick (position_equalizer only).
+#define TMC_SYNC_FF_QUEUE_SIZE 32 // power of two; one slot is kept free
+#define TMC_SYNC_FF_QUEUE_MASK (TMC_SYNC_FF_QUEUE_SIZE - 1)
+#define TMC_SYNC_FF_MAX_GAP_TICKS 64
+
+struct tmc4671_ff_entry {
+    uint32_t clock;  // MCU clock at which the offsets below are the planned values
+    int32_t vel;     // PID_VELOCITY_OFFSET (0x67) value
+    int16_t torque;  // PID_TORQUE_FLUX_OFFSET (0x65) torque word
+};
+
 struct tmc4671_sync_s {
     uint32_t rest_time;
     struct spidev_s *leader_spi;
@@ -78,6 +90,17 @@ struct tmc4671_sync_s {
     uint16_t div_active_ticks;       // current consecutive divergence counter
     // Optional differential velocity slosh damper for torque_mirror mode (Q8.8)
     uint16_t slosh_gain_q8;
+    // Optional host-computed feedforward table (off by default). When enabled it
+    // replaces the in-ISR target differences as the source of 0x67 / 0x65; the
+    // ff_max_vel / ff_max_torque_lsb clamps above still apply.
+    uint8_t ff_table_enable;
+    uint8_t ff_table_max_gap_ticks;  // longest span two entries may be interpolated over
+    volatile uint8_t ffq_head;       // oldest queued entry (advanced by the ISR only)
+    volatile uint8_t ffq_tail;       // next free slot (advanced by the queue command only)
+    uint32_t ff_table_applied;       // ticks on which a table value was applied
+    uint32_t ff_table_underruns;     // times the table ran dry while the offsets were non-zero
+    uint32_t ff_table_rejected;      // entries refused: queue full or clock not after the last one
+    struct tmc4671_ff_entry ffq[TMC_SYNC_FF_QUEUE_SIZE];
 };
 
 // Global pointer for ISR access
@@ -132,6 +155,12 @@ void command_config_tmc4671_sync(uint32_t *args) {
     sync->paused_count = 0;
     sync->pause_ticks_active = 0;
     sync->max_pause_ticks = 50;
+    sync->ff_table_enable = 0;
+    sync->ff_table_max_gap_ticks = 16;
+    sync->ffq_head = sync->ffq_tail = 0;
+    sync->ff_table_applied = 0;
+    sync->ff_table_underruns = 0;
+    sync->ff_table_rejected = 0;
     sync_global = sync;
 }
 DECL_COMMAND(command_config_tmc4671_sync,
@@ -199,6 +228,54 @@ void command_tmc4671_sync_config_guard(uint32_t *args) {
 DECL_COMMAND(command_tmc4671_sync_config_guard,
              "tmc4671_sync_config_guard oid=%c div_thresh_lsb=%hu div_ticks=%hu");
 
+// Select the feedforward source: 0 = in-ISR target differences (default),
+// 1 = host-computed table. Either way the queue is emptied; offsets that are
+// live are zeroed by the ISR on its next tick (the table has nothing queued).
+void command_tmc4671_sync_config_ff_table(uint32_t *args) {
+    struct tmc4671_sync_s *sync = oid_lookup(args[0], command_config_tmc4671_sync);
+    uint8_t max_gap = (uint8_t)args[2];
+    if (max_gap < 1)
+        max_gap = 1;
+    else if (max_gap > TMC_SYNC_FF_MAX_GAP_TICKS)
+        max_gap = TMC_SYNC_FF_MAX_GAP_TICKS;
+    sync->ff_table_max_gap_ticks = max_gap;
+    // Single-byte stores: the ISR runs to completion between them, so it always
+    // sees a consistent (possibly empty) queue.
+    sync->ffq_head = sync->ffq_tail;
+    sync->ff_table_enable = args[1] ? 1 : 0;
+    sync->ff_accel_lpf_q16 = 0;
+}
+DECL_COMMAND(command_tmc4671_sync_config_ff_table,
+             "tmc4671_sync_config_ff_table oid=%c enable=%c max_gap_ticks=%c");
+
+// Queue one table entry. Entries must arrive in increasing clock order; one that
+// is not after the newest queued entry, or that finds the queue full, is dropped
+// and counted (the feedforward is an optimisation: losing it must not stop a print).
+void command_tmc4671_sync_queue_ff(uint32_t *args) {
+    struct tmc4671_sync_s *sync = oid_lookup(args[0], command_config_tmc4671_sync);
+    uint8_t head = sync->ffq_head, tail = sync->ffq_tail;
+    uint8_t next = (tail + 1) & TMC_SYNC_FF_QUEUE_MASK;
+    uint32_t clock = args[1];
+    if (next == head) {
+        sync->ff_table_rejected++;
+        return;
+    }
+    if (tail != head) {
+        uint32_t newest = sync->ffq[(tail - 1) & TMC_SYNC_FF_QUEUE_MASK].clock;
+        if ((int32_t)(clock - newest) <= 0) {
+            sync->ff_table_rejected++;
+            return;
+        }
+    }
+    struct tmc4671_ff_entry *e = &sync->ffq[tail];
+    e->clock = clock;
+    e->vel = (int32_t)args[2];
+    e->torque = (int16_t)args[3];
+    sync->ffq_tail = next; // publish only after the entry is complete
+}
+DECL_COMMAND(command_tmc4671_sync_queue_ff,
+             "tmc4671_sync_queue_ff oid=%c clock=%u vel=%i torque=%hi");
+
 void command_tmc4671_sync_start(uint32_t *args) {
     struct tmc4671_sync_s *sync = oid_lookup(args[0], command_config_tmc4671_sync);
 
@@ -232,6 +309,10 @@ void command_tmc4671_sync_start(uint32_t *args) {
     sync->div_active_ticks = 0;
     sync->paused = 0;
     sync->pause_ticks_active = 0;
+    sync->ffq_head = sync->ffq_tail = 0;
+    sync->ff_table_applied = 0;
+    sync->ff_table_underruns = 0;
+    sync->ff_table_rejected = 0;
 
     // args[1] (clock) is unused; the hardware engine is driven by TIM6, not by
     // Klipper's software scheduler. Kept in the protocol for backward
@@ -294,6 +375,7 @@ void command_tmc4671_sync_stop(uint32_t *args) {
     }
     sync->ff_accel_lpf_q16 = 0;
     sync->div_active_ticks = 0;
+    sync->ffq_head = sync->ffq_tail = 0;
 }
 DECL_COMMAND(command_tmc4671_sync_stop, "tmc4671_sync_stop oid=%c");
 
@@ -393,6 +475,74 @@ tmc4671_ff_step(struct tmc4671_sync_s *sync, int32_t delta_tgt, uint8_t has_vel,
 
     *vel_out = v_ff;
     *torque_out = t_ff;
+}
+
+// Host-computed feedforward table: offsets for the time t_eval, linearly
+// interpolated between the two queued entries around it. Returns 1 and fills the
+// outputs (already clamped) on a hit, 0 when the table has nothing for t_eval:
+// empty, not started yet, or a gap longer than ff_table_max_gap_ticks.
+static inline __attribute__((unused)) uint8_t
+tmc4671_ff_table_step(struct tmc4671_sync_s *sync, uint32_t t_eval,
+                      int32_t *vel_out, int16_t *torque_out)
+{
+    uint8_t head = sync->ffq_head, tail = sync->ffq_tail;
+    // Drop entries that are behind t_eval, keeping the newest one at or before it
+    while (((tail - head) & TMC_SYNC_FF_QUEUE_MASK) >= 2) {
+        uint8_t next = (head + 1) & TMC_SYNC_FF_QUEUE_MASK;
+        if ((int32_t)(t_eval - sync->ffq[next].clock) < 0)
+            break;
+        head = next;
+    }
+    uint8_t count = (tail - head) & TMC_SYNC_FF_QUEUE_MASK;
+    uint32_t max_gap = (uint32_t)sync->ff_table_max_gap_ticks * sync->rest_time;
+    int64_t v = 0, t = 0;
+    uint8_t hit = 0;
+    if (count) {
+        const struct tmc4671_ff_entry *e0 = &sync->ffq[head];
+        int32_t off = (int32_t)(t_eval - e0->clock);
+        if (off >= 0) {
+            if (count >= 2) {
+                const struct tmc4671_ff_entry *e1 =
+                    &sync->ffq[(head + 1) & TMC_SYNC_FF_QUEUE_MASK];
+                uint32_t span = e1->clock - e0->clock;
+                if (span <= max_gap) {
+                    // off < span here (e1 is still ahead of t_eval): Q16 fraction, one division
+                    int64_t frac_q16 = (int64_t)((((uint64_t)(uint32_t)off) << 16) / span);
+                    v = (int64_t)e0->vel
+                        + ((((int64_t)e1->vel - (int64_t)e0->vel) * frac_q16) >> 16);
+                    t = (int64_t)e0->torque
+                        + ((((int64_t)e1->torque - (int64_t)e0->torque) * frac_q16) >> 16);
+                    hit = 1;
+                }
+            }
+            if (!hit) {
+                if ((uint32_t)off <= sync->rest_time) {
+                    // Last entry of a stream: good for one tick after its clock
+                    v = e0->vel;
+                    t = e0->torque;
+                    hit = 1;
+                } else if (count == 1 && (uint32_t)off > max_gap) {
+                    // A lone stale entry: drop it long before the 32-bit clock wraps
+                    head = tail;
+                }
+            }
+        }
+    }
+    sync->ffq_head = head;
+    if (!hit)
+        return 0;
+    if (v > sync->ff_max_vel)
+        v = sync->ff_max_vel;
+    else if (v < -sync->ff_max_vel)
+        v = -sync->ff_max_vel;
+    int64_t t_lim = (int64_t)sync->ff_max_torque_lsb;
+    if (t > t_lim)
+        t = t_lim;
+    else if (t < -t_lim)
+        t = -t_lim;
+    *vel_out = (int32_t)v;
+    *torque_out = (int16_t)t;
+    return 1;
 }
 
 static inline __attribute__((unused)) void
@@ -577,7 +727,41 @@ void TIM6_DAC_IRQHandler(void) {
 
                 // Optional symmetric software feedforward into 0x67 (vel) & 0x65 (torque).
                 // Zero extra SPI writes when both gains are 0.
-                if (sync_global->ff_vel_gain_q16 > 0 || sync_global->ff_accel_gain_q16 > 0
+                if (sync_global->ff_table_enable) {
+                    // Host-computed table: the value planned for the middle of this
+                    // tick. Zero extra SPI while nothing is queued and nothing is live.
+                    int32_t v_ff = 0;
+                    int16_t t_ff = 0;
+                    if (tmc4671_ff_table_step(sync_global,
+                                              isr_start_t + sync_global->rest_time / 2,
+                                              &v_ff, &t_ff)) {
+                        sync_global->ff_table_applied++;
+                        if (!sync_global->ff_vel_active || v_ff != sync_global->last_vel_ff) {
+                            tmc4671_write_reg_both(sync_global, 0xE7, (uint32_t)v_ff);
+                            sync_global->last_vel_ff = v_ff;
+                            sync_global->ff_vel_active = 1;
+                        }
+                        if (!sync_global->ff_torque_active
+                            || t_ff != sync_global->last_torque_ff) {
+                            uint32_t tf_off = ((uint32_t)(uint16_t)t_ff) << 16;
+                            tmc4671_write_reg_both(sync_global, 0xE5, tf_off);
+                            sync_global->last_torque_ff = t_ff;
+                            sync_global->ff_torque_active = 1;
+                        }
+                    } else if (sync_global->ff_vel_active || sync_global->ff_torque_active) {
+                        // Ran dry: never hold a stale offset
+                        if (sync_global->last_vel_ff != 0 || sync_global->last_torque_ff != 0)
+                            sync_global->ff_table_underruns++;
+                        if (sync_global->ff_vel_active && sync_global->last_vel_ff != 0)
+                            tmc4671_write_reg_both(sync_global, 0xE7, 0);
+                        if (sync_global->ff_torque_active && sync_global->last_torque_ff != 0)
+                            tmc4671_write_reg_both(sync_global, 0xE5, 0);
+                        sync_global->last_vel_ff = 0;
+                        sync_global->last_torque_ff = 0;
+                        sync_global->ff_vel_active = 0;
+                        sync_global->ff_torque_active = 0;
+                    }
+                } else if (sync_global->ff_vel_gain_q16 > 0 || sync_global->ff_accel_gain_q16 > 0
                     || sync_global->ff_vel_active || sync_global->ff_torque_active) {
                     int32_t v_ff = 0;
                     int16_t t_ff = 0;
@@ -631,6 +815,8 @@ void TIM6_DAC_IRQHandler(void) {
                 sync_global->has_prev_delta_target = 0;
                 sync_global->ff_accel_lpf_q16 = 0;
                 sync_global->div_active_ticks = 0;
+                // Entries queued for a drive that is not in position mode are not kept
+                sync_global->ffq_head = sync_global->ffq_tail;
                 if (sync_global->ff_vel_active) {
                     tmc4671_write_reg_both(sync_global, 0xE7, 0);
                     sync_global->last_vel_ff = 0;
@@ -801,3 +987,16 @@ void command_tmc4671_sync_status(uint32_t *args) {
     sync->max_isr_cycles = 0; // DIAG: reset on read so each dump shows peak since last
 }
 DECL_COMMAND(command_tmc4671_sync_status, "tmc4671_sync_status oid=%c");
+
+void command_tmc4671_sync_ff_table_status(uint32_t *args) {
+    uint8_t oid = args[0];
+    struct tmc4671_sync_s *sync = oid_lookup(oid, command_config_tmc4671_sync);
+    uint8_t queued = (sync->ffq_tail - sync->ffq_head) & TMC_SYNC_FF_QUEUE_MASK;
+    sendf("tmc4671_sync_ff_table_status_response oid=%c enable=%c queued=%c"
+          " applied=%u underruns=%u rejected=%u",
+          oid, sync->ff_table_enable, queued, sync->ff_table_applied,
+          sync->ff_table_underruns, sync->ff_table_rejected);
+    (void)queued; // sendf() is compiled out in the host test harnesses
+}
+DECL_COMMAND(command_tmc4671_sync_ff_table_status,
+             "tmc4671_sync_ff_table_status oid=%c");
