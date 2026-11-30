@@ -664,13 +664,13 @@ def test_sync_start_refuses_after_follower_chip_reset():
     sync, log, _l, follower_tmc = make_sync(
         follower_id={"mtnpp": ts.MOTOR_TYPE_N_POLE_PAIRS_RESET})
     log.clear()
-    _assert_refused_without_side_effects(sync, log, follower_tmc, "stepper_x1: MOTOR_TYPE_N_POLE_PAIRS")
+    _assert_refused_without_side_effects(sync, log, follower_tmc, "Follower 'stepper_x1': MOTOR_TYPE_N_POLE_PAIRS")
 
 
 def test_sync_start_refuses_unidentified_leader():
     sync, log, _l, follower_tmc = make_sync(leader_id={"si_type": 0})
     log.clear()
-    _assert_refused_without_side_effects(sync, log, follower_tmc, "stepper_x: CHIPINFO_SI_TYPE")
+    _assert_refused_without_side_effects(sync, log, follower_tmc, "Leader 'stepper_x': CHIPINFO_SI_TYPE")
 
 
 def test_sync_start_refuses_mismatched_motor_pair():
@@ -691,6 +691,28 @@ def test_sync_start_passes_identity_check_on_good_chips():
     sync.cmd_SYNC_START(FakeGcmd())
     assert sync._is_sync_active
     assert "tmc4671_sync_start" in [e[1] for e in log if e[0] == "cmd"]
+
+
+def test_identity_check_ignores_undefined_top_byte():
+    # MOTOR_TYPE_N_POLE_PAIRS bits 31:24 are not defined; a set top byte on
+    # either chip is neither a reset nor a leader/follower mismatch.
+    assert ts.check_driver_identity(
+        "x", SI_TYPE, 0xAB000000 | MTNPP_OUROBOROS, MTNPP_OUROBOROS) == []
+    sync, _log, _l, _f = make_sync(leader_id={"mtnpp": 0xAB000000 | MTNPP_OUROBOROS})
+    sync.cmd_SYNC_START(FakeGcmd())
+    assert sync._is_sync_active
+
+
+def test_chip_check_0_skips_the_identity_check_and_says_so():
+    sync, log, _l, _f = make_sync(
+        leader_id={"si_type": 0},
+        follower_id={"mtnpp": ts.MOTOR_TYPE_N_POLE_PAIRS_RESET})
+    with pytest.raises(FakePrinter.command_error):
+        sync.cmd_SYNC_START(FakeGcmd())
+    gcmd = FakeGcmd({"CHIP_CHECK": 0})
+    sync.cmd_SYNC_START(gcmd)
+    assert sync._is_sync_active
+    assert any("CHIP_CHECK=0" in m for m in gcmd.msgs)
 
 
 # ---------------------------------------------------------------------------

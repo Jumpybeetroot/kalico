@@ -747,16 +747,18 @@ def test_host_sync_lifecycle_pause_scope_and_rollback():
 
     # Follower reset to defaults (motor type and pole pairs lost)
     follower_tmc.regs["MOTOR_TYPE_N_POLE_PAIRS"] = 0
-    assert_start_refused("stepper_x1: MOTOR_TYPE_N_POLE_PAIRS reads 0x00000000")
+    assert_start_refused("Follower 'stepper_x1': MOTOR_TYPE_N_POLE_PAIRS reads 0x00000000")
     follower_tmc.regs["MOTOR_TYPE_N_POLE_PAIRS"] = 0x00020032
     # Leader not answering on SPI (unpowered or held in reset)
     leader_tmc.regs["CHIPINFO_SI_TYPE"] = 0
-    assert_start_refused("stepper_x: CHIPINFO_SI_TYPE reads 0x00000000")
+    assert_start_refused("Leader 'stepper_x': CHIPINFO_SI_TYPE reads 0x00000000")
     leader_tmc.regs["CHIPINFO_SI_TYPE"] = 0x34363731
     # Leader holds a different pole-pair count than the host configured
     leader_tmc.regs["MOTOR_TYPE_N_POLE_PAIRS"] = 0x00020004
-    assert_start_refused("stepper_x: MOTOR_TYPE_N_POLE_PAIRS reads 0x00020004")
+    assert_start_refused("Leader 'stepper_x': MOTOR_TYPE_N_POLE_PAIRS reads 0x00020004")
     leader_tmc.regs["MOTOR_TYPE_N_POLE_PAIRS"] = 0x00020032
+    # Undefined top byte is ignored in the comparison
+    leader_tmc.regs["MOTOR_TYPE_N_POLE_PAIRS"] = 0xAB020032
     mcu.cmd_log.clear()
 
     # SYNC_START waits for moves, syncs PID_POSITION_TARGET=ACTUAL, zeroes I gains, latches pos_offset=+50
@@ -818,6 +820,17 @@ def test_host_sync_lifecycle_pause_scope_and_rollback():
     assert follower_tmc.fields["PID_POSITION_I"] == 42
     assert follower_tmc.fields["PID_VELOCITY_I"] == 99
     assert follower_stepper.engaged_history[-1] is False
+
+    # CHIP_CHECK=0 skips the sentinel (bench or simulator with no TMC4671) and says so
+    leader_tmc.fail_on_read = None
+    leader_tmc.regs["CHIPINFO_SI_TYPE"] = 0
+    follower_tmc.regs["MOTOR_TYPE_N_POLE_PAIRS"] = 0
+    with pytest.raises(FakePrinter.command_error):
+        sync.cmd_SYNC_START(FakeGcmd())
+    bypass_gcmd = FakeGcmd({"CHIP_CHECK": 0})
+    sync.cmd_SYNC_START(bypass_gcmd)
+    assert sync._is_sync_active
+    assert any("CHIP_CHECK=0" in m for m in bypass_gcmd.msgs)
 
 
 def test_equalizer_hardening_params_and_sync_tune_presets():

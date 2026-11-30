@@ -124,12 +124,12 @@ The hardware implementation relies on Klipper's per-transaction SPI locking. The
 
 ### 5. Chip-Reset Check and STATUS-Pin Fault Interlock
 
-**Chip-reset check (always on).** Before `SYNC_START` changes anything, it reads `CHIPINFO_SI_TYPE` and `MOTOR_TYPE_N_POLE_PAIRS` on both drivers. It refuses to arm, with an error naming the driver, if:
-- a chip does not read `0x34363731` ("4671");
-- its `MOTOR_TYPE_N_POLE_PAIRS` differs from what the host configured (`0x00020032` for a 50-pole-pair stepper). The power-on value `0x00000001` is reported as a chip reset, for example after a brownout;
+**Chip-reset check (on by default).** Before `SYNC_START` changes anything (no trapq unlink, no follower arming, no feedforward config), it reads `CHIPINFO_SI_TYPE` and `MOTOR_TYPE_N_POLE_PAIRS` on both drivers. It refuses to arm, with an error naming the driver (Leader or Follower) and the values, if:
+- a chip does not read `0x34363731` ("4671"): it is unpowered, held in reset, or SPI reads are failing;
+- its `MOTOR_TYPE_N_POLE_PAIRS` differs from what the host configured (`0x00020032` for a 50-pole-pair stepper), or the configured value is not known. The power-on value `0x00000001` is reported as a chip reset, for example after a brownout. The register's undefined top byte is ignored;
 - the leader and follower report different motor types or pole pairs.
 
-A reset chip has also lost its encoder alignment, so the fix is `FIRMWARE_RESTART`, not just `SYNC_START` again.
+A reset chip has also lost its encoder alignment, so the fix is `FIRMWARE_RESTART`, not just `SYNC_START` again. `SYNC_START_<NAME> CHIP_CHECK=0` skips the check, and says so, for a bench or simulator with no TMC4671 attached; never use it with motors powered. The check runs only at start: a reset *during* active sync is still not detected.
 
 **STATUS-pin fault interlock (`status_interlock: True`, off by default).** The TMC4671 STATUS output asserts when `STATUS_FLAGS & STATUS_MASK` is non-zero. It is the same pin as the homing `diag_pin`, so the interlock needs `diag_pin` set in both `[tmc4671]` sections.
 - While sync is active, `STATUS_MASK` holds only bit 26, `ADC_I_CLIPPED`. Datasheet Rev 2.08 §5 (pp. 67–69) calls the limiter and PWM flags "usual operation" and ADC clipping "a good indicator of wrong or faulty behavior". `aenc_clipped` is left out because the Ouroboros uses an ABN encoder.

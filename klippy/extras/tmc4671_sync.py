@@ -16,9 +16,13 @@ FF_TORQUE_HW_CEILING_LSB = 2750
 REG_PID_TORQUE_FLUX_LIMITS = 0x5E
 # CHIPINFO_SI_TYPE reads ASCII "4671" on a responding TMC4671.
 CHIPINFO_SI_TYPE_TMC4671 = 0x34363731
+# MOTOR_TYPE_N_POLE_PAIRS (0x1B): N_POLE_PAIRS u16 [15:0], MOTOR_TYPE u8
+# [23:16]; bits 31:24 are not defined (Datasheet 19-101065 Rev 1, p. 87), so
+# every comparison ignores them.
+MOTOR_TYPE_N_POLE_PAIRS_MASK = 0x00FFFFFF
 # MOTOR_TYPE_N_POLE_PAIRS power-on value: MOTOR_TYPE 0 (no motor), 1 pole
-# pair (Datasheet Rev 2.08 register reset table). Seeing it means the chip
-# has reset since the host configured it.
+# pair (Datasheet 19-101065 Rev 1 register reset table, p. 115). Seeing it
+# means the chip has reset since the host configured it.
 MOTOR_TYPE_N_POLE_PAIRS_RESET = 0x00000001
 # Running STATUS_MASK for the sync fault interlock: bit 26 ADC_I_CLIPPED.
 # Datasheet Rev 2.08 section 5 (pp. 67-69): the limiter flags (bits 0-18)
@@ -288,7 +292,7 @@ def calc_ff_torque_headroom_lsb(burst_current_ma, drivers):
 
 
 def describe_motor_type_n_pole_pairs(val):
-    val = int(val) & 0xFFFFFFFF
+    val = int(val) & MOTOR_TYPE_N_POLE_PAIRS_MASK
     return "0x%08x (MOTOR_TYPE %d, N_POLE_PAIRS %d)" % (
         val, (val >> 16) & 0xFF, val & 0xFFFF)
 
@@ -298,20 +302,22 @@ def check_driver_identity(driver_name, si_type, live_mtnpp, expected_mtnpp):
 
     ``expected_mtnpp`` is the MOTOR_TYPE_N_POLE_PAIRS value the host
     configured, or None if it is not known (which is itself a problem).
+    The undefined top byte of MOTOR_TYPE_N_POLE_PAIRS is ignored.
     """
     problems = []
     si_type = int(si_type) & 0xFFFFFFFF
     if si_type != CHIPINFO_SI_TYPE_TMC4671:
         problems.append(
             "%s: CHIPINFO_SI_TYPE reads 0x%08x, expected 0x%08x ('4671'); "
-            "the chip is not responding or SPI reads are corrupted"
+            "the chip is not responding (unpowered or held in reset) or SPI "
+            "reads are corrupted"
             % (driver_name, si_type, CHIPINFO_SI_TYPE_TMC4671))
-    live = int(live_mtnpp) & 0xFFFFFFFF
+    live = int(live_mtnpp) & MOTOR_TYPE_N_POLE_PAIRS_MASK
     if expected_mtnpp is None:
         problems.append(
             "%s: the configured MOTOR_TYPE_N_POLE_PAIRS is not known, so a "
             "chip reset cannot be ruled out" % (driver_name,))
-    elif live != (int(expected_mtnpp) & 0xFFFFFFFF):
+    elif live != (int(expected_mtnpp) & MOTOR_TYPE_N_POLE_PAIRS_MASK):
         why = (" (the power-on reset value: the chip has reset since it was "
                "configured)" if live == MOTOR_TYPE_N_POLE_PAIRS_RESET else "")
         problems.append(
@@ -729,23 +735,31 @@ class TMC4671Sync:
     def _verify_driver_identity(self):
         """Refuse to arm if either TMC4671 has reset or does not identify.
 
-        Runs at SYNC_START before anything is changed, while TIM6 is stopped,
-        so the multiplexed CHIPINFO read needs no pause.
+        The single SYNC_START reset check (finding 14a). For each driver:
+        CHIPINFO_SI_TYPE must read "4671", and MOTOR_TYPE_N_POLE_PAIRS must
+        match the value the host configured (the power-on value is called out
+        as a reset). Leader and follower must then report the same motor.
+
+        Runs at SYNC_START before anything is changed (no trapq unlink, no
+        follower arming, no feedforward config), while TIM6 is stopped, so
+        the multiplexed CHIPINFO read needs no pause.
         """
         problems = []
         lives = []
-        for driver, dname in ((self.leader, self.leader_name),
-                              (self.follower, self.follower_name)):
+        for role, driver, dname in (
+                ("Leader", self.leader, self.leader_name),
+                ("Follower", self.follower, self.follower_name)):
             mcu_tmc = driver.mcu_tmc
             si_type = mcu_tmc.get_register("CHIPINFO_SI_TYPE")
             live = mcu_tmc.get_register("MOTOR_TYPE_N_POLE_PAIRS")
             expected = self._configured_register(
                 driver, "MOTOR_TYPE_N_POLE_PAIRS")
-            problems.extend(check_driver_identity(dname, si_type, live, expected))
-            lives.append(int(live) & 0xFFFFFFFF)
+            problems.extend(check_driver_identity(
+                "%s '%s'" % (role, dname), si_type, live, expected))
+            lives.append(int(live) & MOTOR_TYPE_N_POLE_PAIRS_MASK)
         if not problems and lives[0] != lives[1]:
             problems.append(
-                "leader %s and follower %s report different "
+                "Leader '%s' and Follower '%s' report different "
                 "MOTOR_TYPE_N_POLE_PAIRS (%s vs %s); a sync pair needs "
                 "matched motors" % (
                     self.leader_name, self.follower_name,
@@ -1572,8 +1586,14 @@ class TMC4671Sync:
             toolhead.wait_moves()
 
         # Refuse to arm on a reset or unidentified TMC4671 before changing any
-        # state (finding 14a).
-        self._verify_driver_identity()
+        # state (finding 14a). CHIP_CHECK=0 skips this for a bench or
+        # simulator with no TMC4671 attached; never use it with motors powered.
+        if gcmd.get_int("CHIP_CHECK", 1, minval=0, maxval=1):
+            self._verify_driver_identity()
+        else:
+            gcmd.respond_info(
+                f"TMC4671 Sync '{self.name}': CHIP_CHECK=0, skipping the "
+                f"chip identity and reset check.")
 
         follower_unlinked = False
         sync_started = False
