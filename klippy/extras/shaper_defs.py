@@ -293,6 +293,8 @@ def get_zvd_ei_smoother(
 
 
 FLATNESS_WINDOW_ALPHA = 0.70
+FLATNESS_WINDOW_ALPHA_MIN = 0.30
+FLATNESS_WINDOW_ALPHA_MAX = 1.50
 FLATNESS_ZVD_WINDOW_ALPHA = 1.18
 FLATNESS_EI_SPLIT_RATIO = 1.16  # f1 = f / 1.16, f2 = f * 1.16 -> <4.5% PRV across +/-20%
 
@@ -320,8 +322,28 @@ def _flatness_zvd_base_bell_asc():
     ]
 
 
+def flatness_window_alpha(window_alpha=None):
+    """Smoothing window of ``smooth_flatness`` in belt periods (default 0.70).
+
+    The belt-stretch pre-lead makes the motor-side kernel cancel the belt
+    resonance whatever the window, so the window can be traded: shorter rounds
+    corners less but lets more of a belt-frequency error through as ringing and
+    raises the motor acceleration (kernel L1 norm). See usable_accel.py.
+    """
+    if window_alpha is None:
+        return FLATNESS_WINDOW_ALPHA
+    window_alpha = float(window_alpha)
+    if not (FLATNESS_WINDOW_ALPHA_MIN <= window_alpha <= FLATNESS_WINDOW_ALPHA_MAX):
+        raise ValueError(
+            "smooth_flatness window must be between %.2f and %.2f belt periods"
+            % (FLATNESS_WINDOW_ALPHA_MIN, FLATNESS_WINDOW_ALPHA_MAX)
+        )
+    return window_alpha
+
+
 def get_flatness_bell_smoother(
-    shaper_freq, damping_ratio_unused=None, normalize_coeffs=True
+    shaper_freq, damping_ratio_unused=None, normalize_coeffs=True,
+    window_alpha=None
 ):
     """Pure C2-smooth sextic bell w0(tau) = (35/16)*(1 - 4*tau^2)^3.
 
@@ -342,12 +364,13 @@ def get_flatness_bell_smoother(
         scale * 1.0,
     ]
     return init_smoother(
-        coeffs, FLATNESS_WINDOW_ALPHA / shaper_freq, normalize_coeffs
+        coeffs, flatness_window_alpha(window_alpha) / shaper_freq,
+        normalize_coeffs
     )
 
 
 def get_flatness_smoother(
-    shaper_freq, damping_ratio=None, normalize_coeffs=True
+    shaper_freq, damping_ratio=None, normalize_coeffs=True, window_alpha=None
 ):
     """C4 snap-limited differential-flatness polynomial smoother.
 
@@ -359,8 +382,11 @@ def get_flatness_smoother(
     primary belt resonance and pre-leads inertial belt stretch with ~37% less
     corner rounding than ``smooth_mzv`` (1.0x accel on normal moves; up to
     1.17x L1 peak on rapid short zig-zags).
+
+    ``window_alpha`` replaces the 0.70 window (in belt periods); see
+    ``flatness_window_alpha()``.
     """
-    alpha = FLATNESS_WINDOW_ALPHA
+    alpha = flatness_window_alpha(window_alpha)
     zeta = 0.05 if damping_ratio is None else float(damping_ratio)
     scale = 35.0 / 16.0
     inv_w2 = 1.0 / ((2.0 * math.pi * alpha) ** 2)
@@ -374,6 +400,32 @@ def get_flatness_smoother(
         scale * (-12.0 + 576.0 * inv_w2),
         scale * (-24.0 * damp_c),
         scale * (1.0 - 24.0 * inv_w2),
+    ]
+    return init_smoother(coeffs, alpha / shaper_freq, normalize_coeffs)
+
+
+def get_flatness_stretch_kernel(
+    shaper_freq, normalize_coeffs=True, window_alpha=None
+):
+    """The belt-stretch term of ``smooth_flatness`` on its own.
+
+    ``(1 / omega_n^2) * d^2/dt^2`` applied to the sextic bell, as polynomial
+    coefficients over the same window as ``get_flatness_smoother``. It
+    integrates to zero: convolved with a trajectory it gives
+    ``acceleration / omega_n^2``, the belt stretch, in position units. The
+    step generator adds a share of it that follows a belt-frequency map (see
+    belt_frequency_map.py); the kernel's area must not be normalised.
+    """
+    alpha = flatness_window_alpha(window_alpha)
+    scale = 35.0 / 16.0
+    inv_w2 = 1.0 / ((2.0 * math.pi * alpha) ** 2)
+    # Descending powers of tau = u / t_sm (tau^4 .. tau^0)
+    coeffs = [
+        scale * (-1920.0 * inv_w2),
+        0.0,
+        scale * (576.0 * inv_w2),
+        0.0,
+        scale * (-24.0 * inv_w2),
     ]
     return init_smoother(coeffs, alpha / shaper_freq, normalize_coeffs)
 

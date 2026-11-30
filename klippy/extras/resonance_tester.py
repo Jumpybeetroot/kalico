@@ -573,6 +573,18 @@ class ResonanceTester:
             "FREQ_SPREAD", None, minval=0.0, maxval=0.5
         )
 
+        # Optional toolhead-side recommendation (stock results are unchanged)
+        usable = gcmd.get_int("USABLE_ACCEL", 0, minval=0, maxval=1)
+        mapped_spread = gcmd.get_float(
+            "MAPPED_SPREAD", None, minval=0.0, maxval=0.5
+        )
+        bed_spread = gcmd.get_float("BED_SPREAD", None, minval=0.0, maxval=0.5)
+        max_motor_accel = gcmd.get_float(
+            "MAX_MOTOR_ACCEL", None, minval=1.0, maxval=20.0
+        )
+        # A [belt_frequency_map] supplies both spreads unless given here
+        belt_map = self.printer.lookup_object("belt_frequency_map", None)
+
         name_suffix = gcmd.get("NAME", time.strftime("%Y%m%d_%H%M%S"))
         if not self.is_valid_name_suffix(name_suffix):
             raise gcmd.error("Invalid NAME parameter")
@@ -622,6 +634,26 @@ class ResonanceTester:
             helper.save_params(
                 configfile, axis_name, best_shaper.name, best_shaper.freq
             )
+            if usable:
+                axis_mapped, axis_bed = mapped_spread, bed_spread
+                if belt_map is not None:
+                    if axis_mapped is None:
+                        axis_mapped = belt_map.get_residual_spread()
+                    if axis_bed is None:
+                        axis_bed = max(
+                            belt_map.get_spread(axis_name), axis_mapped
+                        )
+                helper.find_usable_accel(
+                    calibration_data[axis],
+                    all_shapers,
+                    scv=scv,
+                    max_freq=max_freq,
+                    mapped_spread=axis_mapped,
+                    bed_spread=axis_bed,
+                    max_motor_accel_factor=max_motor_accel,
+                    logger=gcmd.respond_info,
+                    axis=axis_name,
+                )
             csv_name = self.save_calibration_data(
                 "calibration_data",
                 name_suffix,

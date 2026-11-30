@@ -79,6 +79,10 @@ def calibrate_shaper(
     test_damping_ratios,
     max_freq,
     freq_spread=None,
+    usable_accel=False,
+    mapped_spread=None,
+    bed_spread=None,
+    max_motor_accel=None,
 ):
     helper = shaper_calibrate.ShaperCalibrate(printer=None)
     if isinstance(datas[0], shaper_calibrate.CalibrationData):
@@ -111,6 +115,17 @@ def calibrate_shaper(
         )
         return None, None, None
     print("Recommended shaper is %s @ %.1f Hz" % (shaper.name, shaper.freq))
+    if usable_accel:
+        helper.find_usable_accel(
+            calibration_data,
+            all_shapers,
+            scv=scv,
+            max_freq=max_freq,
+            mapped_spread=mapped_spread,
+            bed_spread=bed_spread,
+            max_motor_accel_factor=max_motor_accel,
+            logger=print,
+        )
     if csv_output is not None:
         helper.save_calibration_data(csv_output, calibration_data, all_shapers)
     return shaper.name, all_shapers, calibration_data
@@ -308,6 +323,39 @@ def main():
         + "case over it (default: 0.123 for the smooth_flatness* "
         + "smoothers, 0 for all others)",
     )
+    opts.add_option(
+        "--usable_accel",
+        action="store_true",
+        dest="usable_accel",
+        default=False,
+        help="also print the toolhead-side acceleration recommendation "
+        + "(corner rounding and ringing as the toolhead sees them, "
+        + "anchored to smooth_mzv at its stock max_accel)",
+    )
+    opts.add_option(
+        "--mapped_spread",
+        type="float",
+        dest="mapped_spread",
+        default=None,
+        help="belt frequency error left by a belt-frequency map, as a +/- "
+        + "fraction (e.g. 0.03); default: no map, the whole bed spread",
+    )
+    opts.add_option(
+        "--bed_spread",
+        type="float",
+        dest="bed_spread",
+        default=None,
+        help="belt frequency spread of an unmapped bed as a +/- fraction "
+        + "(default 0.123)",
+    )
+    opts.add_option(
+        "--max_motor_accel",
+        type="float",
+        dest="max_motor_accel",
+        default=None,
+        help="largest motor acceleration, as a multiple of the commanded "
+        + "one, a smooth_flatness window may ask for (default 2.0)",
+    )
     options, args = opts.parse_args()
     if len(args) < 1:
         opts.error("Incorrect number of arguments")
@@ -382,6 +430,10 @@ def main():
         test_damping_ratios=test_damping_ratios,
         max_freq=max_freq,
         freq_spread=options.freq_spread,
+        usable_accel=options.usable_accel,
+        mapped_spread=options.mapped_spread,
+        bed_spread=options.bed_spread,
+        max_motor_accel=options.max_motor_accel,
     )
     if selected_shaper is None:
         return

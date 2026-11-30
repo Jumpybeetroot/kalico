@@ -9,7 +9,7 @@ import math
 import multiprocessing
 import traceback
 
-from . import shaper_defs
+from . import shaper_defs, usable_accel
 
 MIN_FREQ = 5.0
 MAX_FREQ = 200.0
@@ -29,6 +29,11 @@ AUTOTUNE_SHAPERS = [
     "ei",
     "2hump_ei",
 ]
+
+def usable_accel_reference():
+    """Smoother the toolhead-side recommendation is anchored to."""
+    return "smooth_mzv"
+
 
 ######################################################################
 # Frequency response calculation and shaper auto-tuning
@@ -754,6 +759,112 @@ class ShaperCalibrate:
                 # or it improves the score and smoothing (by 5% and 10% resp.)
                 best_shaper = shaper
         return best_shaper, all_shapers
+
+    def find_usable_accel(
+        self,
+        calibration_data,
+        all_shapers=(),
+        damping_ratio=None,
+        scv=None,
+        max_freq=None,
+        mapped_spread=None,
+        bed_spread=None,
+        max_motor_accel_factor=None,
+        plant_freq=None,
+        logger=None,
+        axis=None,
+    ):
+        """Toolhead-side acceleration recommendation (see usable_accel.py).
+
+        Stock results are not changed. The anchor is smooth_mzv as stock
+        calibration fits it to this data; fitted smoothers in ``all_shapers``
+        are scored as fixed kernels, and smooth_flatness is scored at every
+        window against ``mapped_spread`` (the residual of a belt-frequency
+        map, or the whole bed when None). Returns the usable_accel.recommend()
+        result, or None when the data has no usable resonance peak.
+        """
+        np = self.numpy
+        max_freq = max_freq or MAX_FREQ
+        freq_bins = calibration_data.freq_bins
+        psd = calibration_data.psd_sum
+        peak_freq, peak_damping = usable_accel.estimate_resonance(
+            np, freq_bins, psd, MIN_FREQ, max_freq
+        )
+        if plant_freq is None:
+            plant_freq = peak_freq
+        if plant_freq is None:
+            if logger is not None:
+                logger(
+                    "Toolhead-side recommendation skipped: no resonance peak "
+                    "found in the calibration data"
+                )
+            return None
+        if damping_ratio is None:
+            damping_ratio = (
+                peak_damping if peak_damping is not None else 0.05
+            )
+        damping_ratio = min(0.3, max(0.01, damping_ratio))
+        scv = 5.0 if scv is None else scv
+        smoother_cfgs = {cfg.name: cfg for cfg in shaper_defs.INPUT_SMOOTHERS}
+        fit_damping = shaper_defs.DEFAULT_DAMPING_RATIO
+        reference = None
+        for res in all_shapers:
+            if res.name == usable_accel_reference():
+                reference = res
+        if reference is None:
+            reference = self.background_process_exec(
+                self.fit_shaper,
+                (
+                    smoother_cfgs[usable_accel_reference()],
+                    calibration_data,
+                    None,
+                    None,
+                    scv,
+                    None,
+                    None,
+                    max_freq,
+                    estimate_smoother,
+                    self._get_smoother_smoothing,
+                    0.0,
+                ),
+            )
+        ref_smoother = smoother_cfgs[reference.name].init_func(
+            reference.freq, fit_damping
+        )
+        fitted = [
+            (res.name, smoother_cfgs[res.name].init_func(res.freq, fit_damping))
+            for res in all_shapers
+            if res.name in smoother_cfgs and res.name != reference.name
+        ]
+        result = usable_accel.recommend(
+            np,
+            estimate_smoother,
+            lambda freq, zeta, window: shaper_defs.get_flatness_smoother(
+                freq, zeta, window_alpha=window
+            ),
+            plant_freq,
+            damping_ratio,
+            ref_smoother,
+            reference.max_accel,
+            fitted=fitted,
+            bed_spread=(
+                usable_accel.DEFAULT_BED_SPREAD
+                if bed_spread is None
+                else bed_spread
+            ),
+            mapped_spread=mapped_spread,
+            max_motor_accel_factor=(
+                usable_accel.DEFAULT_MAX_MOTOR_ACCEL_FACTOR
+                if max_motor_accel_factor is None
+                else max_motor_accel_factor
+            ),
+        )
+        result["reference_name"] = reference.name
+        result["reference_freq"] = reference.freq
+        if logger is not None:
+            for line in usable_accel.format_report(result, axis=axis):
+                logger(line)
+        return result
 
     def save_params(self, configfile, axis, shaper_name, shaper_freq):
         if axis == "xy":
