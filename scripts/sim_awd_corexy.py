@@ -25,9 +25,13 @@ Usage:
 """
 
 import argparse
+import copy
 import ctypes
+import hashlib
 import importlib
+import json
 import math
+import os
 import pathlib
 import subprocess
 import sys
@@ -377,6 +381,36 @@ void sim_set_damping(const DampCfg *cfg, DampOut *out) {
     g_damp_out = (cfg && out) ? out : NULL;
 }
 
+// ---- Suite 7 (--machines) support: inert unless sim_set_machine() installs a config ----
+
+typedef struct {
+    double m_load_kg;       // load carried by this belt loop (kg)
+    double i_max_lsb;       // FOC torque limit PID_TORQUE_FLUX_LIMITS (LSB)
+    double v_bus_eff;       // usable DQ bus voltage (V)
+    double step_run_a;      // open-loop stepper run current (A)
+    double step_damp;       // open-loop rotor damping about the commanded speed (N s/m per motor)
+    double pos_bw_hz;       // FOC position-loop bandwidth (Hz); the other suites use 25
+    int n_motors;           // motors on this belt loop: 1 (2WD) or 2 (AWD)
+    int drive;              // 0 = TMC4671 FOC cascade, 1 = open-loop stepper
+    int ff_single;          // FOC without sync: run the firmware feedforward step per motor
+} MachineCfg;
+
+typedef struct {
+    double peak_cur_ma;     // peak torque / phase current per motor (mA)
+    double peak_load_angle; // open-loop: peak |electrical load angle| as a fraction of pi/2
+    int lost_sync;          // open-loop: the load angle passed pi (lost steps)
+    int limit_steps;        // FOC: PWM steps with the torque target on its limit
+    int nonfinite;
+} MachineOut;
+
+static const MachineCfg *g_mach_cfg = NULL;
+static MachineOut *g_mach_out = NULL;
+
+void sim_set_machine(const MachineCfg *cfg, MachineOut *out) {
+    g_mach_cfg = (cfg && out) ? cfg : NULL;
+    g_mach_out = (cfg && out) ? out : NULL;
+}
+
 static int solve_small(double *G, double *b, int n) {
     for (int i = 0; i < n; i++) {
         int p = i;
@@ -588,15 +622,25 @@ void run_sim_1d(
     const double ma_per_lsb = 1.272;
     const double kt = motor_kt;
     const double j_motor = motor_j;
-    const double m_head = 0.50;
+    // --machines suite config (mc == NULL for every other suite: no effect on them)
+    const MachineCfg *mc = g_mach_cfg;
+    MachineOut *mout = g_mach_out;
+    const int single = mc && mc->n_motors == 1;
+    const int open_loop = mc && mc->drive == 1;
+    if (mout) memset(mout, 0, sizeof(*mout));
+    const double m_head = mc ? mc->m_load_kg : 0.50;
     const double omega_b = 2.0 * M_PI * plant_freq_hz;
     const double k_half = 0.5 * m_head * omega_b * omega_b;
     const double c_half = 0.5 * (2.0 * plant_zeta * omega_b * m_head);
-    const double v_bus_eff = 48.0 * (31440.0 / 32768.0); // 46.055 V Ouroboros PIDOUT_UQ_UD_LIMITS
+    // One motor per belt loop (2WD) carries the whole belt stiffness
+    const double k_lead = single ? 2.0 * k_half : k_half;
+    const double c_lead = single ? 2.0 * c_half : c_half;
+    const double v_bus_eff = mc ? mc->v_bus_eff
+        : 48.0 * (31440.0 / 32768.0); // 46.055 V Ouroboros PIDOUT_UQ_UD_LIMITS
 
-    const double kp_pos_rpm_per_cnt = 2.0 * M_PI * 25.0 * (60.0 / 65536.0);
+    const double kp_pos_rpm_per_cnt = 2.0 * M_PI * (mc ? mc->pos_bw_hz : 25.0) * (60.0 / 65536.0);
     const double kp_vel_lsb_per_rpm = 16.0;
-    const double i_max_lsb = 2750.0; // 3.5 A burst
+    const double i_max_lsb = mc ? mc->i_max_lsb : 2750.0; // 3.5 A burst
     const double dt = 1.0 / 25000.0;
     const double i_alpha = 1.0 - exp(-2.0 * M_PI * 1300.0 * dt);
 
@@ -635,6 +679,19 @@ void run_sim_1d(
     double ring_min_x = 1e9, ring_max_x = -1e9;
     uint32_t rng = 0x12345678u;
     int mode_drop_checked = 0;
+
+    // --machines: firmware feedforward step run per motor when there is no sync pair
+    struct tmc4671_sync_s ffs;
+    memset(&ffs, 0, sizeof(ffs));
+    ffs.ff_vel_gain_q16 = ff_vel_gain_q16;
+    ffs.ff_accel_gain_q16 = ff_accel_gain_q16;
+    ffs.ff_accel_lpf_alpha_q16 = ff_accel_lpf_alpha_q16;
+    ffs.ff_max_vel = ff_max_vel;
+    ffs.ff_max_torque_lsb = ff_max_torque_lsb;
+    uint32_t ffs_prev_tgt = 0;
+    int32_t ffs_prev_delta = 0;
+    int ffs_ticks = 0;
+    double step_prev_cmd_m = 0.0;
 
     // --damping suite state (dc == NULL for every other suite: no effect on them)
     const DampCfg *dc = g_damp_cfg;
@@ -703,6 +760,27 @@ void run_sim_1d(
                 out->post_fault_trq_ff_f = vtmc[1].torque_offset;
                 mode_drop_checked = 1;
             }
+        }
+
+        if (mc && mc->ff_single && !enable_sync && !open_loop && (step % 25 == 0)) {
+            // Same 1 kHz tick and the same tmc4671_ff_step() the sync ISR uses, driven
+            // from each motor's own position target instead of a leader/follower pair
+            uint32_t tgt = (uint32_t)vtmc[0].pos_target;
+            int32_t delta = (int32_t)(tgt - ffs_prev_tgt);
+            int64_t accel_cnt = (int64_t)delta - (int64_t)ffs_prev_delta;
+            int32_t v_ff = 0;
+            int16_t t_ff = 0;
+            tmc4671_ff_step(&ffs, delta, ffs_ticks >= 1, accel_cnt, ffs_ticks >= 2,
+                            &v_ff, &t_ff);
+            for (int m = 0; m < 2; m++) {
+                if (ffs_ticks >= 1) vtmc[m].vel_offset = v_ff;
+                vtmc[m].torque_offset = t_ff;
+                int16_t a_t = t_ff < 0 ? (int16_t)-t_ff : t_ff;
+                if (a_t > vtmc[m].max_abs_trq_ff) vtmc[m].max_abs_trq_ff = a_t;
+            }
+            ffs_prev_tgt = tgt;
+            ffs_prev_delta = delta;
+            if (ffs_ticks < 2) ffs_ticks++;
         }
 
         if (dc) {
@@ -801,6 +879,9 @@ void run_sim_1d(
             double t_filt = run_biquad_q29(&vtmc[m], t_raw, bq_a1, bq_a2, bq_b0, bq_b1, bq_b2);
             // TMC4671 datasheet Fig. 32: PID_TORQUE_FLUX_LIMITS clips the torque
             // target only; PID_TORQUE_FLUX_OFFSET (0x65) is added after the limiter.
+            if (mout && !open_loop && (m == 0 || !single) && t_now >= 0.35
+                && (t_filt >= i_max_lsb || t_filt <= -i_max_lsb))
+                mout->limit_steps++;
             if (t_filt > i_max_lsb) t_filt = i_max_lsb;
             else if (t_filt < -i_max_lsb) t_filt = -i_max_lsb;
             double t_cmd = t_filt + (double)vtmc[m].torque_offset;
@@ -827,10 +908,37 @@ void run_sim_1d(
         double v_belt_L = vL + (runout_m / r_p) * cos(thetaL) * vL;
         double v_belt_F = vF - (runout_m / r_p) * cos(thetaF) * vF;
 
-        double F_L = k_half * (belt_L - xH) + c_half * (v_belt_L - vH);
+        double F_L = k_lead * (belt_L - xH) + c_lead * (v_belt_L - vH);
         double F_F = k_half * (belt_F - xH) + c_half * (v_belt_F - vH);
+        if (single) F_F = 0.0;
         double F_em_L = (iL_lsb * ma_per_lsb * 1e-3) * kt / r_p;
         double F_em_F = (iF_lsb * ma_per_lsb * 1e-3) * kt / r_p;
+        if (open_loop) {
+            // Open-loop stepper: the rotor hangs on a magnetic spring around the commanded
+            // position, torque = kt * I * sin(pole pairs * mechanical angle error). No
+            // feedback; the available current falls with speed through the bus limit.
+            double x_cmd_m = cmd_mm * 1e-3;
+            double v_cmd_m = (x_cmd_m - step_prev_cmd_m) / dt;
+            step_prev_cmd_m = x_cmd_m;
+            double xm[2] = { xL, xF + static_off_m }, vm[2] = { vL, vF }, fem[2];
+            for (int m = 0; m < 2; m++) {
+                double delta = motor_npp * (x_cmd_m - xm[m]) / r_p;
+                double i_av = apply_48v_dq_bus_limit(
+                    mc->step_run_a, fabs(vm[m]) / r_p, v_bus_eff,
+                    motor_r_ohm, motor_l_h, motor_npp, motor_kt, NULL);
+                if (i_av < 0.0) i_av = 0.0;
+                fem[m] = kt * i_av * sin(delta) / r_p - mc->step_damp * (vm[m] - v_cmd_m);
+                if (m == 0 || !single) {
+                    double frac = fabs(delta) / (0.5 * M_PI);
+                    if (frac > mout->peak_load_angle) mout->peak_load_angle = frac;
+                    if (fabs(delta) > M_PI) mout->lost_sync = 1;
+                }
+            }
+            F_em_L = fem[0];
+            F_em_F = fem[1];
+            // Both phases carry the run current whatever the load: no "fighting" to report
+            iL_lsb = iF_lsb = mc->step_run_a * 1e3 / ma_per_lsb;
+        }
         double m_rot = j_motor / (r_p * r_p);
 
         double aL = (F_em_L - F_L - 0.15 * vL) / m_rot;
@@ -845,6 +953,15 @@ void run_sim_1d(
             vF += aF * dt; xF += vF * dt;
         }
         vH += aH * dt; xH += vH * dt;
+        if (single) {
+            // No second motor on this loop: mirror the first so pair metrics read zero
+            xF = xL; vF = vL; iF_lsb = iL_lsb;
+        }
+        if (mout) {
+            double cur_ma = fabs(iL_lsb) * ma_per_lsb;
+            if (cur_ma > mout->peak_cur_ma) mout->peak_cur_ma = cur_ma;
+            if (!isfinite(xH) || !isfinite(xL) || !isfinite(xF)) mout->nonfinite = 1;
+        }
         if (dc && dc->tap_time > 0.0 && step == (int)(dc->tap_time / dt))
             vH += dc->tap_dv; // --damping only: unplanned disturbance on the load (a tap)
 
@@ -1268,6 +1385,8 @@ void run_sim_2d_corexy(
     ]
     lib.sim_set_damping.argtypes = [ctypes.POINTER(DampCfg), ctypes.POINTER(DampOut)]
     lib.sim_set_damping.restype = None
+    lib.sim_set_machine.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.sim_set_machine.restype = None
     lib.fit_decay_sinusoid.argtypes = [
         ctypes.POINTER(ctypes.c_double), ctypes.c_int, ctypes.c_double,
         ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
@@ -2226,6 +2345,529 @@ def run_suite_damping(lib, sd, bq, ts, rot_dist_mm=40.0, hw_specs=None, accels=(
     return results
 
 
+# ---- Suite 7 (--machines): multi-machine comparison from PrintSim specs ----
+#
+# One PrintSim spec describes a machine for both tools: PrintSim supplies the
+# moving masses, the per-axis stiffness breakdown and the motor; this simulator
+# runs the real firmware code on that machine as 2WD or AWD, with open-loop
+# steppers or the TMC4671 FOC cascade, and reports the highest acceleration at
+# which the toolhead corner error stays under a limit.
+
+MACHINE_ACCEL_GRID = (10000.0, 15000.0, 20000.0, 25000.0, 30000.0, 40000.0, 50000.0,
+                      60000.0, 80000.0, 100000.0, 125000.0, 150000.0, 200000.0)
+MACHINE_FOC_BURST_A = 3.5          # Ouroboros / TMC4671 current ceiling
+MACHINE_FOC_BURST_RATIO = 1.4      # burst current as a multiple of the motor's rated current
+MACHINE_FF_CLAMP_FRACTION = 0.6    # share of the burst current reserved for torque feedforward
+MACHINE_STEPPER_ZETA = 0.08        # assumed damping ratio of the rotor on its magnetic spring
+MACHINE_STEPPER_BUS_FRACTION = 0.95
+MACHINE_POS_BW_HZ = 25.0           # FOC position-loop bandwidth used by every other suite
+MACHINE_REF_ACCEL = 25000.0        # fixed acceleration reported next to the usable figure
+DEFAULT_PRINTSIM_SPEC = "examples/voron_monolith_awd.yaml"
+DEFAULT_MACHINES = (
+    ("Monolith 2WD (stand-in: AWD preset switched to 2WD)", DEFAULT_PRINTSIM_SPEC,
+     {"gantry.drive_mode": "2wd"}),
+    ("Monolith AWD preset", DEFAULT_PRINTSIM_SPEC, {}),
+)
+# (label, drive, feedforward, smoother)
+MACHINE_CONFIGS = (
+    ("Open-loop steppers, smooth_mzv", "stepper", False, "smooth_mzv"),
+    ("Open-loop steppers, smooth_flatness_zvd", "stepper", False, "smooth_flatness_zvd"),
+    ("FOC, no feedforward, smooth_mzv", "foc", False, "smooth_mzv"),
+    ("FOC + feedforward, smooth_mzv", "foc", True, "smooth_mzv"),
+    ("FOC + feedforward, smooth_flatness_zvd", "foc", True, "smooth_flatness_zvd"),
+    ("FOC + feedforward, smooth_flatness_ei", "foc", True, "smooth_flatness_ei"),
+)
+
+
+class MachineCfg(ctypes.Structure):
+    _fields_ = [
+        ("m_load_kg", ctypes.c_double),
+        ("i_max_lsb", ctypes.c_double),
+        ("v_bus_eff", ctypes.c_double),
+        ("step_run_a", ctypes.c_double),
+        ("step_damp", ctypes.c_double),
+        ("pos_bw_hz", ctypes.c_double),
+        ("n_motors", ctypes.c_int),
+        ("drive", ctypes.c_int),
+        ("ff_single", ctypes.c_int),
+    ]
+
+
+class MachineOut(ctypes.Structure):
+    _fields_ = [
+        ("peak_cur_ma", ctypes.c_double),
+        ("peak_load_angle", ctypes.c_double),
+        ("lost_sync", ctypes.c_int),
+        ("limit_steps", ctypes.c_int),
+        ("nonfinite", ctypes.c_int),
+    ]
+
+
+def default_printsim_dir():
+    env = os.environ.get("PRINTSIM_DIR")
+    return pathlib.Path(env) if env else REPO_ROOT.parent / "printsim"
+
+
+def parse_machine_arg(text):
+    """Parse ``LABEL=SPEC[,dotted.key=value,...]`` into (label, spec, overrides)."""
+    label, sep, rest = text.partition("=")
+    if not sep or not label.strip() or not rest.strip():
+        raise ValueError(f"--machine expects LABEL=SPEC[,key=value,...], got '{text}'")
+    parts = [part.strip() for part in rest.split(",")]
+    overrides = {}
+    for item in parts[1:]:
+        key, sep, val = item.partition("=")
+        if not sep or not key.strip():
+            raise ValueError(f"--machine override '{item}' is not key=value")
+        overrides[key.strip()] = _parse_scalar(val.strip())
+    return label.strip(), parts[0], overrides
+
+
+def _parse_scalar(val):
+    if val.lower() in ("true", "false"):
+        return val.lower() == "true"
+    for cast in (int, float):
+        try:
+            return cast(val)
+        except ValueError:
+            pass
+    return val
+
+
+def apply_spec_overrides(spec, overrides):
+    """Return a deep copy of a PrintSim spec dict with dotted-path overrides set."""
+    out = copy.deepcopy(spec)
+    for path, value in (overrides or {}).items():
+        node = out
+        keys = path.split(".")
+        for key in keys[:-1]:
+            node = node.setdefault(key, {})
+        node[keys[-1]] = value
+    return out
+
+
+def run_printsim_evaluate(spec, printsim_dir=None):
+    """Evaluate a PrintSim spec dict with the PrintSim CLI and return its JSON.
+
+    Results are cached per spec content in the system temp directory, because
+    one evaluation takes a few seconds and the suite asks for the same machines
+    repeatedly.
+    """
+    import yaml
+
+    printsim_dir = pathlib.Path(printsim_dir or default_printsim_dir())
+    text = yaml.safe_dump(spec, sort_keys=True)
+    key = hashlib.sha1(text.encode()).hexdigest()[:16]
+    cache_dir = pathlib.Path(tempfile.gettempdir()) / "kalico_sim_printsim_cache"
+    cache_file = cache_dir / f"{key}.json"
+    if cache_file.exists():
+        try:
+            return json.loads(cache_file.read_text())
+        except ValueError:
+            pass
+    if not (printsim_dir / "pyproject.toml").exists():
+        raise RuntimeError(
+            f"PrintSim not found at {printsim_dir}; set PRINTSIM_DIR or pass --printsim-dir")
+    with tempfile.TemporaryDirectory() as tmp:
+        spec_file = pathlib.Path(tmp) / "machine.yaml"
+        spec_file.write_text(text)
+        proc = subprocess.run(
+            ["uv", "run", "printsim", "evaluate", str(spec_file), "--json"],
+            cwd=str(printsim_dir), capture_output=True, text=True,
+        )
+    start = proc.stdout.find("{")
+    if proc.returncode != 0 or start < 0:
+        raise RuntimeError(
+            "printsim evaluate failed:\n" + (proc.stderr or proc.stdout)[-800:])
+    result = json.loads(proc.stdout[start:])
+    keep = {
+        "geometry": {"mass_summary": result["geometry"]["mass_summary"]},
+        "modal_fea": {k: result["modal_fea"].get(k) for k in ("shaper_x", "shaper_y")},
+        "kinematics": {k: result["kinematics"].get(k) for k in (
+            "drive_mode", "xy_motor_count", "pulley_circumference_mm")},
+    }
+    graphs = result["modal_fea"].get("shaper_graphs") or {}
+    keep["modal_fea"]["damping"] = {
+        ax: (graphs.get(ax) or {}).get("damping_ratio") for ax in ("x", "y")}
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_file.write_text(json.dumps(keep))
+    return keep
+
+
+def locked_rotor_freq(shaper):
+    """Locked-rotor axis frequency from PrintSim's stiffness breakdown.
+
+    PrintSim reports the belt, bracket and structural stiffness of an axis each
+    as the frequency it would give the moving mass alone. With the rotor held,
+    those compliances act in series; the motor's own compliance is left out
+    because the simulator models the motor explicitly.
+    """
+    inv = 0.0
+    for key in ("belt_freq_hz", "bracket_freq_hz", "structural_freq_hz"):
+        f = float(shaper.get(key) or 0.0)
+        if f > 0.0:
+            inv += 1.0 / (f * f)
+    if inv <= 0.0:
+        raise ValueError("PrintSim result has no belt, bracket or structural frequency")
+    return 1.0 / math.sqrt(inv)
+
+
+def machine_from_printsim(label, spec, evald):
+    """Build the simulator's machine description from a PrintSim spec + result."""
+    kin_spec = spec.get("kinematics") or {}
+    motor = kin_spec.get("xy_stepper") or {}
+    kin = evald["kinematics"]
+    n_motors = int(kin.get("xy_motor_count") or (4 if kin.get("drive_mode") == "awd" else 2))
+    if n_motors not in (2, 4):
+        raise ValueError(f"{label}: unsupported XY motor count {n_motors}")
+    masses = evald["geometry"]["mass_summary"]
+    rated = float(motor.get("rated_current_a", 2.5))
+    axes = {}
+    for ax in ("x", "y"):
+        shaper = evald["modal_fea"]["shaper_" + ax]
+        zeta = (evald["modal_fea"].get("damping") or {}).get(ax)
+        axes[ax] = {
+            "mass_kg": float(masses[ax + "_moving_mass_g"]) * 1e-3,
+            "freq_hz": locked_rotor_freq(shaper),
+            "zeta": float(zeta) if zeta else 0.05,
+            "printsim_freq_hz": float(shaper.get("effective_freq_hz") or 0.0),
+            "printsim_max_accel": float(shaper.get("max_accel_mm_s2") or 0.0),
+            "printsim_shaper": str(shaper.get("recommended_shaper") or ""),
+        }
+    return {
+        "label": label,
+        "n_motors": n_motors,
+        "drive_mode": "awd" if n_motors == 4 else "2wd",
+        "spec_drive": "stepper"
+        if kin_spec.get("drive_type", "open_loop_stepper") == "open_loop_stepper" else "foc",
+        "rot_dist_mm": float(kin.get("pulley_circumference_mm") or 40.0),
+        "axes": axes,
+        "motor": {
+            "name": str(motor.get("name", "unnamed motor")),
+            "hold_torque_nm": float(motor.get("holding_torque_nm", 0.55)),
+            "rated_a": rated,
+            "run_a": float(motor.get("run_current_a", rated)),
+            "r_ohm": float(motor.get("phase_resistance_ohm", 1.2)),
+            "l_h": float(motor.get("inductance_mh", 1.6)) * 1e-3,
+            "npp": float(motor.get("steps_per_rev", 200)) / 4.0,
+            "j_kg_m2": float(motor.get("rotor_inertia_kg_m2", 8.2e-6)),
+            "v_supply": float(motor.get("supply_voltage_v", 48.0)),
+        },
+    }
+
+
+def load_printsim_machine(label, spec_path, overrides=None, printsim_dir=None, evaluate=None):
+    """Load one machine: read the PrintSim YAML spec, apply overrides, evaluate it."""
+    import yaml
+
+    printsim_dir = pathlib.Path(printsim_dir or default_printsim_dir())
+    path = pathlib.Path(spec_path)
+    if not path.is_absolute() and not path.exists():
+        path = printsim_dir / path
+    spec = apply_spec_overrides(yaml.safe_load(path.read_text()), overrides)
+    evald = (evaluate or run_printsim_evaluate)(spec, printsim_dir)
+    return machine_from_printsim(label, spec, evald)
+
+
+def machine_loop_params(mach, axis):
+    """Per-belt-loop quantities for one axis of a CoreXY machine.
+
+    A pure X or Y move shares the moving mass equally between the two belt
+    loops, and each loop has one motor (2WD) or two (AWD).
+    """
+    m = mach["motor"]
+    r_p = (mach["rot_dist_mm"] * 1e-3) / (2.0 * math.pi)
+    n_loop = mach["n_motors"] // 2
+    m_loop = 0.5 * mach["axes"][axis]["mass_kg"]
+    m_rot = m["j_kg_m2"] / (r_p * r_p)
+    kt = m["hold_torque_nm"] / m["rated_a"]
+    f_lr = mach["axes"][axis]["freq_hz"]
+    k_belt = m_loop * (2.0 * math.pi * f_lr) ** 2
+    # Open-loop stepper: linearised magnetic spring of one motor, at the belt
+    k_motor = m["npp"] * kt * m["run_a"] / (r_p * r_p)
+    # Lowest mode of rotor(s)-on-magnetic-spring + belt + load: what a resonance
+    # test on the open-loop machine would report
+    m1, k1 = n_loop * m_rot, n_loop * k_motor
+    b = (k1 + k_belt) / m1 + k_belt / m_loop
+    c = k1 * k_belt / (m1 * m_loop)
+    w2 = 0.5 * (b - math.sqrt(max(b * b - 4.0 * c, 0.0)))
+    return {
+        "r_p": r_p, "n_loop": n_loop, "m_loop": m_loop, "m_rot": m_rot, "kt": kt,
+        "f_locked": f_lr, "f_stepper": math.sqrt(w2) / (2.0 * math.pi),
+        "k_motor": k_motor,
+        # Inertial current per motor per m/s^2: its own rotor plus its share of the load
+        "aff_ma": (m_rot + m_loop / n_loop) * r_p / kt * 1000.0,
+    }
+
+
+def machine_current_limits(mach, feedforward):
+    """(torque limit mA, feedforward clamp mA) for the FOC cascade.
+
+    The TMC4671 adds the 0x65 offset after the torque limiter, so the two have
+    to share the burst current: limit + clamp == burst.
+    """
+    burst = min(MACHINE_FOC_BURST_A, MACHINE_FOC_BURST_RATIO * mach["motor"]["rated_a"]) * 1e3
+    clamp = MACHINE_FF_CLAMP_FRACTION * burst if feedforward else 0.0
+    return burst - clamp, clamp
+
+
+def run_machine_case(lib, sd, bq, ts, mach, axis, drive, feedforward, smoother_name,
+                     accel, f_scale=1.0, speed=300.0, pos_bw_hz=MACHINE_POS_BW_HZ):
+    """Run one single-axis move on one machine configuration; returns a dict."""
+    lp = machine_loop_params(mach, axis)
+    m = mach["motor"]
+    ax = mach["axes"][axis]
+    rot = mach["rot_dist_mm"]
+    foc = drive == "foc"
+    pair = lp["n_loop"] == 2
+    # A calibration finds the locked-rotor frequency on a servo (project rule) and
+    # the coupled motor-spring + belt frequency on an open-loop machine
+    f_tuned = lp["f_locked"] if foc else lp["f_stepper"]
+    smoother_func = {cfg.name: cfg.init_func for cfg in sd.INPUT_SMOOTHERS}[smoother_name]
+    C, t_sm = smoother_func(f_tuned, ax["zeta"], normalize_coeffs=False)
+    arr = (ctypes.c_double * len(C))(*C)
+
+    limit_ma, clamp_ma = machine_current_limits(mach, feedforward)
+    if foc and feedforward:
+        ff_p = ts.calc_feedforward_params(
+            1000, vel_gain=1.0, accel_ma_per_m_s2=lp["aff_ma"], accel_lpf_hz=150.0,
+            max_torque_ma=clamp_ma, rotation_distance=rot)
+    else:
+        ff_p = ts.calc_feedforward_params(1000, rotation_distance=rot)
+    if foc and pair:
+        eq_p = ts.calc_equalizer_params(1000, bandwidth_hz=2.0, rotation_distance=rot)
+        hg = ts.calc_equalizer_hardening_params(
+            1000, lpf_hz=2.5, freeze_vel_mm_s=100.0, freeze_accel_mm_s2=2000.0,
+            rotation_distance=rot)
+        zoh = 1
+    else:
+        eq_p, hg, zoh = (0, 0, 500), (0, 0, 0), 0
+    fs_pwm = 25000.0
+    if foc:
+        bq_c = bq.biquad_tmc(*bq.biquad_notch_depth(fs_pwm, lp["f_locked"], 2.0, -12.0))
+    else:
+        bq_c = bq.biquad_tmc(*bq.biquad_lpf(fs_pwm, 1200.0, 0.707))
+
+    cfg = MachineCfg()
+    cfg.m_load_kg = lp["m_loop"]
+    cfg.i_max_lsb = limit_ma / 1.272
+    cfg.n_motors = lp["n_loop"]
+    cfg.drive = 0 if foc else 1
+    cfg.ff_single = 1 if (foc and feedforward and not pair) else 0
+    if foc:
+        cfg.v_bus_eff = m["v_supply"] * (31440.0 / 32768.0)
+    else:
+        cfg.v_bus_eff = m["v_supply"] * MACHINE_STEPPER_BUS_FRACTION
+    cfg.pos_bw_hz = pos_bw_hz
+    cfg.step_run_a = m["run_a"]
+    cfg.step_damp = 2.0 * MACHINE_STEPPER_ZETA * math.sqrt(lp["k_motor"] * lp["m_rot"])
+    out = MachineOut()
+    res = SimResult1D()
+    lib.sim_set_machine(ctypes.byref(cfg), ctypes.byref(out))
+    try:
+        lib.run_sim_1d(
+            len(C), arr, t_sm, 1 if (foc and pair) else 0,
+            eq_p[0], eq_p[1], eq_p[2], hg[0], hg[1], hg[2], zoh,
+            ff_p[0], ff_p[1], ff_p[2], ff_p[3], ff_p[4],
+            bq_c[0], bq_c[1], bq_c[3], bq_c[4], bq_c[5],
+            rot, speed, accel, lp["f_locked"] * f_scale, ax["zeta"],
+            0.12 if (pair and foc) else 0.0, 0.05, 0, 0, 0,
+            m["r_ohm"], m["l_h"], m["npp"], lp["kt"], m["j_kg_m2"],
+            ctypes.byref(res),
+        )
+    finally:
+        lib.sim_set_machine(None, None)
+    return {
+        "corner_um": res.corner_rounding_um,
+        "ring_um": res.post_corner_ring_um,
+        "follow_um": res.peak_follow_err_um,
+        "vdq_v": res.peak_vdq_v,
+        "peak_cur_ma": out.peak_cur_ma,
+        "load_angle": out.peak_load_angle,
+        "lost_sync": bool(out.lost_sync),
+        "limit_steps": out.limit_steps,
+        "shutdown": res.shutdown_triggered != 0,
+        "nonfinite": bool(out.nonfinite),
+        "f_tuned": f_tuned,
+    }
+
+
+def machine_case_failure(case, corner_limit_um):
+    """Why a case does not count as usable, or None."""
+    if case["nonfinite"]:
+        return "diverged"
+    if case["lost_sync"]:
+        return "lost steps"
+    if case["shutdown"]:
+        return "E-stop"
+    if case["corner_um"] > corner_limit_um:
+        return "corner error"
+    return None
+
+
+def find_usable_accel(run_case, corner_limit_um, freq_spread, grid=MACHINE_ACCEL_GRID,
+                      refine_steps=4):
+    """Highest acceleration at which every axis and bed position passes.
+
+    ``run_case(axis, accel, f_scale)`` returns a case dict. The search walks the
+    grid upward and stops at the first acceleration where any case fails (the
+    corner-error metric is not monotonic, so a pass above a failure does not
+    count), then bisects between the last pass and that failure.
+
+    Returns (usable_accel or 0.0, limiting dict or None).
+    """
+    scales = (1.0, 1.0 + freq_spread, 1.0 - freq_spread) if freq_spread else (1.0,)
+
+    def check(accel):
+        for axis in ("x", "y"):
+            for scale in scales:
+                case = run_case(axis, accel, scale)
+                reason = machine_case_failure(case, corner_limit_um)
+                if reason is not None:
+                    return {"axis": axis, "f_scale": scale, "reason": reason,
+                            "accel": accel, "case": case}
+        return None
+
+    last_pass, first_fail = 0.0, None
+    for accel in grid:
+        failure = check(accel)
+        if failure is not None:
+            first_fail = failure
+            break
+        last_pass = accel
+    if first_fail is None:
+        return last_pass, None
+    lo, hi = last_pass, first_fail["accel"]
+    if lo > 0.0:
+        for _ in range(refine_steps):
+            mid = 0.5 * (lo + hi)
+            failure = check(mid)
+            if failure is None:
+                lo = mid
+            else:
+                hi, first_fail = mid, failure
+    return lo, first_fail
+
+
+def _fmt_accel(val, grid_max):
+    if val <= 0.0:
+        return "< %.0fk" % (MACHINE_ACCEL_GRID[0] / 1000.0)
+    if val >= grid_max:
+        return ">= %.0fk" % (grid_max / 1000.0)
+    return "%.0f" % (round(val / 500.0) * 500.0)
+
+
+def _fmt_limit(failure):
+    if failure is None:
+        return "none up to the top of the grid"
+    pos = {1.0: "centre"}.get(failure["f_scale"], "%+.1f%%" % ((failure["f_scale"] - 1.0) * 100.0))
+    return "%s on %s, bed %s" % (failure["reason"], failure["axis"].upper(), pos)
+
+
+def machine_reference_point(run_case, freq_spread, accel=MACHINE_REF_ACCEL):
+    """Worst corner error and ring over both axes and the bed spread at one accel."""
+    scales = (1.0, 1.0 + freq_spread, 1.0 - freq_spread) if freq_spread else (1.0,)
+    cases = [run_case(axis, accel, scale) for axis in ("x", "y") for scale in scales]
+    return {
+        "corner_um": max(c["corner_um"] for c in cases),
+        "ring_um": max(c["ring_um"] for c in cases),
+        "peak_cur_ma": max(c["peak_cur_ma"] for c in cases),
+        "failed": any(c["lost_sync"] or c["shutdown"] or c["nonfinite"] for c in cases),
+    }
+
+
+def run_suite_machines(lib, sd, bq, ts, machines, corner_limit_um=100.0, freq_spread=0.123,
+                       speed=300.0, pos_bw_hz=MACHINE_POS_BW_HZ, detail=False, verbose=True):
+    """Compare machines and drive configurations; returns the result rows."""
+    grid_max = MACHINE_ACCEL_GRID[-1]
+    rows = []
+    if verbose:
+        print("\n[SUITE 7] MULTI-MACHINE USABLE ACCELERATION (PrintSim specs, real firmware sync code)")
+        print(f"  Usable accel: highest acceleration at which toolhead corner error stays <= "
+              f"{corner_limit_um:.0f} um on X and Y,")
+        print(f"   at bed centre and with the belt frequency +/-{freq_spread * 100.0:.1f}%, "
+              f"with no lost steps and no E-stop ({speed:.0f} mm/s reversal).")
+        print("  Model and simplifications:")
+        print("   - Per axis, one belt loop carries half the moving mass with 1 motor (2WD) or 2 (AWD);")
+        print("     diagonal moves, racking and the second axis are not simulated here.")
+        print("   - Locked-rotor frequency = PrintSim belt, bracket and structural stiffness in series;")
+        print("     moving masses, pulley and motor come from the same PrintSim spec.")
+        print("   - Open-loop stepper: rotor on a magnetic spring, torque = kt * I_run * sin(50 * angle"
+              f" error), rotor damping ratio {MACHINE_STEPPER_ZETA:.2f}")
+        print(f"     (assumed), current limited by {MACHINE_STEPPER_BUS_FRACTION:.0%} of the supply at"
+              " speed. Smoother tuned to the coupled frequency.")
+        print(f"   - FOC: the simulator's TMC4671 cascade ({pos_bw_hz:.0f} Hz position loop, -12 dB notch),"
+              " smoother tuned to the locked-rotor")
+        print(f"     frequency. Burst current = min({MACHINE_FOC_BURST_A:.1f} A, "
+              f"{MACHINE_FOC_BURST_RATIO:.1f} x rated); with feedforward, "
+              f"{MACHINE_FF_CLAMP_FRACTION:.0%} of it is the 0x65 clamp")
+        print("     and the rest the torque limit. Servo gains are the AWD tune on every machine.")
+        print("   - AWD FOC runs the real sync ISR (equalizer + feedforward). 2WD FOC feedforward runs the"
+              " firmware's")
+        print("     feedforward step per motor in the simulator only: the firmware cannot do that yet.")
+        print("   - An open-loop AWD pair is assumed phase-aligned; a FOC pair starts 0.12 mm apart, as in"
+              " the other suites.")
+        print("   - Corner error is the distance by which the toolhead misses the turnaround point. It is"
+              " the net of kernel")
+        print("     rounding (falls short), belt and motor-spring stretch (throws long) and servo error,"
+              " which partly cancel,")
+        print("     so it is not monotonic in acceleration and a small value is not proof of a clean"
+              " corner: read it with the ring.")
+        print("   - The open-loop stepper is ideal: no mid-band resonance, detent torque or microstep"
+              " error, so its figures are optimistic.")
+        print("   - Not hardware-verified.")
+    for mach in machines:
+        m = mach["motor"]
+        if verbose:
+            print(f"\n--- {mach['label']} ---")
+            print(f"  {mach['n_motors']} XY motors ({mach['drive_mode'].upper()}), "
+                  f"{mach['rot_dist_mm']:.0f} mm/rev, motor: {m['name']} "
+                  f"({m['hold_torque_nm']:.2f} N m at {m['rated_a']:.1f} A, run {m['run_a']:.1f} A, "
+                  f"{m['v_supply']:.0f} V)")
+            for axis in ("x", "y"):
+                a = mach["axes"][axis]
+                lp = machine_loop_params(mach, axis)
+                print(f"  {axis.upper()}: {a['mass_kg'] * 1e3:.0f} g moving, locked-rotor "
+                      f"{lp['f_locked']:.1f} Hz, open-loop coupled {lp['f_stepper']:.1f} Hz, "
+                      f"zeta {a['zeta']:.3f}, feedforward {lp['aff_ma']:.1f} mA/(m/s^2) | PrintSim: "
+                      f"{a['printsim_shaper']} @ {a['printsim_freq_hz']:.1f} Hz, "
+                      f"{a['printsim_max_accel']:.0f} mm/s^2")
+            ref_k = MACHINE_REF_ACCEL / 1000.0
+            print(f"  {'Configuration':<42} | {'usable accel':>12} | "
+                  f"{'corner/ring @%.0fk' % ref_k:>17} | limited by")
+            print("  " + "-" * 118)
+        for label, drive, feedforward, smoother in MACHINE_CONFIGS:
+            def run_case(axis, accel, f_scale, _d=drive, _f=feedforward, _s=smoother):
+                return run_machine_case(lib, sd, bq, ts, mach, axis, _d, _f, _s, accel,
+                                        f_scale=f_scale, speed=speed, pos_bw_hz=pos_bw_hz)
+            usable, failure = find_usable_accel(run_case, corner_limit_um, freq_spread)
+            ref = machine_reference_point(run_case, freq_spread)
+            note = ""
+            if drive == "foc" and feedforward and mach["n_motors"] == 2:
+                note = " [feedforward simulated, not in firmware]"
+            rows.append({"machine": mach["label"], "config": label, "drive": drive,
+                         "feedforward": feedforward, "smoother": smoother,
+                         "usable_accel": usable, "failure": failure, "reference": ref})
+            if verbose:
+                ref_txt = ("failed" if ref["failed"]
+                           else "%4.0f / %3.0f um" % (ref["corner_um"], ref["ring_um"]))
+                print(f"  {label:<42} | {_fmt_accel(usable, grid_max):>12} | {ref_txt:>17} | "
+                      f"{_fmt_limit(failure)}{note}")
+                if detail:
+                    scales = ((1.0, 1.0 + freq_spread, 1.0 - freq_spread) if freq_spread
+                              else (1.0,))
+                    for accel in MACHINE_ACCEL_GRID:
+                        cells = []
+                        for axis in ("x", "y"):
+                            cs = [run_case(axis, accel, sc) for sc in scales]
+                            flag = "!" if any(c["lost_sync"] or c["shutdown"] for c in cs) else ""
+                            cells.append("%s corner %4.0f ring %3.0f%s" % (
+                                axis.upper(), max(c["corner_um"] for c in cs),
+                                max(c["ring_um"] for c in cs), flag))
+                        print(f"      {accel / 1000.0:5.0f}k  " + "   ".join(cells))
+    return rows
+
+
 def run_recommend_advisor(args, hw_specs=None):
     """Compute ready-to-paste printer.cfg values for the user's machine parameters."""
     if hw_specs is None:
@@ -2269,6 +2911,22 @@ def main():
     p.add_argument("--faults", action="store_true", help="Run 5 C-ISR fault-injection checks")
     p.add_argument("--damping", action="store_true",
                    help="Run belt ring damping study (ringdown fit, observer injection, recoil cancel)")
+    p.add_argument("--machines", action="store_true",
+                   help="Compare machines from PrintSim specs: usable accel per drive configuration")
+    p.add_argument("--machine", action="append", default=[], metavar="LABEL=SPEC[,key=value,...]",
+                   help="Machine for --machines: a PrintSim YAML spec (absolute, or relative to the "
+                        "PrintSim folder) plus optional dotted-key overrides. Repeatable. "
+                        "Default: the Monolith AWD preset as 2WD and as AWD")
+    p.add_argument("--corner-limit", type=float, default=100.0,
+                   help="Corner-error limit for --machines (um)")
+    p.add_argument("--freq-spread", type=float, default=0.123,
+                   help="Belt frequency spread across the bed for --machines (+/- fraction)")
+    p.add_argument("--pos-bw", type=float, default=MACHINE_POS_BW_HZ,
+                   help="FOC position-loop bandwidth for --machines (Hz)")
+    p.add_argument("--detail", action="store_true",
+                   help="With --machines: print worst corner error and ring at every grid accel")
+    p.add_argument("--printsim-dir", type=str, default=None,
+                   help="PrintSim checkout (default: $PRINTSIM_DIR or ../printsim)")
     p.add_argument("--recommend", action="store_true", help="Print tuned printer.cfg recommendations")
     p.add_argument("--pulley", type=int, choices=(20, 24), default=20, help="Pulley tooth count (20 or 24)")
     p.add_argument("--motor", type=str, default=DEFAULT_MOTOR_ID,
@@ -2286,11 +2944,12 @@ def main():
 
     hw_specs = load_printdb_hardware_specs(motor_id=args.motor)
     run_all = not (args.run_1d or args.run_2d or args.bus or args.faults or args.recommend
-                   or args.damping)
+                   or args.damping or args.machines)
     rot_mm = float(args.pulley) * hw_specs["belt_pitch_mm"]
     sd, bq, ts = _load_kalico_modules()
 
-    needs_c = run_all or args.run_1d or args.run_2d or args.faults or args.damping
+    needs_c = (run_all or args.run_1d or args.run_2d or args.faults or args.damping
+               or args.machines)
     if needs_c:
         with tempfile.TemporaryDirectory() as tmp:
             lib = _compile_sim_library(pathlib.Path(tmp))
@@ -2309,6 +2968,17 @@ def main():
                 run_recommend_advisor(args, hw_specs=hw_specs)
             if args.damping:
                 run_suite_damping(lib, sd, bq, ts, rot_mm, hw_specs=hw_specs)
+            if args.machines:
+                wanted = ([parse_machine_arg(text) for text in args.machine]
+                          or list(DEFAULT_MACHINES))
+                machines = [
+                    load_printsim_machine(label, spec, overrides, printsim_dir=args.printsim_dir)
+                    for label, spec, overrides in wanted
+                ]
+                run_suite_machines(lib, sd, bq, ts, machines,
+                                   corner_limit_um=args.corner_limit,
+                                   freq_spread=args.freq_spread, speed=args.speed,
+                                   pos_bw_hz=args.pos_bw, detail=args.detail)
     else:
         if args.bus:
             run_suite_bus_48v(hw_specs=hw_specs)
