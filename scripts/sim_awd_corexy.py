@@ -727,26 +727,28 @@ void run_sim_1d(
     double fx_vel_rpm = 0.0, fx_trq_lsb = 0.0;
     // Host-computed feedforward through the real firmware table queue. The "host" below
     // runs the exact two-mass feedforward TB_LEAD_STEPS ahead of time and queues entries;
-    // the firmware (the sync ISR for a pair, the same table step for a single motor)
-    // interpolates them at the middle of each tick. The clock starts close to the 32-bit
+    // the real sync ISR interpolates them at the middle of each tick: in
+    // position_equalizer mode for a pair, in feedforward mode (two independent motors,
+    // the second mirrored here) for a single motor. The clock starts close to the 32-bit
     // wrap so every table run crosses it.
-    enum { TB_LEAD_STEPS = 500, TB_SINGLE_OID = 9, TB_CLOCK_PER_STEP = 19200 };
+    enum { TB_LEAD_STEPS = 500, TB_CLOCK_PER_STEP = 19200 };
     const int ff_table = mc && mc->ff_table && !open_loop;
     const uint32_t tb_clock_base = ff_table ? 0xF8000000u : 0u;
     double tb_prev_x = 0.0, tb_prev_v = 0.0, tb_xh = 0.0, tb_vh = 0.0;
-    uint32_t tb_prev_tgt = 0;
-    int tb_has_prev_tgt = 0;
     // A host whose sign convention is the opposite of the drive's count direction
     const double tb_sign = (mc && mc->ff_table_invert) ? -1.0 : 1.0;
-    if (ff_table && !enable_sync) {
-        ffs.rest_time = 480000;
-        ffs.ff_table_enable = 1;
-        ffs.ff_table_max_gap_ticks = 16;
-        ffs.ff_table_polarity_cfg = (uint8_t)mc->ff_table_polarity;
-        ffs.ff_table_guard_ticks = 8;
-        ffs.ff_table_min_delta = 16;
-        tmc4671_ff_table_reset_polarity(&ffs);
-        oid_slots[TB_SINGLE_OID] = &ffs;
+    // A single motor per loop has no pair to sync: the firmware runs it in feedforward
+    // mode, where the ISR only plays each motor's table and checks its following error.
+    const int ff_isr = ff_table && !enable_sync;
+    if (ff_isr) {
+        uint32_t cfg[9] = { 1, 1, 2, 2, 2, 0, 0, 0, 0 };  // traj_decim 2, sync_mode 2
+        command_config_tmc4671_sync(cfg);
+        uint32_t cff[6] = { 1, 0, 0, 0, (uint32_t)ff_max_vel, ff_max_torque_lsb };
+        command_tmc4671_sync_config_ff(cff);
+        uint32_t ctb[6] = { 1, 1, 16, (uint32_t)mc->ff_table_polarity, 8, 16 };
+        command_tmc4671_sync_config_ff_table(ctb);
+        uint32_t st[4] = { 1, 0, 480000, 0 };
+        command_tmc4671_sync_start(st);
     }
 
     // --damping suite state (dc == NULL for every other suite: no effect on them)
@@ -859,38 +861,23 @@ void run_sim_1d(
                 if (trq > mc->ff_clamp_lsb) trq = mc->ff_clamp_lsb;
                 else if (trq < -mc->ff_clamp_lsb) trq = -mc->ff_clamp_lsb;
                 double vel = vg / (rot_dist_mm * 1e-3) * 60.0;
-                uint32_t qa[4] = {
-                    enable_sync ? 1u : (uint32_t)TB_SINGLE_OID,
+                uint32_t qa[5] = {
+                    1u, 0u,
                     tb_clock_base + (uint32_t)(step + TB_LEAD_STEPS) * TB_CLOCK_PER_STEP,
                     (uint32_t)(int32_t)llround(tb_sign * vel),
                     (uint32_t)(int32_t)llround(tb_sign * trq) };
                 command_tmc4671_sync_queue_ff(qa);
+                if (ff_isr) {
+                    // Feedforward mode has a table per motor; the mirrored second
+                    // motor gets the same entries
+                    qa[1] = 1u;
+                    command_tmc4671_sync_queue_ff(qa);
+                }
             }
-            if (!enable_sync && (step % 25 == 0)) {
-                // Single motor: no sync ISR, so run the same table step at the same tick
-                int32_t v_ff = 0;
-                int16_t t_ff = 0;
-                uint32_t tgt = (uint32_t)vtmc[0].pos_target;
-                int32_t delta_tgt = (int32_t)(tgt - tb_prev_tgt);
-                uint8_t hit = tmc4671_ff_table_step(&ffs, sim_clock + ffs.rest_time / 2,
-                                                    &v_ff, &t_ff);
-                int8_t pol = hit ? tmc4671_ff_table_polarity_step(
-                    &ffs, v_ff, delta_tgt, (uint8_t)tb_has_prev_tgt) : 0;
-                tb_prev_tgt = tgt; tb_has_prev_tgt = 1;
-                if (hit && pol) {
-                    if (pol < 0) { v_ff = -v_ff; t_ff = (int16_t)-t_ff; }
-                    ffs.ff_table_applied++;
-                } else {
-                    if (!hit && (vtmc[0].vel_offset != 0 || vtmc[0].torque_offset != 0))
-                        ffs.ff_table_underruns++;
-                    v_ff = 0; t_ff = 0;
-                }
-                for (int m = 0; m < 2; m++) {
-                    vtmc[m].vel_offset = v_ff;
-                    vtmc[m].torque_offset = t_ff;
-                    int16_t a_t = t_ff < 0 ? (int16_t)-t_ff : t_ff;
-                    if (a_t > vtmc[m].max_abs_trq_ff) vtmc[m].max_abs_trq_ff = a_t;
-                }
+            if (ff_isr && (step % 25 == 0)) {
+                kalico_spi_active = 0;
+                mock_tim6.SR = 1;
+                TIM6_DAC_IRQHandler();
             }
         }
 
@@ -1172,13 +1159,13 @@ void run_sim_1d(
         dout->rms_defl_err_um = derr_n > 0 ? sqrt(derr_sq / derr_n) * 1e6 : 0.0;
     }
     if (ff_table && mout) {
-        const struct tmc4671_sync_s *tb = enable_sync ? sync_global : &ffs;
+        const struct tmc4671_sync_s *tb = sync_global;
         if (tb) {
-            mout->table_applied = (int)tb->ff_table_applied;
-            mout->table_underruns = (int)tb->ff_table_underruns;
-            mout->table_rejected = (int)tb->ff_table_rejected;
-            mout->table_polarity = (int)tb->ff_table_polarity;
-            mout->table_fault = (int)tb->ff_table_fault;
+            mout->table_applied = (int)tb->ft[0].applied;
+            mout->table_underruns = (int)tb->ft[0].underruns;
+            mout->table_rejected = (int)tb->ft[0].rejected;
+            mout->table_polarity = (int)tb->ft[0].polarity;
+            mout->table_fault = (int)tb->ft[0].fault;
         }
     }
     out->rms_fight_ma = fight_samples > 0 ? sqrt(sum_sq_fight / fight_samples) : 0.0;

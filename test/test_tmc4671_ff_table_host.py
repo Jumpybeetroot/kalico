@@ -522,7 +522,8 @@ class _MotionQueuing:
         self.callbacks.remove(cb)
 
 
-def _table_sync(extra=None, kin_cls=_Kin, leader="stepper_x"):
+def _table_sync(extra=None, kin_cls=_Kin, leader="stepper_x", follower=None,
+                samplers=None):
     """A position_equalizer sync object with ff_source: host_table and doubles around it."""
     queues = []
 
@@ -539,8 +540,9 @@ def _table_sync(extra=None, kin_cls=_Kin, leader="stepper_x"):
         def lookup_query_command(self, req, resp, oid=None):
             cmd = super().lookup_query_command(req, resp, oid=oid)
             if req.startswith("tmc4671_sync_ff_table_status"):
-                cmd.response = {"enable": 1, "queued": 3, "polarity": 1, "fault": 0,
-                                "applied": 40, "underruns": 0, "rejected": 0}
+                cmd.response = {"motor": 0, "enable": 1, "queued": 3, "polarity": 1,
+                                "fault": 0, "applied": 40, "underruns": 0,
+                                "rejected": 0}
             return cmd
 
         def print_time_to_clock(self, print_time):
@@ -568,10 +570,13 @@ def _table_sync(extra=None, kin_cls=_Kin, leader="stepper_x"):
     sync.printer.objs["toolhead"] = _Toolhead(kin_cls(steppers))
     sync.printer.objs["motion_queuing"] = mq
     sync.leader_name = leader
+    if follower is not None:
+        sync.follower_name = follower
     moving = _sampler(lambda t: 30.0 + _ramp(t))
     still = _sampler(lambda t: -10.0)
-    sync._ff_table_sampler_factory = (
-        lambda stepper: moving if stepper.get_name() == "stepper_x" else still)
+    samplers = samplers or {"stepper_x": moving, "stepper_y": still}
+    sync._ff_table_sampler_factory = lambda stepper: samplers[stepper.get_name()]
+    sync.test_follower_tmc = follower_tmc
     return sync, log, mq, queues
 
 
@@ -585,7 +590,7 @@ def test_host_table_is_off_unless_configured():
     sync.cmd_SYNC_START(fakes.FakeGcmd())
     assert _cmds(log, "tmc4671_sync_config_ff_table") == []
     assert _cmds(log, "tmc4671_sync_queue_ff") == []
-    assert sync._ff_table_gen is None
+    assert sync._ff_table_streams == []
     assert "Feedforward table" not in sync._ff_table_text()
 
 
@@ -604,26 +609,28 @@ def test_sync_start_streams_the_table_and_sync_stop_ends_it():
         mq.callbacks[0](step_gen_time - 0.05, step_gen_time)
     sent = _cmds(log, "tmc4671_sync_queue_ff")
     assert len(sent) > 50
-    clocks = [e[2][1] for e in sent]
+    assert all(e[2][1] == 0 for e in sent)              # a pair shares table 0
+    clocks = [e[2][2] for e in sent]
     assert clocks == sorted(clocks) and len(set(clocks)) == len(clocks)
-    assert all(e[4] == e[2][1] for e in sent)           # reqclock is the entry's own clock
+    assert all(e[4] == e[2][2] for e in sent)           # reqclock is the entry's own clock
     assert all(e[3] == 0 for e in sent[:20])
     assert [e[3] for e in sent[20:]] == clocks[:len(sent) - 20]
     # Speed in rpm (60 / rotation distance per mm/s) and rotor + X load torque, belt A
-    by_clock = {e[2][1]: e[2][2:] for e in sent}
+    by_clock = {e[2][2]: e[2][3:] for e in sent}
     vel, trq = by_clock[int(round(1.010 * 520_000_000))]
     assert vel == round(20000.0 * 0.010 * 60.0 / 40.0)
     assert 0 < trq <= sync.ff_max_torque_lsb
     cruise = by_clock[int(round(1.050 * 520_000_000))]
     assert cruise[0] == round(400.0 * 60.0 / 40.0)
     # Motion faster than 3x max_velocity would count as a position jump
-    assert sync._ff_table_gen.max_step == pytest.approx(3.0 * 500.0 * 0.00025)
-    assert sync._ff_table_gen.jumps == 0
+    assert [m for m, _, _, _ in sync._ff_table_streams] == [0]
+    gen = sync._ff_table_streams[0][1]
+    assert gen.max_step == pytest.approx(3.0 * 500.0 * 0.00025) and gen.jumps == 0
     dump = sync._ff_table_text()
     assert "queued=3" in dump and "polarity=same" in dump and "sent=%d" % len(sent) in dump
     # SYNC_STOP: no more entries, callback removed, source back to the built-in default
     sync.cmd_SYNC_STOP(fakes.FakeGcmd())
-    assert mq.callbacks == [] and sync._ff_table_gen is None
+    assert mq.callbacks == [] and sync._ff_table_streams == []
     assert _cmds(log, "tmc4671_sync_config_ff_table")[-1][2][1] == 0
     names = [e[1] for e in log if e[0] == "cmd"]
     assert names.index("tmc4671_sync_stop") < len(names) - 1
@@ -637,7 +644,7 @@ def test_table_torque_is_clamped_to_the_burst_trimmed_value():
     sync.cmd_SYNC_START(fakes.FakeGcmd())
     assert sync.ff_max_torque_lsb < 1179                # trimmed below the 1500 mA request
     mq.callbacks[0](0.97, 1.02)
-    torques = [e[2][3] for e in _cmds(log, "tmc4671_sync_queue_ff")]
+    torques = [e[2][4] for e in _cmds(log, "tmc4671_sync_queue_ff")]
     assert max(torques) == sync.ff_max_torque_lsb       # 2360 LSB unclamped
     # The MCU gets the same trimmed clamp through tmc4671_sync_config_ff
     assert _cmds(log, "tmc4671_sync_config_ff")[-1][2][5] == sync.ff_max_torque_lsb
@@ -675,7 +682,7 @@ def test_config_rejects_table_settings_that_cannot_work():
     assert "ff_table_belt_freq_y" in str(err.value)
     with pytest.raises(Exception) as err:
         _table_sync({"sync_mode": "torque_mirror"})
-    assert "position_equalizer" in str(err.value)
+    assert "position_equalizer or feedforward" in str(err.value)
     # No load gain on an axis: its belt frequency is not needed
     sync, _, _, _ = _table_sync({"ff_table_load_y_ma_per_m_s2": 0.0,
                                  "ff_table_belt_freq_y": None})
@@ -688,10 +695,11 @@ def test_a_failing_generator_stops_itself_and_never_raises_into_motion():
 
     def broken(start, step, count):
         raise RuntimeError("sampler broke")
-    sync._ff_table_samplers = (broken, broken, broken)
+    sync._ff_table_streams = [(m, g, snd, (broken, broken, broken))
+                              for m, g, snd, _ in sync._ff_table_streams]
     mq.callbacks[0](0.97, 1.02)                          # must not raise
     assert sync._ff_table_error == "sampler broke"
-    assert not sync._ff_table_gen.active
+    assert not sync._ff_table_streams[0][1].active
     assert "HOST GENERATOR STOPPED (sampler broke)" in sync._ff_table_text()
     assert _cmds(log, "tmc4671_sync_queue_ff") == []
     sync.cmd_SYNC_STOP(fakes.FakeGcmd())                 # still stops cleanly
@@ -705,3 +713,90 @@ def test_belt_b_motor_gets_the_opposite_y_load_sign():
     assert _table_sync()[0]._resolve_ff_table_setup()["load_signs"] == (1.0, 1.0)
     cart = type("Kin", (_Kin,), {"__module__": "kinematics.cartesian"})
     assert _table_sync(kin_cls=cart)[0]._resolve_ff_table_setup()["load_signs"] == (1.0, 0.0)
+
+
+# ----------------------------------------------------------------------
+# sync_mode: feedforward (two independent motors, a 2WD board)
+# ----------------------------------------------------------------------
+
+FF_MODE = {"sync_mode": "feedforward"}
+
+
+def _y_move_samplers():
+    # A pure Y move on CoreXY: the x+y belt runs forward, the x-y belt backward
+    return {"stepper_x": _sampler(lambda t: 30.0 + _ramp(t)),
+            "stepper_y": _sampler(lambda t: -10.0 - _ramp(t))}
+
+
+def test_feedforward_mode_streams_one_table_per_motor():
+    sync, log, mq, _ = _table_sync(FF_MODE, follower="stepper_y",
+                                   samplers=_y_move_samplers())
+    mcu = sync.leader.mcu_tmc.tmc_spi.spi.get_mcu()
+    assert any("sync_mode=2" in c for c in mcu.config_cmds if c.startswith("config_tmc4671_sync"))
+    writes_before = [e for e in log if e[0] in ("reg_write", "raw_write")]
+    sync.cmd_SYNC_START(fakes.FakeGcmd())
+    # Neither motor is re-armed: no mode change, no target or integrator writes
+    assert [e for e in log if e[0] in ("reg_write", "raw_write")] == writes_before
+    assert sync.test_follower_tmc.fields == {"PID_POSITION_I": 0, "PID_VELOCITY_I": 0,
+                                             "MODE_MOTION": 3}
+    start = _cmds(log, "tmc4671_sync_start")[-1][2]
+    assert start[3] == 0                                 # no position offset latched
+    assert [m for m, _, _, _ in sync._ff_table_streams] == [0, 1]
+    signs = [gen.load_signs for _, gen, _, _ in sync._ff_table_streams]
+    assert signs == [(1.0, 1.0), (1.0, -1.0)]
+    for step_gen_time in (1.004, 1.03):
+        mq.callbacks[0](step_gen_time - 0.05, step_gen_time)
+    sent = _cmds(log, "tmc4671_sync_queue_ff")
+    by_motor = {m: [e for e in sent if e[2][1] == m] for m in (0, 1)}
+    assert len(by_motor[0]) > 20 and len(by_motor[0]) == len(by_motor[1])
+    # Each motor gets the speed of its own belt
+    at = int(round(1.010 * 520_000_000))
+    v0 = next(e[2][3] for e in by_motor[0] if e[2][2] == at)
+    v1 = next(e[2][3] for e in by_motor[1] if e[2][2] == at)
+    assert v0 == -v1 == round(20000.0 * 0.010 * 60.0 / 40.0)
+    # ...and a torque of its own sign: rotor and Y load both act along the belt
+    t0 = next(e[2][4] for e in by_motor[0] if e[2][2] == at)
+    t1 = next(e[2][4] for e in by_motor[1] if e[2][2] == at)
+    assert t0 > 0 > t1
+    # Each stream is paced on its own
+    for m in (0, 1):
+        clocks = [e[2][2] for e in by_motor[m]]
+        assert clocks == sorted(clocks)
+        assert all(e[3] == 0 for e in by_motor[m][:20])
+    dump = sync._ff_table_text()
+    assert "Feedforward table 'stepper_x'" in dump and "Feedforward table 'stepper_y'" in dump
+    status = [e for e in log if e[0] == "cmd" and e[1] == "tmc4671_sync_ff_table_status"]
+    assert [e[2][1] for e in status[-2:]] == [0, 1]
+    sync.cmd_SYNC_STOP(fakes.FakeGcmd())
+    assert sync._ff_table_streams == [] and mq.callbacks == []
+    assert [e for e in log if e[0] in ("reg_write", "raw_write")] == writes_before
+    assert sync.test_follower_tmc.fields["MODE_MOTION"] == 3
+
+
+def test_feedforward_mode_refuses_what_it_cannot_run():
+    with pytest.raises(Exception) as err:
+        _table_sync({"sync_mode": "feedforward", "ff_source": "internal"})
+    assert "needs ff_source: host_table" in str(err.value)
+    with pytest.raises(Exception) as err:
+        _table_sync(dict(FF_MODE, follower_stepper="stepper_x1"))
+    assert "follower_stepper does not apply" in str(err.value)
+    # Both drivers on the same belt: that is a pair, not two independent motors
+    sync, log, mq, _ = _table_sync(FF_MODE)
+    with pytest.raises(Exception) as err:
+        sync.cmd_SYNC_START(fakes.FakeGcmd())
+    assert "one motor per belt" in str(err.value)
+    assert _cmds(log, "tmc4671_sync_start") == [] and mq.callbacks == []
+    # The table still needs position_equalizer or feedforward
+    with pytest.raises(Exception) as err:
+        _table_sync({"sync_mode": "torque_mirror"})
+    assert "position_equalizer or feedforward" in str(err.value)
+
+
+def test_feedforward_mode_keeps_the_burst_current_refusal():
+    sync, log, mq, _ = _table_sync(FF_MODE, follower="stepper_y")
+    for driver in (sync.leader, sync.follower):
+        driver.mcu_tmc.regs["PID_TORQUE_FLUX_LIMITS"] = fakes.BURST_LSB
+    with pytest.raises(Exception) as err:
+        sync.cmd_SYNC_START(fakes.FakeGcmd())
+    assert "torque feedforward refused" in str(err.value)
+    assert _cmds(log, "tmc4671_sync_start") == []

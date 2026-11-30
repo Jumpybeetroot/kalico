@@ -23,10 +23,15 @@ void stop_awd_hardware_engine(void);
 enum {
     TMC_SYNC_MODE_TORQUE_MIRROR = 0,
     TMC_SYNC_MODE_POSITION_EQUALIZER = 1,
+    // Two independent motors, each under its own STEP/DIR position loop (a 2WD
+    // CoreXY board): no mirroring and no equalizer, only the host-computed
+    // feedforward table, one per motor.
+    TMC_SYNC_MODE_FEEDFORWARD = 2,
 };
 
 // Host-computed feedforward table: a small ring of time-stamped offsets that
-// the ISR interpolates at the middle of each tick (position_equalizer only).
+// the ISR interpolates at the middle of each tick (position_equalizer and
+// feedforward modes).
 #define TMC_SYNC_FF_QUEUE_SIZE 32 // power of two; one slot is kept free
 #define TMC_SYNC_FF_QUEUE_MASK (TMC_SYNC_FF_QUEUE_SIZE - 1)
 #define TMC_SYNC_FF_MAX_GAP_TICKS 64
@@ -36,6 +41,31 @@ struct tmc4671_ff_entry {
     uint32_t clock;  // MCU clock at which the offsets below are the planned values
     int32_t vel;     // PID_VELOCITY_OFFSET (0x67) value
     int16_t torque;  // PID_TORQUE_FLUX_OFFSET (0x65) torque word
+};
+
+// One feedforward table: its queue and what the ISR learned about its polarity.
+// The fields from vel_active on are used in feedforward mode only, where each
+// motor has a table of its own and so its own offsets, target history and mode
+// gate; in position_equalizer mode the pair shares ft[0] and the sync-level state.
+struct tmc4671_ff_table {
+    volatile uint8_t head;   // oldest queued entry (advanced by the ISR only)
+    volatile uint8_t tail;   // next free slot (advanced by the queue command only)
+    int8_t polarity;         // +1 / -1 once known, 0 while still learning
+    uint8_t learn_ticks;     // consecutive ticks agreeing on a polarity while learning
+    int8_t learn_sign;
+    uint8_t mismatch_ticks;
+    uint8_t fault;           // 1 = guard tripped: table ignored until reconfigured
+    uint8_t vel_active;      // 0x67 written since it was last zeroed
+    uint8_t torque_active;   // 0x65 written since it was last zeroed
+    uint8_t has_prev_target;
+    uint16_t valid_mode_ticks;
+    uint32_t prev_target;
+    int32_t last_vel;
+    int16_t last_torque;
+    uint32_t applied;        // ticks on which a table value was applied
+    uint32_t underruns;      // times the table ran dry while the offsets were non-zero
+    uint32_t rejected;       // entries refused: queue full or clock not after the last one
+    struct tmc4671_ff_entry q[TMC_SYNC_FF_QUEUE_SIZE];
 };
 
 struct tmc4671_sync_s {
@@ -103,17 +133,9 @@ struct tmc4671_sync_s {
     uint8_t ff_table_polarity_cfg;   // 0 = learn, 1 = same sign, 2 = opposite sign
     uint8_t ff_table_guard_ticks;    // consecutive disagreeing ticks that trip the guard (0 = off)
     uint16_t ff_table_min_delta;     // |target delta| per tick below which the sign is not judged
-    int8_t ff_table_polarity;        // +1 / -1 once known, 0 while still learning
-    uint8_t ff_table_learn_ticks;    // consecutive ticks agreeing on a polarity while learning
-    int8_t ff_table_learn_sign;
-    uint8_t ff_table_mismatch_ticks;
-    uint8_t ff_table_fault;          // 1 = guard tripped: table ignored until reconfigured
-    volatile uint8_t ffq_head;       // oldest queued entry (advanced by the ISR only)
-    volatile uint8_t ffq_tail;       // next free slot (advanced by the queue command only)
-    uint32_t ff_table_applied;       // ticks on which a table value was applied
-    uint32_t ff_table_underruns;     // times the table ran dry while the offsets were non-zero
-    uint32_t ff_table_rejected;      // entries refused: queue full or clock not after the last one
-    struct tmc4671_ff_entry ffq[TMC_SYNC_FF_QUEUE_SIZE];
+    // ft[0] serves the pair in position_equalizer mode. In feedforward mode
+    // ft[0] is the leader's table and ft[1] the follower's.
+    struct tmc4671_ff_table ft[2];
 };
 
 // Global pointer for ISR access
@@ -123,12 +145,43 @@ static struct tmc4671_sync_s *sync_global = NULL;
 static void
 tmc4671_ff_table_reset_polarity(struct tmc4671_sync_s *sync)
 {
-    sync->ff_table_polarity = sync->ff_table_polarity_cfg == 1 ? 1
-                              : sync->ff_table_polarity_cfg == 2 ? -1 : 0;
-    sync->ff_table_learn_ticks = 0;
-    sync->ff_table_learn_sign = 0;
-    sync->ff_table_mismatch_ticks = 0;
-    sync->ff_table_fault = 0;
+    for (int m = 0; m < 2; m++) {
+        struct tmc4671_ff_table *ft = &sync->ft[m];
+        ft->polarity = sync->ff_table_polarity_cfg == 1 ? 1
+                       : sync->ff_table_polarity_cfg == 2 ? -1 : 0;
+        ft->learn_ticks = 0;
+        ft->learn_sign = 0;
+        ft->mismatch_ticks = 0;
+        ft->fault = 0;
+    }
+}
+
+// Empty both queues. Single-byte stores: the ISR runs to completion between
+// them and always sees a consistent (possibly empty) queue.
+static void
+tmc4671_ff_table_flush_all(struct tmc4671_sync_s *sync)
+{
+    sync->ft[0].head = sync->ft[0].tail;
+    sync->ft[1].head = sync->ft[1].tail;
+}
+
+// Start-of-run state of both tables: empty queues, counters and per-motor
+// state zeroed, polarity as configured. Only with TIM6 stopped.
+static void
+tmc4671_ff_table_reset_all(struct tmc4671_sync_s *sync)
+{
+    for (int m = 0; m < 2; m++) {
+        struct tmc4671_ff_table *ft = &sync->ft[m];
+        ft->head = ft->tail = 0;
+        ft->vel_active = ft->torque_active = 0;
+        ft->has_prev_target = 0;
+        ft->valid_mode_ticks = 0;
+        ft->prev_target = 0;
+        ft->last_vel = 0;
+        ft->last_torque = 0;
+        ft->applied = ft->underruns = ft->rejected = 0;
+    }
+    tmc4671_ff_table_reset_polarity(sync);
 }
 
 void command_config_tmc4671_sync(uint32_t *args) {
@@ -136,8 +189,9 @@ void command_config_tmc4671_sync(uint32_t *args) {
     sync->leader_spi = spidev_oid_lookup(args[1]);
     sync->follower_spi = spidev_oid_lookup(args[2]);
     sync->trajectory_decimation = args[3] < 1 ? 1 : args[3];
-    sync->sync_mode = args[4] ? TMC_SYNC_MODE_POSITION_EQUALIZER
-                              : TMC_SYNC_MODE_TORQUE_MIRROR;
+    sync->sync_mode = args[4] == TMC_SYNC_MODE_FEEDFORWARD
+        ? TMC_SYNC_MODE_FEEDFORWARD
+        : args[4] ? TMC_SYNC_MODE_POSITION_EQUALIZER : TMC_SYNC_MODE_TORQUE_MIRROR;
     sync->eq_gain_q16 = args[5];
     sync->eq_deadband = args[6];
     int32_t max_trim = (int32_t)args[7];
@@ -185,11 +239,7 @@ void command_config_tmc4671_sync(uint32_t *args) {
     sync->ff_table_polarity_cfg = 0;
     sync->ff_table_guard_ticks = 8;
     sync->ff_table_min_delta = 16;
-    tmc4671_ff_table_reset_polarity(sync);
-    sync->ffq_head = sync->ffq_tail = 0;
-    sync->ff_table_applied = 0;
-    sync->ff_table_underruns = 0;
-    sync->ff_table_rejected = 0;
+    tmc4671_ff_table_reset_all(sync);
     sync_global = sync;
 }
 DECL_COMMAND(command_config_tmc4671_sync,
@@ -271,8 +321,7 @@ void command_tmc4671_sync_config_ff_table(uint32_t *args) {
     // Turn the table off first: the ISR runs to completion between these stores and
     // must not play the table while its polarity settings are being replaced.
     sync->ff_table_enable = 0;
-    // Single-byte store: the ISR always sees a consistent (possibly empty) queue.
-    sync->ffq_head = sync->ffq_tail;
+    tmc4671_ff_table_flush_all(sync);
     sync->ff_table_polarity_cfg = args[3] > 2 ? 0 : (uint8_t)args[3];
     sync->ff_table_guard_ticks = (uint8_t)args[4];
     sync->ff_table_min_delta = (uint16_t)args[5] < 1 ? 1 : (uint16_t)args[5];
@@ -287,30 +336,38 @@ DECL_COMMAND(command_tmc4671_sync_config_ff_table,
 // Queue one table entry. Entries must arrive in increasing clock order; one that
 // is not after the newest queued entry, or that finds the queue full, is dropped
 // and counted (the feedforward is an optimisation: losing it must not stop a print).
+// 'motor' selects the table: 0 for the pair (position_equalizer) or the leader
+// (feedforward mode), 1 for the follower in feedforward mode only.
 void command_tmc4671_sync_queue_ff(uint32_t *args) {
     struct tmc4671_sync_s *sync = oid_lookup(args[0], command_config_tmc4671_sync);
-    uint8_t head = sync->ffq_head, tail = sync->ffq_tail;
+    uint8_t motor = args[1] ? 1 : 0;
+    if (args[1] > 1 || (motor && sync->sync_mode != TMC_SYNC_MODE_FEEDFORWARD)) {
+        sync->ft[0].rejected++;
+        return;
+    }
+    struct tmc4671_ff_table *ft = &sync->ft[motor];
+    uint8_t head = ft->head, tail = ft->tail;
     uint8_t next = (tail + 1) & TMC_SYNC_FF_QUEUE_MASK;
-    uint32_t clock = args[1];
+    uint32_t clock = args[2];
     if (next == head) {
-        sync->ff_table_rejected++;
+        ft->rejected++;
         return;
     }
     if (tail != head) {
-        uint32_t newest = sync->ffq[(tail - 1) & TMC_SYNC_FF_QUEUE_MASK].clock;
+        uint32_t newest = ft->q[(tail - 1) & TMC_SYNC_FF_QUEUE_MASK].clock;
         if ((int32_t)(clock - newest) <= 0) {
-            sync->ff_table_rejected++;
+            ft->rejected++;
             return;
         }
     }
-    struct tmc4671_ff_entry *e = &sync->ffq[tail];
+    struct tmc4671_ff_entry *e = &ft->q[tail];
     e->clock = clock;
-    e->vel = (int32_t)args[2];
-    e->torque = (int16_t)args[3];
-    sync->ffq_tail = next; // publish only after the entry is complete
+    e->vel = (int32_t)args[3];
+    e->torque = (int16_t)args[4];
+    ft->tail = next; // publish only after the entry is complete
 }
 DECL_COMMAND(command_tmc4671_sync_queue_ff,
-             "tmc4671_sync_queue_ff oid=%c clock=%u vel=%i torque=%hi");
+             "tmc4671_sync_queue_ff oid=%c motor=%c clock=%u vel=%i torque=%hi");
 
 void command_tmc4671_sync_start(uint32_t *args) {
     struct tmc4671_sync_s *sync = oid_lookup(args[0], command_config_tmc4671_sync);
@@ -345,11 +402,7 @@ void command_tmc4671_sync_start(uint32_t *args) {
     sync->div_active_ticks = 0;
     sync->paused = 0;
     sync->pause_ticks_active = 0;
-    sync->ffq_head = sync->ffq_tail = 0;
-    sync->ff_table_applied = 0;
-    sync->ff_table_underruns = 0;
-    sync->ff_table_rejected = 0;
-    tmc4671_ff_table_reset_polarity(sync);
+    tmc4671_ff_table_reset_all(sync);
 
     // args[1] (clock) is unused; the hardware engine is driven by TIM6, not by
     // Klipper's software scheduler. Kept in the protocol for backward
@@ -387,6 +440,25 @@ void command_tmc4671_sync_stop(uint32_t *args) {
         // Disarm the follower: Write 0 to PID_TORQUE_FLUX_TARGET (0x64 | 0x80 = 0xE4)
         uint8_t zero_msg[5] = { 0xE4, 0x00, 0x00, 0x00, 0x00 };
         spidev_transfer(sync->follower_spi, 0, 5, zero_msg);
+    } else if (sync->sync_mode == TMC_SYNC_MODE_FEEDFORWARD) {
+        // Each motor keeps its own position loop; only its offsets are ours.
+        for (int m = 0; m < 2; m++) {
+            struct tmc4671_ff_table *ft = &sync->ft[m];
+            struct spidev_s *spi = m ? sync->follower_spi : sync->leader_spi;
+            if (ft->vel_active) {
+                uint8_t zero_v[5] = { 0xE7, 0x00, 0x00, 0x00, 0x00 };
+                spidev_transfer(spi, 0, 5, zero_v);
+            }
+            if (ft->torque_active) {
+                uint8_t zero_t[5] = { 0xE5, 0x00, 0x00, 0x00, 0x00 };
+                spidev_transfer(spi, 0, 5, zero_t);
+            }
+            ft->vel_active = ft->torque_active = 0;
+            ft->last_vel = 0;
+            ft->last_torque = 0;
+            ft->has_prev_target = 0;
+            ft->valid_mode_ticks = 0;
+        }
     } else {
         // Position-equalizer keeps the follower safely in position hold;
         // clear trim accumulator so restart begins neutral.
@@ -412,7 +484,7 @@ void command_tmc4671_sync_stop(uint32_t *args) {
     }
     sync->ff_accel_lpf_q16 = 0;
     sync->div_active_ticks = 0;
-    sync->ffq_head = sync->ffq_tail = 0;
+    tmc4671_ff_table_flush_all(sync);
 }
 DECL_COMMAND(command_tmc4671_sync_stop, "tmc4671_sync_stop oid=%c");
 
@@ -519,14 +591,14 @@ tmc4671_ff_step(struct tmc4671_sync_s *sync, int32_t delta_tgt, uint8_t has_vel,
 // outputs (already clamped) on a hit, 0 when the table has nothing for t_eval:
 // empty, not started yet, or a gap longer than ff_table_max_gap_ticks.
 static inline __attribute__((unused)) uint8_t
-tmc4671_ff_table_step(struct tmc4671_sync_s *sync, uint32_t t_eval,
-                      int32_t *vel_out, int16_t *torque_out)
+tmc4671_ff_table_step(struct tmc4671_sync_s *sync, struct tmc4671_ff_table *ft,
+                      uint32_t t_eval, int32_t *vel_out, int16_t *torque_out)
 {
-    uint8_t head = sync->ffq_head, tail = sync->ffq_tail;
+    uint8_t head = ft->head, tail = ft->tail;
     // Drop entries that are behind t_eval, keeping the newest one at or before it
     while (((tail - head) & TMC_SYNC_FF_QUEUE_MASK) >= 2) {
         uint8_t next = (head + 1) & TMC_SYNC_FF_QUEUE_MASK;
-        if ((int32_t)(t_eval - sync->ffq[next].clock) < 0)
+        if ((int32_t)(t_eval - ft->q[next].clock) < 0)
             break;
         head = next;
     }
@@ -535,12 +607,12 @@ tmc4671_ff_table_step(struct tmc4671_sync_s *sync, uint32_t t_eval,
     int64_t v = 0, t = 0;
     uint8_t hit = 0;
     if (count) {
-        const struct tmc4671_ff_entry *e0 = &sync->ffq[head];
+        const struct tmc4671_ff_entry *e0 = &ft->q[head];
         int32_t off = (int32_t)(t_eval - e0->clock);
         if (off >= 0) {
             if (count >= 2) {
                 const struct tmc4671_ff_entry *e1 =
-                    &sync->ffq[(head + 1) & TMC_SYNC_FF_QUEUE_MASK];
+                    &ft->q[(head + 1) & TMC_SYNC_FF_QUEUE_MASK];
                 uint32_t span = e1->clock - e0->clock;
                 if (span <= max_gap) {
                     // off < span here (e1 is still ahead of t_eval): Q16 fraction, one division.
@@ -568,7 +640,7 @@ tmc4671_ff_table_step(struct tmc4671_sync_s *sync, uint32_t t_eval,
             }
         }
     }
-    sync->ffq_head = head;
+    ft->head = head;
     if (!hit)
         return 0;
     if (v > sync->ff_max_vel)
@@ -589,34 +661,34 @@ tmc4671_ff_table_step(struct tmc4671_sync_s *sync, uint32_t t_eval,
 // tick. Returns the polarity to apply (+1 / -1), or 0 when the table must not be
 // played: polarity still being learned, or the guard has tripped.
 static inline __attribute__((unused)) int8_t
-tmc4671_ff_table_polarity_step(struct tmc4671_sync_s *sync, int32_t table_vel,
-                               int32_t delta_tgt, uint8_t has_delta)
+tmc4671_ff_table_polarity_step(struct tmc4671_sync_s *sync, struct tmc4671_ff_table *ft,
+                               int32_t table_vel, int32_t delta_tgt, uint8_t has_delta)
 {
-    if (sync->ff_table_fault)
+    if (ft->fault)
         return 0;
     uint32_t abs_delta = delta_tgt < 0 ? (uint32_t)(-(int64_t)delta_tgt)
                                        : (uint32_t)delta_tgt;
     if (has_delta && table_vel != 0 && abs_delta >= sync->ff_table_min_delta) {
         int8_t seen = ((delta_tgt > 0) == (table_vel > 0)) ? 1 : -1;
-        if (!sync->ff_table_polarity) {
-            if (seen == sync->ff_table_learn_sign) {
-                if (++sync->ff_table_learn_ticks >= TMC_SYNC_FF_LEARN_TICKS)
-                    sync->ff_table_polarity = seen;
+        if (!ft->polarity) {
+            if (seen == ft->learn_sign) {
+                if (++ft->learn_ticks >= TMC_SYNC_FF_LEARN_TICKS)
+                    ft->polarity = seen;
             } else {
-                sync->ff_table_learn_sign = seen;
-                sync->ff_table_learn_ticks = 1;
+                ft->learn_sign = seen;
+                ft->learn_ticks = 1;
             }
-        } else if (seen != sync->ff_table_polarity) {
+        } else if (seen != ft->polarity) {
             if (sync->ff_table_guard_ticks > 0
-                && ++sync->ff_table_mismatch_ticks >= sync->ff_table_guard_ticks) {
-                sync->ff_table_fault = 1;
+                && ++ft->mismatch_ticks >= sync->ff_table_guard_ticks) {
+                ft->fault = 1;
                 return 0;
             }
         } else {
-            sync->ff_table_mismatch_ticks = 0;
+            ft->mismatch_ticks = 0;
         }
     }
-    return sync->ff_table_polarity;
+    return ft->polarity;
 }
 
 static inline __attribute__((unused)) void
@@ -647,6 +719,110 @@ tmc4671_apply_slosh_damping(uint32_t target_tf, int32_t v_leader,
     return (((uint32_t)(uint16_t)(int16_t)tau_out) << 16) | (uint32_t)flux;
 }
 
+static inline __attribute__((unused)) void
+tmc4671_write_reg(struct spidev_s *spi, uint8_t write_addr, uint32_t val)
+{
+    uint32_t be_val = cpu_to_be32(val);
+    uint8_t msg[5] = { write_addr, 0, 0, 0, 0 };
+    memcpy(&msg[1], &be_val, 4);
+    spidev_transfer(spi, 0, 5, msg);
+}
+
+// Feedforward mode: one tick of one motor. The motor is under its own STEP/DIR
+// position loop; this only plays its feedforward table into 0x67 / 0x65, behind
+// the same mode-second gate as the other modes, and checks its following error.
+static inline __attribute__((unused)) void
+tmc4671_ff_motor_tick(struct tmc4671_sync_s *sync, uint8_t motor,
+                      uint32_t isr_start_t, uint8_t check_error)
+{
+    struct spidev_s *spi = motor ? sync->follower_spi : sync->leader_spi;
+    struct tmc4671_ff_table *ft = &sync->ft[motor];
+
+    // Target first, mode second: the target is acted on only if the drive was
+    // in position mode when it was captured.
+    uint8_t tgt_msg[5] = { 0x68, 0, 0, 0, 0 }; // PID_POSITION_TARGET
+    spidev_transfer_tmc4671_read(spi, tgt_msg);
+    uint32_t tgt_raw;
+    memcpy(&tgt_raw, &tgt_msg[1], 4);
+    uint32_t target = be32_to_cpu(tgt_raw);
+
+    uint8_t mode_msg[5] = { 0x63, 0, 0, 0, 0 }; // MODE_RAMP_MODE_MOTION
+    spidev_transfer_tmc4671_read(spi, mode_msg);
+    uint32_t mode_val;
+    memcpy(&mode_val, &mode_msg[1], 4);
+    uint8_t mode = be32_to_cpu(mode_val) & 0xFF;
+
+    if (mode == 3) {
+        if (ft->valid_mode_ticks < 255)
+            ft->valid_mode_ticks++;
+    } else {
+        ft->valid_mode_ticks = 0;
+    }
+
+    int32_t v_ff = 0;
+    int16_t t_ff = 0;
+    int8_t pol = 0;
+    uint8_t hit = 0;
+    if (ft->valid_mode_ticks >= 2) {
+        int32_t delta = 0;
+        uint8_t has_delta = ft->has_prev_target;
+        if (has_delta)
+            delta = (int32_t)(target - ft->prev_target);
+        ft->prev_target = target;
+        ft->has_prev_target = 1;
+        if (sync->ff_table_enable)
+            hit = tmc4671_ff_table_step(sync, ft, isr_start_t + sync->rest_time / 2,
+                                        &v_ff, &t_ff);
+        if (hit)
+            pol = tmc4671_ff_table_polarity_step(sync, ft, v_ff, delta, has_delta);
+    } else {
+        // Not in position mode: nothing queued for this drive is kept
+        ft->has_prev_target = 0;
+        ft->head = ft->tail;
+    }
+
+    if (hit && pol) {
+        if (pol < 0) {
+            v_ff = -v_ff;
+            t_ff = (int16_t)-t_ff;
+        }
+        ft->applied++;
+        if (!ft->vel_active || v_ff != ft->last_vel) {
+            tmc4671_write_reg(spi, 0xE7, (uint32_t)v_ff);
+            ft->last_vel = v_ff;
+            ft->vel_active = 1;
+        }
+        if (!ft->torque_active || t_ff != ft->last_torque) {
+            tmc4671_write_reg(spi, 0xE5, ((uint32_t)(uint16_t)t_ff) << 16);
+            ft->last_torque = t_ff;
+            ft->torque_active = 1;
+        }
+    } else if (ft->vel_active || ft->torque_active) {
+        // Ran dry, gate closed, table off or guard tripped: never hold a stale offset
+        if (!hit && ft->valid_mode_ticks >= 2 && sync->ff_table_enable
+            && (ft->last_vel != 0 || ft->last_torque != 0))
+            ft->underruns++;
+        if (ft->vel_active && ft->last_vel != 0)
+            tmc4671_write_reg(spi, 0xE7, 0);
+        if (ft->torque_active && ft->last_torque != 0)
+            tmc4671_write_reg(spi, 0xE5, 0);
+        ft->last_vel = 0;
+        ft->last_torque = 0;
+        ft->vel_active = ft->torque_active = 0;
+    }
+
+    // Decimated following-error check, as in the other modes
+    if (check_error && ft->valid_mode_ticks >= 2) {
+        uint8_t act_msg[5] = { 0x6B, 0, 0, 0, 0 }; // PID_POSITION_ACTUAL
+        spidev_transfer_tmc4671_read(spi, act_msg);
+        uint32_t act_val;
+        memcpy(&act_val, &act_msg[1], 4);
+        int32_t err = (int32_t)(target - be32_to_cpu(act_val));
+        if (err > 16384 || err < -16384)
+            try_shutdown("AWD Following Error E-Stop Triggered");
+    }
+}
+
 void TIM6_DAC_IRQHandler(void) {
 #ifdef CONFIG_MACH_STM32H7
     if (TIM6->SR & TIM_SR_UIF) {
@@ -659,6 +835,8 @@ void TIM6_DAC_IRQHandler(void) {
             sync_global->paused_count++;
             sync_global->has_prev_leader_target = 0;
             sync_global->has_prev_delta_target = 0;
+            sync_global->ft[0].has_prev_target = 0;
+            sync_global->ft[1].has_prev_target = 0;
             sync_global->ff_accel_lpf_q16 = 0;
             sync_global->div_active_ticks = 0;
             if (sync_global->max_pause_ticks > 0
@@ -675,6 +853,8 @@ void TIM6_DAC_IRQHandler(void) {
             sync_global->overrun_count++;
             sync_global->has_prev_leader_target = 0;
             sync_global->has_prev_delta_target = 0;
+            sync_global->ft[0].has_prev_target = 0;
+            sync_global->ft[1].has_prev_target = 0;
             sync_global->ff_accel_lpf_q16 = 0;
             return;
         }
@@ -684,7 +864,16 @@ void TIM6_DAC_IRQHandler(void) {
         // DIAG: timestamp ISR start using Klipper's timer (400MHz on H7)
         uint32_t isr_start_t = timer_read_time();
 
-        if (sync_global->sync_mode == TMC_SYNC_MODE_POSITION_EQUALIZER) {
+        if (sync_global->sync_mode == TMC_SYNC_MODE_FEEDFORWARD) {
+            // Feedforward-only mode: two independent motors, each with its own table
+            uint8_t check_error = 0;
+            if (++sync_global->trajectory_counter >= sync_global->trajectory_decimation) {
+                sync_global->trajectory_counter = 0;
+                check_error = 1;
+            }
+            tmc4671_ff_motor_tick(sync_global, 0, isr_start_t, check_error);
+            tmc4671_ff_motor_tick(sync_global, 1, isr_start_t, check_error);
+        } else if (sync_global->sync_mode == TMC_SYNC_MODE_POSITION_EQUALIZER) {
             // Dual-Position + Slow Torque-Equalizer Trim Mode:
             // Both motors stay in collocated Position Mode (MODE_MOTION=3).
             // Leader target is driven by Klipper hardware STEP/DIR; TIM6 mirrors
@@ -808,16 +997,18 @@ void TIM6_DAC_IRQHandler(void) {
                     int16_t t_ff = 0;
                     int8_t pol = 0;
                     uint8_t hit = tmc4671_ff_table_step(
-                        sync_global, isr_start_t + sync_global->rest_time / 2, &v_ff, &t_ff);
+                        sync_global, &sync_global->ft[0],
+                        isr_start_t + sync_global->rest_time / 2, &v_ff, &t_ff);
                     if (hit)
                         pol = tmc4671_ff_table_polarity_step(
-                            sync_global, v_ff, cur_delta_tgt, cur_has_vel);
+                            sync_global, &sync_global->ft[0], v_ff, cur_delta_tgt,
+                            cur_has_vel);
                     if (hit && pol) {
                         if (pol < 0) {
                             v_ff = -v_ff;
                             t_ff = (int16_t)-t_ff;
                         }
-                        sync_global->ff_table_applied++;
+                        sync_global->ft[0].applied++;
                         if (!sync_global->ff_vel_active || v_ff != sync_global->last_vel_ff) {
                             tmc4671_write_reg_both(sync_global, 0xE7, (uint32_t)v_ff);
                             sync_global->last_vel_ff = v_ff;
@@ -834,7 +1025,7 @@ void TIM6_DAC_IRQHandler(void) {
                         // Ran dry (or the polarity guard tripped): never hold a stale offset
                         if (!hit && (sync_global->last_vel_ff != 0
                                      || sync_global->last_torque_ff != 0))
-                            sync_global->ff_table_underruns++;
+                            sync_global->ft[0].underruns++;
                         if (sync_global->ff_vel_active && sync_global->last_vel_ff != 0)
                             tmc4671_write_reg_both(sync_global, 0xE7, 0);
                         if (sync_global->ff_torque_active && sync_global->last_torque_ff != 0)
@@ -899,7 +1090,7 @@ void TIM6_DAC_IRQHandler(void) {
                 sync_global->ff_accel_lpf_q16 = 0;
                 sync_global->div_active_ticks = 0;
                 // Entries queued for a drive that is not in position mode are not kept
-                sync_global->ffq_head = sync_global->ffq_tail;
+                sync_global->ft[0].head = sync_global->ft[0].tail;
                 if (sync_global->ff_vel_active) {
                     tmc4671_write_reg_both(sync_global, 0xE7, 0);
                     sync_global->last_vel_ff = 0;
@@ -1074,14 +1265,15 @@ DECL_COMMAND(command_tmc4671_sync_status, "tmc4671_sync_status oid=%c");
 void command_tmc4671_sync_ff_table_status(uint32_t *args) {
     uint8_t oid = args[0];
     struct tmc4671_sync_s *sync = oid_lookup(oid, command_config_tmc4671_sync);
-    uint8_t queued = (sync->ffq_tail - sync->ffq_head) & TMC_SYNC_FF_QUEUE_MASK;
-    sendf("tmc4671_sync_ff_table_status_response oid=%c enable=%c queued=%c"
-          " polarity=%c fault=%c applied=%u underruns=%u rejected=%u",
-          oid, sync->ff_table_enable, queued,
-          sync->ff_table_polarity > 0 ? 1 : sync->ff_table_polarity < 0 ? 2 : 0,
-          sync->ff_table_fault, sync->ff_table_applied,
-          sync->ff_table_underruns, sync->ff_table_rejected);
+    uint8_t motor = args[1] ? 1 : 0;
+    const struct tmc4671_ff_table *ft = &sync->ft[motor];
+    uint8_t queued = (ft->tail - ft->head) & TMC_SYNC_FF_QUEUE_MASK;
+    sendf("tmc4671_sync_ff_table_status_response oid=%c motor=%c enable=%c"
+          " queued=%c polarity=%c fault=%c applied=%u underruns=%u rejected=%u",
+          oid, motor, sync->ff_table_enable, queued,
+          ft->polarity > 0 ? 1 : ft->polarity < 0 ? 2 : 0,
+          ft->fault, ft->applied, ft->underruns, ft->rejected);
     (void)queued; // sendf() is compiled out in the host test harnesses
 }
 DECL_COMMAND(command_tmc4671_sync_ff_table_status,
-             "tmc4671_sync_ff_table_status oid=%c");
+             "tmc4671_sync_ff_table_status oid=%c motor=%c");

@@ -36,17 +36,24 @@ void *oid_alloc(uint8_t oid, void *t, uint16_t sz) { (void)t; oid_slots[oid] = c
 void *oid_lookup(uint8_t oid, void *t) { (void)t; return oid_slots[oid]; }
 struct spidev_s *spidev_oid_lookup(uint8_t oid) { return oid == 1 ? &spi_l : &spi_f; }
 static uint32_t reg_l_pos = 0, reg_l_mode = 3;
+// Follower registers of its own, used once ff_mode_regs is set (feedforward mode)
+static uint32_t reg_f_pos = 0, reg_f_mode = 3;
+static int32_t act_lag_l = 0, act_lag_f = 0;  // actual position = target - lag
+static int ff_mode_regs = 0;
 static int32_t wr_vel_l, wr_vel_f;
 static int16_t wr_trq_l, wr_trq_f;
-static int ff_writes;
+static int ff_writes, other_writes;
+int shutdown_calls = 0;
 static uint32_t to_be(uint32_t x) {
   return ((x & 0xffu) << 24) | ((x & 0xff00u) << 8) | ((x & 0xff0000u) >> 8) | ((x >> 24) & 0xffu);
 }
 void spidev_transfer_tmc4671_read(struct spidev_s *spi, uint8_t *d) {
   uint32_t v = 0;
-  if (d[0] == 0x68 || d[0] == 0x6B) v = reg_l_pos;
-  else if (d[0] == 0x63) v = reg_l_mode;
-  (void)spi;
+  int foll = ff_mode_regs && spi->id == 2;
+  if (d[0] == 0x68) v = foll ? reg_f_pos : reg_l_pos;
+  else if (d[0] == 0x6B) v = foll ? reg_f_pos - (uint32_t)act_lag_f
+                                  : reg_l_pos - (uint32_t)(ff_mode_regs ? act_lag_l : 0);
+  else if (d[0] == 0x63) v = foll ? reg_f_mode : reg_l_mode;
   uint32_t be = to_be(v); memcpy(&d[1], &be, 4);
 }
 void spidev_transfer(struct spidev_s *spi, uint8_t rx, uint8_t len, uint8_t *d) {
@@ -59,6 +66,8 @@ void spidev_transfer(struct spidev_s *spi, uint8_t rx, uint8_t len, uint8_t *d) 
     ff_writes++;
     int16_t t = (int16_t)(v >> 16);
     if (spi->id == 1) wr_trq_l = t; else wr_trq_f = t;
+  } else {
+    other_writes++;
   }
 }
 #include "stm32/internal.h"
@@ -68,7 +77,7 @@ RCC_TypeDef mock_rcc; TIM_TypeDef mock_tim6;
 #define REST 480000u
 static void tick(uint32_t now) { mock_now = now; mock_tim6.SR = 1; TIM6_DAC_IRQHandler(); }
 static void queue(uint32_t clock, int32_t vel, int16_t trq) {
-  uint32_t a[4] = { 1, clock, (uint32_t)vel, (uint32_t)(int32_t)trq };
+  uint32_t a[5] = { 1, 0, clock, (uint32_t)vel, (uint32_t)(int32_t)trq };
   command_tmc4671_sync_queue_ff(a);
 }
 // polarity: 0 = learn, 1 = same sign, 2 = opposite sign
@@ -79,7 +88,7 @@ static void table_pol(int enable, int max_gap, int polarity, int guard_ticks) {
 }
 // Most scenarios fix the polarity so they test the queue alone
 static void table(int enable, int max_gap) { table_pol(enable, max_gap, 1, 8); }
-static int queued(void) { return (sync_global->ffq_tail - sync_global->ffq_head) & TMC_SYNC_FF_QUEUE_MASK; }
+static int queued(void) { return (sync_global->ft[0].tail - sync_global->ft[0].head) & TMC_SYNC_FF_QUEUE_MASK; }
 // Fresh sync object in position_equalizer mode with the mode gate already open at clock t0
 static void setup(uint32_t t0, int32_t max_vel, uint16_t max_trq) {
   uint32_t cfg[9] = { 1, 1, 2, 10, 1, 0, 0, 500, 0 };
@@ -101,7 +110,7 @@ int test_off_by_default(void) {
   if (sync_global->ff_table_enable) return -1;
   for (int i = 0; i < 4; i++) tick((10 + i) * REST);
   if (ff_writes != 0) return -2;
-  if (sync_global->ff_table_applied != 0) return -3;
+  if (sync_global->ft[0].applied != 0) return -3;
   return 0;
 }
 
@@ -122,7 +131,7 @@ int test_interpolation(uint32_t t0, uint32_t phase) {
   tick(t0 + phase + REST);
   if (wr_vel_l < want_v + 99 || wr_vel_l > want_v + 101) return -5;
   if (wr_trq_l < want_t + 9 || wr_trq_l > want_t + 11) return -6;
-  if (sync_global->ff_table_applied != 2) return -7;
+  if (sync_global->ft[0].applied != 2) return -7;
   if (sync_global->last_vel_ff != wr_vel_l || sync_global->last_torque_ff != wr_trq_l) return -8;
   return 0;
 }
@@ -159,19 +168,19 @@ int test_runs_dry(void) {
   if (wr_vel_l != 200 || wr_trq_l != 20) return -2;
   tick(t0 + 2 * REST);                // one and a half ticks after it: dry
   if (wr_vel_l != 0 || wr_vel_f != 0 || wr_trq_l != 0 || wr_trq_f != 0) return -3;
-  if (sync_global->ff_table_underruns != 1) return -4;
+  if (sync_global->ft[0].underruns != 1) return -4;
   if (sync_global->ff_vel_active || sync_global->ff_torque_active) return -5;
   ff_writes = 0;
   for (int i = 3; i < 40; i++) tick(t0 + (uint32_t)i * REST);
   if (ff_writes != 0) return -6;
-  if (sync_global->ff_table_underruns != 1) return -7;
+  if (sync_global->ft[0].underruns != 1) return -7;
   if (queued() != 0) return -8;       // the stale last entry was dropped
   // A stream that ends on zero is not an underrun
   uint32_t t1 = t0 + 50 * REST;
   queue(t1, 100, 10); queue(t1 + REST, 0, 0);
   tick(t1); tick(t1 + REST); tick(t1 + 2 * REST);
   if (wr_vel_l != 0 || wr_trq_l != 0) return -9;
-  if (sync_global->ff_table_underruns != 1) return -10;
+  if (sync_global->ft[0].underruns != 1) return -10;
   return 0;
 }
 
@@ -204,17 +213,17 @@ int test_rejects(void) {
   queue(t0, 100, 10);
   queue(t0, 111, 11);                  // same clock
   queue(t0 - REST, 222, 22);           // earlier clock
-  if (sync_global->ff_table_rejected != 2 || queued() != 1) return -1;
+  if (sync_global->ft[0].rejected != 2 || queued() != 1) return -1;
   for (uint32_t i = 1; i < 60; i++) queue(t0 + i * REST, 100, 10);
   if (queued() != TMC_SYNC_FF_QUEUE_SIZE - 1) return -2;
-  if (sync_global->ff_table_rejected != 2 + 59 - (TMC_SYNC_FF_QUEUE_SIZE - 2)) return -3;
+  if (sync_global->ft[0].rejected != 2 + 59 - (TMC_SYNC_FF_QUEUE_SIZE - 2)) return -3;
   tick(t0);
   if (wr_vel_l != 100 || wr_trq_l != 10) return -4;
   // Restarting sync clears the queue and every counter
   uint32_t st[4] = { 1, 0, REST, 0 };
   command_tmc4671_sync_start(st);
-  if (queued() != 0 || sync_global->ff_table_rejected != 0 || sync_global->ff_table_applied != 0
-      || sync_global->ff_table_underruns != 0) return -5;
+  if (queued() != 0 || sync_global->ft[0].rejected != 0 || sync_global->ft[0].applied != 0
+      || sync_global->ft[0].underruns != 0) return -5;
   if (!sync_global->ff_table_enable) return -6;  // the source selection itself is kept
   return 0;
 }
@@ -254,40 +263,40 @@ int test_polarity(int host_sign, int count_dir) {
   for (uint32_t i = 0; i < 24; i++) queue(t0 + i * REST, host_sign * 300, (int16_t)(host_sign * 30));
   // Stationary drive: a table value alone teaches nothing and is not played
   tick(t0);
-  if (sync_global->ff_table_polarity != 0 || ff_writes != 0) return -1;
+  if (sync_global->ft[0].polarity != 0 || ff_writes != 0) return -1;
   // The drive moves: after TMC_SYNC_FF_LEARN_TICKS agreeing ticks the polarity is known
   uint32_t k = 1;
   for (; k <= TMC_SYNC_FF_LEARN_TICKS; k++) {
-    if (sync_global->ff_table_polarity != 0) return -2;
+    if (sync_global->ft[0].polarity != 0) return -2;
     reg_l_pos += (uint32_t)(count_dir * 100); tick(t0 + k * REST);
   }
-  if (sync_global->ff_table_polarity != host_sign * count_dir) return -3;
+  if (sync_global->ft[0].polarity != host_sign * count_dir) return -3;
   // Offsets follow the drive's own count direction whatever sign the host used
   if (wr_vel_l != count_dir * 300 || wr_vel_f != count_dir * 300) return -4;
   if (wr_trq_l != count_dir * 30 || wr_trq_f != count_dir * 30) return -5;
   // A reversal seen one tick late is tolerated...
   reg_l_pos -= (uint32_t)(count_dir * 100); tick(t0 + k * REST); k++;
-  if (sync_global->ff_table_fault) return -6;
+  if (sync_global->ft[0].fault) return -6;
   reg_l_pos += (uint32_t)(count_dir * 100); tick(t0 + k * REST); k++;
-  if (sync_global->ff_table_mismatch_ticks != 0) return -7;
+  if (sync_global->ft[0].mismatch_ticks != 0) return -7;
   // ...slow motion is not judged...
   for (int i = 0; i < 12; i++) { reg_l_pos -= (uint32_t)(count_dir * 5); tick(t0 + k * REST); k++; }
-  if (sync_global->ff_table_fault) return -8;
+  if (sync_global->ft[0].fault) return -8;
   for (uint32_t i = 24; i < 40; i++) queue(t0 + i * REST, host_sign * 300, (int16_t)(host_sign * 30));
   // ...but eight ticks of the drive moving against the table trip the guard
   for (int i = 0; i < 8; i++) { reg_l_pos -= (uint32_t)(count_dir * 100); tick(t0 + k * REST); k++; }
-  if (!sync_global->ff_table_fault) return -9;
+  if (!sync_global->ft[0].fault) return -9;
   if (wr_vel_l != 0 || wr_vel_f != 0 || wr_trq_l != 0 || wr_trq_f != 0) return -10;
-  if (sync_global->ff_table_underruns != 0) return -11;  // a tripped guard is not an underrun
+  if (sync_global->ft[0].underruns != 0) return -11;  // a tripped guard is not an underrun
   ff_writes = 0;
   reg_l_pos += (uint32_t)(count_dir * 100); tick(t0 + k * REST); k++;
   if (ff_writes != 0) return -12;                        // and the table stays ignored
   // Reconfiguring (or SYNC_START) clears the fault and the learned polarity
   table_pol(1, 16, 0, 8);
-  if (sync_global->ff_table_fault || sync_global->ff_table_polarity != 0) return -13;
+  if (sync_global->ft[0].fault || sync_global->ft[0].polarity != 0) return -13;
   // A fixed polarity is used from the first tick and still guarded
   table_pol(1, 16, 2, 8);
-  if (sync_global->ff_table_polarity != -1) return -14;
+  if (sync_global->ft[0].polarity != -1) return -14;
   queue(t0 + k * REST, 200, 20); queue(t0 + (k + 1) * REST, 200, 20);
   tick(t0 + k * REST);
   if (wr_vel_l != -200 || wr_trq_l != -20) return -15;
@@ -295,7 +304,133 @@ int test_polarity(int host_sign, int count_dir) {
   table_pol(1, 16, 1, 0);
   for (uint32_t i = 0; i < 30; i++) queue(t0 + (k + 2 + i) * REST, 300, 30);
   for (int i = 0; i < 20; i++) { reg_l_pos -= 100; tick(t0 + (k + 2 + (uint32_t)i) * REST); }
-  if (sync_global->ff_table_fault) return -16;
+  if (sync_global->ft[0].fault) return -16;
+  return 0;
+}
+
+// ---- sync_mode 2: feedforward only, two independent motors ----
+
+static void queue_m(int motor, uint32_t clock, int32_t vel, int16_t trq) {
+  uint32_t a[5] = { 1, (uint32_t)motor, clock, (uint32_t)vel, (uint32_t)(int32_t)trq };
+  command_tmc4671_sync_queue_ff(a);
+}
+static int queued_m(int m) {
+  return (sync_global->ft[m].tail - sync_global->ft[m].head) & TMC_SYNC_FF_QUEUE_MASK;
+}
+static void setup_ff(uint32_t t0, int polarity) {
+  uint32_t cfg[9] = { 1, 1, 2, 4, 2, 0, 0, 500, 0 };   // traj_decim 4, sync_mode 2
+  command_config_tmc4671_sync(cfg);
+  uint32_t ff[6] = { 1, 0, 0, 0, 100000, 2000 };
+  command_tmc4671_sync_config_ff(ff);
+  uint32_t st[4] = { 1, 0, REST, 0 };
+  command_tmc4671_sync_start(st);
+  ff_mode_regs = 1;
+  reg_l_mode = reg_f_mode = 3;
+  reg_l_pos = 5000; reg_f_pos = 900000;
+  act_lag_l = act_lag_f = 0;
+  shutdown_calls = 0;
+  wr_vel_l = wr_vel_f = -1; wr_trq_l = wr_trq_f = -1;
+  table_pol(1, 16, polarity, 8);
+  tick(t0 - 2 * REST); tick(t0 - REST);
+  ff_writes = other_writes = 0;
+}
+
+// Each motor plays its own table; nothing else is ever written to either drive
+int test_ff_mode_independent_tables(void) {
+  uint32_t t0 = 200 * REST;
+  setup_ff(t0, 1);
+  if (sync_global->sync_mode != TMC_SYNC_MODE_FEEDFORWARD) return -1;
+  for (uint32_t i = 0; i < 6; i++) {
+    queue_m(0, t0 + i * REST, 300, 30);
+    queue_m(1, t0 + i * REST, -200, -20);
+  }
+  tick(t0);
+  if (wr_vel_l != 300 || wr_trq_l != 30) return -2;
+  if (wr_vel_f != -200 || wr_trq_f != -20) return -3;
+  if (sync_global->ft[0].applied != 1 || sync_global->ft[1].applied != 1) return -4;
+  // The leader's table running dry does not touch the follower's
+  for (uint32_t i = 6; i < 10; i++) queue_m(1, t0 + i * REST, -200, -20);
+  tick(t0 + 7 * REST);
+  if (wr_vel_l != 0 || wr_trq_l != 0) return -5;
+  if (wr_vel_f != -200 || wr_trq_f != -20) return -6;
+  if (sync_global->ft[0].underruns != 1 || sync_global->ft[1].underruns != 0) return -7;
+  // No follower position target, no torque target: only the two offsets
+  if (other_writes != 0) return -8;
+  // The sync-level pair state is not used in this mode
+  if (sync_global->ff_vel_active || sync_global->ff_torque_active) return -9;
+  // SYNC_STOP zeroes the offsets that are live and empties both queues
+  uint32_t stop_a[1] = { 1 };
+  command_tmc4671_sync_stop(stop_a);
+  if (wr_vel_f != 0 || wr_trq_f != 0) return -10;
+  if (queued_m(0) != 0 || queued_m(1) != 0) return -11;
+  if (other_writes != 0) return -12;
+  ff_mode_regs = 0;
+  return 0;
+}
+
+// Each motor has its own mode gate, polarity and following-error check
+int test_ff_mode_per_motor_safety(void) {
+  uint32_t t0 = 300 * REST;
+  setup_ff(t0, 0);                                  // polarity learned per motor
+  for (uint32_t i = 0; i < 20; i++) { queue_m(0, t0 + i * REST, 300, 30); queue_m(1, t0 + i * REST, 300, 30); }
+  tick(t0);
+  if (ff_writes != 0) return -1;                    // stationary: nothing learned, nothing played
+  // The leader counts up, the follower counts down, for the same host sign
+  uint32_t k = 1;
+  for (; k <= TMC_SYNC_FF_LEARN_TICKS; k++) { reg_l_pos += 100; reg_f_pos -= 100; tick(t0 + k * REST); }
+  if (sync_global->ft[0].polarity != 1 || sync_global->ft[1].polarity != -1) return -2;
+  if (wr_vel_l != 300 || wr_trq_l != 30) return -3;
+  if (wr_vel_f != -300 || wr_trq_f != -30) return -4;
+  // The follower leaves position mode: its offsets go to zero and its queue is
+  // dropped; the leader plays on
+  reg_f_mode = 0;
+  reg_l_pos += 100; tick(t0 + k * REST); k++;
+  if (wr_vel_f != 0 || wr_trq_f != 0) return -5;
+  if (queued_m(1) != 0) return -6;
+  if (wr_vel_l != 300 || wr_trq_l != 30) return -7;
+  if (sync_global->ft[1].underruns != 0) return -8;  // a closed gate is not an underrun
+  if (shutdown_calls != 0) return -9;
+  // Following error is checked per motor on the decimated tick (every 4th here)
+  reg_f_mode = 3;
+  act_lag_f = 20000;                                // follower actual far behind its target
+  for (int i = 0; i < 8; i++) { reg_l_pos += 100; tick(t0 + k * REST); k++; }
+  if (shutdown_calls == 0) return -10;
+  shutdown_calls = 0; act_lag_f = 0; act_lag_l = -20000;
+  for (int i = 0; i < 4; i++) { reg_l_pos += 100; tick(t0 + k * REST); k++; }
+  if (shutdown_calls == 0) return -11;
+  shutdown_calls = 0; act_lag_l = 16000;            // inside the limit
+  for (int i = 0; i < 8; i++) { reg_l_pos += 100; tick(t0 + k * REST); k++; }
+  if (shutdown_calls != 0) return -12;
+  // The sign guard is per motor too: only the leader's table trips
+  act_lag_l = 0;
+  for (uint32_t i = 0; i < 20; i++) queue_m(0, t0 + (k + i) * REST, 300, 30);
+  for (int i = 0; i < 9; i++) { reg_l_pos -= 100; tick(t0 + k * REST); k++; }
+  if (!sync_global->ft[0].fault || sync_global->ft[1].fault) return -13;
+  if (wr_vel_l != 0 || wr_trq_l != 0) return -14;
+  ff_mode_regs = 0;
+  return 0;
+}
+
+// The motor argument is checked, and the table switch still applies
+int test_ff_mode_queue_arguments(void) {
+  uint32_t t0 = 400 * REST;
+  // Pair mode: only table 0 exists
+  setup(t0, 100000, 2000);
+  table(1, 16);
+  queue_m(1, t0, 300, 30);
+  queue_m(2, t0, 300, 30);
+  if (queued_m(0) != 0 || queued_m(1) != 0 || sync_global->ft[0].rejected != 2) return -1;
+  // Feedforward mode: motor 2 does not exist
+  setup_ff(t0, 1);
+  queue_m(2, t0, 300, 30);
+  if (queued_m(0) != 0 || queued_m(1) != 0 || sync_global->ft[0].rejected != 1) return -2;
+  // Table off: queued entries are never played
+  table_pol(0, 16, 1, 8);
+  for (uint32_t i = 0; i < 4; i++) { queue_m(0, t0 + i * REST, 300, 30); queue_m(1, t0 + i * REST, 300, 30); }
+  ff_writes = 0;
+  tick(t0); tick(t0 + REST);
+  if (ff_writes != 0 || sync_global->ft[0].applied != 0 || sync_global->ft[1].applied != 0) return -3;
+  ff_mode_regs = 0;
   return 0;
 }
 
@@ -334,7 +469,8 @@ def lib():
             "#define DECL_COMMAND(fn, msg)\n#define DECL_SHUTDOWN(fn)\n"
             "static inline void sendf(const char *fmt, ...) { (void)fmt; }\n")
         (tmp / "sched.h").write_text(
-            "static inline void try_shutdown(const char *msg) { (void)msg; }\n")
+            "extern int shutdown_calls;\n"
+            "static inline void try_shutdown(const char *msg) { (void)msg; shutdown_calls++; }\n")
         (tmp / "spicmds.h").write_text(
             "#pragma once\n#include <stdint.h>\n"
             "struct spidev_s { int id; };\n"
@@ -380,6 +516,8 @@ def lib():
 @pytest.mark.parametrize("scenario", [
     "test_off_by_default", "test_clamps", "test_runs_dry", "test_gap", "test_rejects",
     "test_mode_gate_and_stop", "test_disable_zeroes",
+    "test_ff_mode_independent_tables", "test_ff_mode_per_motor_safety",
+    "test_ff_mode_queue_arguments",
 ])
 def test_ff_table_isr_scenario(lib, scenario):
     func = getattr(lib, scenario)
