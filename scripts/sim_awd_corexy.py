@@ -13,12 +13,15 @@ and couples them to a 25 kHz PWM physical plant with:
   - 5 mandatory C-ISR fault-injection & safety verification tests (belt snap E-stop, mode drop,
     SPI contention + pause burst, 32-bit signed/unsigned wraparound, 1x/rev runout immunity)
   - ``--recommend`` interactive ``printer.cfg`` tuning advisor
+  - ``--damping`` belt ring study (not part of the default run): ringdown fit of the existing
+    cascade, observer-based damping injection, and planned-trajectory rotor recoil cancellation
 
 Usage:
     python3 scripts/sim_awd_corexy.py                 # Run all suites
     python3 scripts/sim_awd_corexy.py --faults        # Run safety & fault-injection suite only
     python3 scripts/sim_awd_corexy.py --2d --pulley 24
     python3 scripts/sim_awd_corexy.py --recommend --pulley 24 --freq-x 128 --freq-y 98
+    python3 scripts/sim_awd_corexy.py --damping       # Belt ring damping study only
 """
 
 import argparse
@@ -219,6 +222,7 @@ typedef struct {
     double x1, x2, y1, y2;  // Quantized Q3.29 BIQUAD_T Direct Form I state
     int32_t max_abs_vel_ff;
     int16_t max_abs_trq_ff;
+    double damp_offset;     // --damping suite only: extra 0x65-path offset (LSB), 0 otherwise
 } VirtualTMC;
 
 static VirtualTMC vtmc[4];
@@ -324,6 +328,179 @@ static double apply_48v_dq_bus_limit(double i_cmd_a, double omega_mech_rad_s,
     if (i_cmd_a > i_pos) return i_pos;
     if (i_cmd_a < i_neg) return i_neg;
     return i_cmd_a;
+}
+
+// ---- Suite 6 (--damping) support: inert unless sim_set_damping() installs a config ----
+
+typedef struct {
+    int outer_div;        // PWM steps per outer-loop tick (25 = 1000 Hz, 12 = 2083 Hz, 6 = 4167 Hz)
+    int obs_enable;       // 1 = belt observer + damping injection
+    int recoil_enable;    // 1 = planned-trajectory rotor recoil cancellation
+    int use_ref;          // 1 = injection acts on deviation from the planned belt state
+    int rec_decim;        // nozzle trace decimation (PWM steps), 0 = off
+    int rec_max;          // capacity of rec_x
+    double enc_cpr;       // encoder counts/rev seen by the observer (0 = unquantised)
+    double Ad[16];        // discrete observer (predictor form), states [x_m v_m x_h v_h] (m, m/s)
+    double Bd[4];         // input: total commanded motor force (N)
+    double Ld[4];         // correction gain on the encoder position (m)
+    double k_model;       // observer belt stiffness (N/m)
+    double c_model;       // observer belt damping (N s/m)
+    double gain_rate;     // N per (m/s) of estimated belt-deflection rate, total over both motors
+    double gain_force;    // fraction of the estimated belt force on the rotors fed back
+    double inj_clamp_lsb; // per-motor clamp on the injected offset (LSB)
+    double rc_omega;      // recoil oscillator natural frequency (rad/s)
+    double rc_zeta;       // recoil oscillator damping ratio
+    double rc_mass;       // recoil oscillator load mass (kg)
+    double rc_delay_steps;// extra command-to-torque delay (PWM steps, may be fractional)
+    double *rec_x;        // nozzle position trace (mm)
+    double *rec_d;        // belt deflection trace (mm): nozzle minus mean belt anchor
+    double tap_time;      // s: when to tap the load (velocity impulse), <= 0 = no tap
+    double tap_dv;        // m/s: load velocity step applied at tap_time
+} DampCfg;
+
+typedef struct {
+    int rec_n;
+    int nonfinite;
+    double rec_t0;
+    double rec_dt;
+    double peak_inj_lsb;     // peak |injected offset| per motor
+    double peak_cmd_lsb;     // peak |total commanded torque current| per motor
+    double idle_inj_rms_lsb; // RMS injected offset per motor for 0.72 s <= t < 0.80 s (standstill)
+    double rms_defl_err_um;  // RMS error of the observer's belt-deflection estimate, t >= 0.35 s
+} DampOut;
+
+static const DampCfg *g_damp_cfg = NULL;
+static DampOut *g_damp_out = NULL;
+
+void sim_set_damping(const DampCfg *cfg, DampOut *out) {
+    g_damp_cfg = (cfg && out) ? cfg : NULL;
+    g_damp_out = (cfg && out) ? out : NULL;
+}
+
+static int solve_small(double *G, double *b, int n) {
+    for (int i = 0; i < n; i++) {
+        int p = i;
+        for (int r = i + 1; r < n; r++)
+            if (fabs(G[r * n + i]) > fabs(G[p * n + i])) p = r;
+        if (fabs(G[p * n + i]) < 1e-300) return -1;
+        if (p != i) {
+            for (int c = 0; c < n; c++) { double t = G[i * n + c]; G[i * n + c] = G[p * n + c]; G[p * n + c] = t; }
+            double t = b[i]; b[i] = b[p]; b[p] = t;
+        }
+        for (int r = i + 1; r < n; r++) {
+            double f = G[r * n + i] / G[i * n + i];
+            for (int c = i; c < n; c++) G[r * n + c] -= f * G[i * n + c];
+            b[r] -= f * b[i];
+        }
+    }
+    for (int i = n - 1; i >= 0; i--) {
+        double acc = b[i];
+        for (int c = i + 1; c < n; c++) acc -= G[i * n + c] * b[c];
+        b[i] = acc / G[i * n + i];
+    }
+    return 0;
+}
+
+// SSE of the linear least-squares fit of
+//   y[i] ~ e^{-sg t}(A cos wt + B sin wt) + c0 + c1 t + E e^{-lam t}   (uniform dt, t = i*dt)
+// for fixed (f, sg, lam); lam <= 0 drops the last basis. coef gets [A, B, c0, c1, E].
+static double ring_fit_sse(const double *y, int n, double dt, double f, double sg, double lam,
+                           double *coef) {
+    int nb = lam > 0.0 ? 5 : 4;
+    double G[25], b[5], yy = 0.0;
+    memset(G, 0, sizeof(G)); memset(b, 0, sizeof(b));
+    double w = 2.0 * M_PI * f;
+    double rr = exp(-sg * dt), cr = rr * cos(w * dt), sr = rr * sin(w * dt);
+    double gl = lam > 0.0 ? exp(-lam * dt) : 0.0;
+    double zc = 1.0, zs = 0.0, ge = 1.0;
+    double inv_n = n > 1 ? 1.0 / (double)(n - 1) : 1.0;
+    for (int i = 0; i < n; i++) {
+        double ph[5] = { zc, zs, 1.0, (double)i * inv_n, ge };
+        for (int a = 0; a < nb; a++) {
+            b[a] += ph[a] * y[i];
+            for (int c = a; c < nb; c++) G[a * nb + c] += ph[a] * ph[c];
+        }
+        yy += y[i] * y[i];
+        double nc = zc * cr - zs * sr, ns = zc * sr + zs * cr;
+        zc = nc; zs = ns; ge *= gl;
+    }
+    for (int a = 0; a < nb; a++)
+        for (int c = 0; c < a; c++) G[a * nb + c] = G[c * nb + a];
+    double bb[5];
+    memcpy(bb, b, sizeof(bb));
+    if (solve_small(G, b, nb) != 0) return 1e300;
+    double sse = yy;
+    for (int a = 0; a < nb; a++) sse -= bb[a] * b[a];
+    if (coef) { for (int a = 0; a < 5; a++) coef[a] = a < nb ? b[a] : 0.0; }
+    return sse < 0.0 ? 0.0 : sse;
+}
+
+// Fit one decaying sinusoid (plus offset, slope and an optional slow real exponential) to a
+// uniformly sampled ringdown. Returns 0 on success, 1 if the trace is too small/short to fit.
+// out[12] = [freq_hz, zeta, amp_at_t0, sigma_1_per_s, r2, lambda_1_per_s, half_peak_to_peak,
+//            A, B, c0, c1, E]  (c1 multiplies i/(n-1))
+int fit_decay_sinusoid(const double *y, int n, double dt, double f_lo, double f_hi,
+                       double zeta_max, double min_half_p2p, double *out) {
+    for (int i = 0; i < 12; i++) out[i] = 0.0;
+    if (n < 16) return 1;
+    double ymin = y[0], ymax = y[0], mean = 0.0;
+    for (int i = 0; i < n; i++) {
+        if (y[i] < ymin) ymin = y[i];
+        if (y[i] > ymax) ymax = y[i];
+        mean += y[i];
+    }
+    mean /= n;
+    out[6] = 0.5 * (ymax - ymin);
+    if (out[6] < min_half_p2p) return 1;
+    double sst = 0.0;
+    for (int i = 0; i < n; i++) sst += (y[i] - mean) * (y[i] - mean);
+    const double lams[6] = { 0.0, 40.0, 80.0, 160.0, 320.0, 640.0 };
+    const int nf = 53, ns = 24;
+    // sigma <= zeta_max/sqrt(1-zeta_max^2) * w keeps the search to oscillatory modes
+    const double sg_per_w = (zeta_max > 0.0 && zeta_max < 1.0)
+        ? zeta_max / sqrt(1.0 - zeta_max * zeta_max) : 1e9;
+    double best = 1e300, bf = f_lo, bs = 10.0, bl = 0.0;
+    for (int il = 0; il < 6; il++) {
+        for (int i = 0; i < nf; i++) {
+            double f = f_lo + (f_hi - f_lo) * (double)i / (double)(nf - 1);
+            for (int j = 0; j < ns; j++) {
+                double sg = 3.0 * pow(1000.0, (double)j / (double)(ns - 1));
+                if (sg > sg_per_w * 2.0 * M_PI * f) continue;
+                double sse = ring_fit_sse(y, n, dt, f, sg, lams[il], NULL);
+                if (sse < best) { best = sse; bf = f; bs = sg; bl = lams[il]; }
+            }
+        }
+    }
+    double df = (f_hi - f_lo) / (double)(nf - 1), rs = pow(1000.0, 1.0 / (double)(ns - 1));
+    for (int round = 0; round < 12; round++) {
+        df *= 0.5; rs = sqrt(rs);
+        double cf = bf, cs = bs, cl = bl;
+        for (int i = -1; i <= 1; i++) {
+            for (int j = -1; j <= 1; j++) {
+                for (int k = -1; k <= 1; k++) {
+                    double f = cf + df * i;
+                    double sg = cs * pow(rs, (double)j);
+                    double lam = cl > 0.0 ? cl * pow(rs, (double)k) : 0.0;
+                    if (cl <= 0.0 && k != 0) continue;
+                    if (f < f_lo || f > f_hi) continue;
+                    if (sg > sg_per_w * 2.0 * M_PI * f) continue;
+                    double sse = ring_fit_sse(y, n, dt, f, sg, lam, NULL);
+                    if (sse < best) { best = sse; bf = f; bs = sg; bl = lam; }
+                }
+            }
+        }
+    }
+    double coef[5];
+    ring_fit_sse(y, n, dt, bf, bs, bl, coef);
+    double w = 2.0 * M_PI * bf;
+    out[0] = bf;
+    out[1] = bs / sqrt(bs * bs + w * w);
+    out[2] = hypot(coef[0], coef[1]);
+    out[3] = bs;
+    out[4] = sst > 0.0 ? 1.0 - best / sst : 0.0;
+    out[5] = bl;
+    for (int i = 0; i < 5; i++) out[7 + i] = coef[i];
+    return 0;
 }
 
 // ---- Suite 1: 1-Axis Coupled Loop + 48V DQ + Real C ISR ----
@@ -459,6 +636,22 @@ void run_sim_1d(
     uint32_t rng = 0x12345678u;
     int mode_drop_checked = 0;
 
+    // --damping suite state (dc == NULL for every other suite: no effect on them)
+    const DampCfg *dc = g_damp_cfg;
+    DampOut *dout = g_damp_out;
+    double obs_x[4] = { 0.0, 0.0, 0.0, 0.0 };
+    double obs_pending_lsb = 0.0, obs_apply_lsb = 0.0;
+    double rc_xh = 0.0, rc_vh = 0.0, rc_xcmd_prev = 0.0, rc_now_lsb = 0.0;
+    double rc_ref_fbelt = 0.0, rc_ref_drate = 0.0;
+    double rc_hist[128];
+    double idle_sq = 0.0, derr_sq = 0.0;
+    int idle_n = 0, derr_n = 0;
+    if (dc) {
+        memset(rc_hist, 0, sizeof(rc_hist));
+        memset(dout, 0, sizeof(*dout));
+        dout->rec_dt = dc->rec_decim * dt;
+    }
+
     for (int step = 0; step < total_steps; step++) {
         sim_current_step = step;
         double t_now = step * dt;
@@ -512,6 +705,91 @@ void run_sim_1d(
             }
         }
 
+        if (dc) {
+            const double lsb_per_n = r_p / kt / (ma_per_lsb * 1e-3); // per-motor LSB per newton
+            if (dc->outer_div > 0 && (step % dc->outer_div == 0)) {
+                double T = dc->outer_div * dt;
+                // Planned motor target as the firmware sees it in 0x68 (counts -> m)
+                double x_cmd = ((double)rel_cmd_cnt / counts_per_mm) * 1e-3;
+                double w2 = dc->rc_omega * dc->rc_omega, cz = 2.0 * dc->rc_zeta * dc->rc_omega;
+                double v_cmd = (x_cmd - rc_xcmd_prev) / T;
+                if (dc->recoil_enable || dc->use_ref) {
+                    // Two-state planned belt oscillator (load driven through the belt by the
+                    // planned motor position), 4 semi-implicit Euler substeps per tick.
+                    double h = T / 4.0;
+                    for (int s = 1; s <= 4; s++) {
+                        double xc = rc_xcmd_prev + (x_cmd - rc_xcmd_prev) * (0.25 * s);
+                        double acc = w2 * (xc - rc_xh) + cz * (v_cmd - rc_vh);
+                        rc_vh += acc * h; rc_xh += rc_vh * h;
+                    }
+                    // Force the rotors must add to cancel the planned belt reaction
+                    double f_tot = dc->rc_mass * (w2 * (x_cmd - rc_xh) + cz * (v_cmd - rc_vh));
+                    rc_now_lsb = dc->recoil_enable ? 0.5 * f_tot * lsb_per_n : 0.0;
+                    // Planned belt state one tick ahead (command extrapolated at v_cmd), to
+                    // line up with the observer's one-tick-ahead prediction below
+                    double px = rc_xh, pv = rc_vh;
+                    for (int s = 1; s <= 4; s++) {
+                        double xc = x_cmd + v_cmd * T * (0.25 * s);
+                        double acc = w2 * (xc - px) + cz * (v_cmd - pv);
+                        pv += acc * h; px += pv * h;
+                    }
+                    rc_ref_fbelt = -dc->rc_mass * (w2 * (x_cmd + v_cmd * T - px) + cz * (v_cmd - pv));
+                    rc_ref_drate = v_cmd - pv;
+                }
+                rc_xcmd_prev = x_cmd;
+                if (dc->obs_enable) {
+                    // One full tick of transport delay: apply what the previous tick computed
+                    obs_apply_lsb = obs_pending_lsb;
+                    double yL = xL, yF = xF;
+                    if (dc->enc_cpr > 0.0) {
+                        double q = (rot_dist_mm * 1e-3) / dc->enc_cpr;
+                        yL = q * floor(xL / q + 0.5);
+                        yF = q * floor(xF / q + 0.5);
+                    }
+                    double y = 0.5 * (yL + yF);
+                    // Commanded torque current of both motors (0x64 readback), not the real current
+                    double u = ((double)vtmc[0].torque_target + (double)vtmc[1].torque_target)
+                               * (ma_per_lsb * 1e-3) * kt / r_p;
+                    if (t_now >= 0.35) {
+                        double d_true = 0.5 * (xL + xF) + 0.5 * static_off_m - xH;
+                        double de = (obs_x[0] - obs_x[2]) - d_true;
+                        derr_sq += de * de; derr_n++;
+                    }
+                    double e = y - obs_x[0], xn[4];
+                    for (int i = 0; i < 4; i++) {
+                        xn[i] = dc->Bd[i] * u + dc->Ld[i] * e;
+                        for (int j = 0; j < 4; j++) xn[i] += dc->Ad[4 * i + j] * obs_x[j];
+                    }
+                    memcpy(obs_x, xn, sizeof(obs_x));
+                    // xn is the predicted state at the NEXT tick, when this output is applied
+                    double d_rate = xn[1] - xn[3];
+                    double f_belt = dc->k_model * (xn[2] - xn[0]) + dc->c_model * (xn[3] - xn[1]);
+                    if (dc->use_ref) { d_rate -= rc_ref_drate; f_belt -= rc_ref_fbelt; }
+                    double lsb = 0.5 * (-dc->gain_rate * d_rate + dc->gain_force * f_belt) * lsb_per_n;
+                    if (lsb > dc->inj_clamp_lsb) lsb = dc->inj_clamp_lsb;
+                    else if (lsb < -dc->inj_clamp_lsb) lsb = -dc->inj_clamp_lsb;
+                    obs_pending_lsb = (double)llround(lsb);
+                }
+            }
+            rc_hist[step & 127] = rc_now_lsb;
+            double rc_delayed = 0.0;
+            if (dc->recoil_enable) {
+                int d0 = (int)floor(dc->rc_delay_steps);
+                double fr = dc->rc_delay_steps - (double)d0;
+                double h0 = (step - d0 >= 0) ? rc_hist[(step - d0) & 127] : 0.0;
+                double h1 = (step - d0 - 1 >= 0) ? rc_hist[(step - d0 - 1) & 127] : 0.0;
+                rc_delayed = h0 + (h1 - h0) * fr;
+            }
+            double inj = obs_apply_lsb + rc_delayed;
+            if (inj > dc->inj_clamp_lsb) inj = dc->inj_clamp_lsb;
+            else if (inj < -dc->inj_clamp_lsb) inj = -dc->inj_clamp_lsb;
+            inj = (double)llround(inj);
+            vtmc[0].damp_offset = inj;
+            vtmc[1].damp_offset = inj;
+            if (fabs(inj) > dout->peak_inj_lsb) dout->peak_inj_lsb = fabs(inj);
+            if (t_now >= 0.72 && t_now < 0.80) { idle_sq += inj * inj; idle_n++; }
+        }
+
         double v_rpm[2] = { (vL / (rot_dist_mm * 1e-3)) * 60.0,
                             (vF / (rot_dist_mm * 1e-3)) * 60.0 };
         double w_rad[2] = { vL / r_p, vF / r_p };
@@ -526,6 +804,10 @@ void run_sim_1d(
             if (t_filt > i_max_lsb) t_filt = i_max_lsb;
             else if (t_filt < -i_max_lsb) t_filt = -i_max_lsb;
             double t_cmd = t_filt + (double)vtmc[m].torque_offset;
+            if (dc) {
+                t_cmd += vtmc[m].damp_offset;
+                if (fabs(t_cmd) > dout->peak_cmd_lsb) dout->peak_cmd_lsb = fabs(t_cmd);
+            }
             vtmc[m].torque_target = (int16_t)llround(t_cmd);
 
             // Enforce 48 V DQ bus limit on actual stator current
@@ -563,6 +845,8 @@ void run_sim_1d(
             vF += aF * dt; xF += vF * dt;
         }
         vH += aH * dt; xH += vH * dt;
+        if (dc && dc->tap_time > 0.0 && step == (int)(dc->tap_time / dt))
+            vH += dc->tap_dv; // --damping only: unplanned disturbance on the load (a tap)
 
         if (t_now >= 0.33) {
             double fight_ma = fabs(iL_lsb - iF_lsb) * ma_per_lsb;
@@ -586,8 +870,22 @@ void run_sim_1d(
         if (step == total_steps - 1) {
             out->dc_fight_end_ma = fabs(iL_lsb - iF_lsb) * ma_per_lsb;
         }
+        if (dc) {
+            if (!isfinite(xH) || !isfinite(xL) || !isfinite(xF)) dout->nonfinite = 1;
+            if (dc->rec_x && dc->rec_decim > 0 && (step % dc->rec_decim == 0)
+                && t_now >= settle_start_t + sm.hst + 0.002 && dout->rec_n < dc->rec_max) {
+                if (dout->rec_n == 0) dout->rec_t0 = t_now;
+                if (dc->rec_d)
+                    dc->rec_d[dout->rec_n] = (xH - 0.5 * (xL + xF) - 0.5 * static_off_m) * 1e3;
+                dc->rec_x[dout->rec_n++] = xH * 1e3;
+            }
+        }
     }
 
+    if (dc) {
+        dout->idle_inj_rms_lsb = idle_n > 0 ? sqrt(idle_sq / idle_n) : 0.0;
+        dout->rms_defl_err_um = derr_n > 0 ? sqrt(derr_sq / derr_n) * 1e6 : 0.0;
+    }
     out->rms_fight_ma = fight_samples > 0 ? sqrt(sum_sq_fight / fight_samples) : 0.0;
     out->corner_rounding_um = fabs(corner_peak_x - max_nozzle_x) * 1e3;
     out->post_corner_ring_um = (ring_max_x > ring_min_x) ? 0.5 * (ring_max_x - ring_min_x) * 1e3 : 0.0;
@@ -968,6 +1266,14 @@ void run_sim_2d_corexy(
         ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
         ctypes.POINTER(SimResult2D),
     ]
+    lib.sim_set_damping.argtypes = [ctypes.POINTER(DampCfg), ctypes.POINTER(DampOut)]
+    lib.sim_set_damping.restype = None
+    lib.fit_decay_sinusoid.argtypes = [
+        ctypes.POINTER(ctypes.c_double), ctypes.c_int, ctypes.c_double,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    lib.fit_decay_sinusoid.restype = ctypes.c_int
     return lib
 
 
@@ -1003,6 +1309,49 @@ class SimResult2D(ctypes.Structure):
         ("rms_fight_b_ma", ctypes.c_double),
         ("peak_vdq_v", ctypes.c_double),
         ("shutdown_triggered", ctypes.c_int),
+    ]
+
+
+class DampCfg(ctypes.Structure):
+    """Mirror of the C DampCfg (--damping suite only)."""
+    _fields_ = [
+        ("outer_div", ctypes.c_int),
+        ("obs_enable", ctypes.c_int),
+        ("recoil_enable", ctypes.c_int),
+        ("use_ref", ctypes.c_int),
+        ("rec_decim", ctypes.c_int),
+        ("rec_max", ctypes.c_int),
+        ("enc_cpr", ctypes.c_double),
+        ("Ad", ctypes.c_double * 16),
+        ("Bd", ctypes.c_double * 4),
+        ("Ld", ctypes.c_double * 4),
+        ("k_model", ctypes.c_double),
+        ("c_model", ctypes.c_double),
+        ("gain_rate", ctypes.c_double),
+        ("gain_force", ctypes.c_double),
+        ("inj_clamp_lsb", ctypes.c_double),
+        ("rc_omega", ctypes.c_double),
+        ("rc_zeta", ctypes.c_double),
+        ("rc_mass", ctypes.c_double),
+        ("rc_delay_steps", ctypes.c_double),
+        ("rec_x", ctypes.POINTER(ctypes.c_double)),
+        ("rec_d", ctypes.POINTER(ctypes.c_double)),
+        ("tap_time", ctypes.c_double),
+        ("tap_dv", ctypes.c_double),
+    ]
+
+
+class DampOut(ctypes.Structure):
+    """Mirror of the C DampOut (--damping suite only)."""
+    _fields_ = [
+        ("rec_n", ctypes.c_int),
+        ("nonfinite", ctypes.c_int),
+        ("rec_t0", ctypes.c_double),
+        ("rec_dt", ctypes.c_double),
+        ("peak_inj_lsb", ctypes.c_double),
+        ("peak_cmd_lsb", ctypes.c_double),
+        ("idle_inj_rms_lsb", ctypes.c_double),
+        ("rms_defl_err_um", ctypes.c_double),
     ]
 
 
@@ -1290,6 +1639,593 @@ def run_fault_injection_suite(lib=None, verbose=True, hw_specs=None):
             own_tmp.cleanup()
 
 
+# ---------------------------------------------------------------------------
+# Suite 6 (--damping): belt ringdown, observer damping injection, recoil cancel
+# ---------------------------------------------------------------------------
+
+DAMP_PWM_HZ = 25000.0
+DAMP_MA_PER_LSB = 1.272        # same scale the C plant uses
+DAMP_M_HEAD_KG = 0.50          # load mass hardcoded in run_sim_1d
+DAMP_ROTOR_VISCOUS = 0.15      # N s/m per rotor, hardcoded in run_sim_1d
+DAMP_TRACE_DECIM = 5           # nozzle trace at 5 kHz
+DAMP_TRACE_MAX = 2000
+DAMP_TAP_TIME_S = 0.80         # a velocity impulse on the load, well after the move has settled
+DAMP_TAP_DV_M_S = 0.02         # ~30 um of belt-mode motion at ~100 Hz
+DAMP_RATES = ((25, "1000 Hz"), (12, "2083 Hz"), (6, "4167 Hz"))
+DAMP_POSITIONS = (("centre", 120.0), ("+12.3%", 134.8), ("-12.3%", 105.2))
+
+
+def _mat_mul(a, b):
+    n, m, k = len(a), len(b[0]), len(b)
+    return [[sum(a[i][x] * b[x][j] for x in range(k)) for j in range(m)] for i in range(n)]
+
+
+def _mat_expm(a):
+    """Matrix exponential by scaling and squaring with a Taylor series (small matrices)."""
+    n = len(a)
+    norm = max(sum(abs(v) for v in row) for row in a)
+    sq = 0
+    while norm > 0.25:
+        norm *= 0.5
+        sq += 1
+    a = [[v / (2.0 ** sq) for v in row] for row in a]
+    result = [[1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
+    term = [row[:] for row in result]
+    for k in range(1, 20):
+        term = [[v / k for v in row] for row in _mat_mul(term, a)]
+        result = [[result[i][j] + term[i][j] for j in range(n)] for i in range(n)]
+    for _ in range(sq):
+        result = _mat_mul(result, result)
+    return result
+
+
+def _mat_solve(a, b):
+    """Solve a x = b (Gaussian elimination, partial pivoting)."""
+    n = len(a)
+    m = [row[:] + [b[i]] for i, row in enumerate(a)]
+    for i in range(n):
+        piv = max(range(i, n), key=lambda r: abs(m[r][i]))
+        m[i], m[piv] = m[piv], m[i]
+        for r in range(i + 1, n):
+            f = m[r][i] / m[i][i]
+            for c in range(i, n + 1):
+                m[r][c] -= f * m[i][c]
+    x = [0.0] * n
+    for i in range(n - 1, -1, -1):
+        x[i] = (m[i][n] - sum(m[i][c] * x[c] for c in range(i + 1, n))) / m[i][i]
+    return x
+
+
+def design_belt_observer(m_rot_total, m_head, k_belt, c_belt, b_rot_total, tick_s, f_obs_hz):
+    """Discrete two-mass Luenberger observer (predictor form) by Ackermann pole placement.
+
+    States [x_m, v_m, x_h, v_h], input = total motor force (N), measurement = x_m.
+    Observer poles: two complex pairs (zeta 0.7) at f_obs and 1.6*f_obs, mapped z = exp(s*T).
+    Returns (Ad as 16 floats row-major, Bd, Ld).
+    """
+    a = [
+        [0.0, 1.0, 0.0, 0.0],
+        [-k_belt / m_rot_total, -(c_belt + b_rot_total) / m_rot_total,
+         k_belt / m_rot_total, c_belt / m_rot_total],
+        [0.0, 0.0, 0.0, 1.0],
+        [k_belt / m_head, c_belt / m_head, -k_belt / m_head, -c_belt / m_head],
+    ]
+    aug = [[a[i][j] * tick_s for j in range(4)] + [(1.0 / m_rot_total if i == 1 else 0.0) * tick_s]
+           for i in range(4)]
+    aug.append([0.0] * 5)
+    e = _mat_expm(aug)
+    ad = [[e[i][j] for j in range(4)] for i in range(4)]
+    bd = [e[i][4] for i in range(4)]
+    eye = [[1.0 if i == j else 0.0 for j in range(4)] for i in range(4)]
+    ad2 = _mat_mul(ad, ad)
+    phi = eye
+    for mult in (1.0, 1.6):
+        w = 2.0 * math.pi * f_obs_hz * mult
+        mag = math.exp(-0.7 * w * tick_s)
+        re = mag * math.cos(w * math.sqrt(1.0 - 0.49) * tick_s)
+        quad = [[ad2[i][j] - 2.0 * re * ad[i][j] + mag * mag * eye[i][j] for j in range(4)]
+                for i in range(4)]
+        phi = _mat_mul(phi, quad)
+    obs_rows = [[1.0, 0.0, 0.0, 0.0]]
+    for _ in range(3):
+        obs_rows.append(_mat_mul([obs_rows[-1]], ad)[0])
+    x = _mat_solve(obs_rows, [0.0, 0.0, 0.0, 1.0])
+    ld = [sum(phi[i][j] * x[j] for j in range(4)) for i in range(4)]
+    return [v for row in ad for v in row], bd, ld
+
+
+def damping_norm(hw_specs, rot_dist_mm, f_tuned=120.0):
+    """Normalisation for the damping gains (nominal two-mass model at the tuned frequency).
+
+    gain 1.0 == critical damping of the belt mode of the IDEAL free two-mass model (both rotors
+    of total mass M free, load m, belt k): c_crit = 2 * M * w_rel, w_rel = w_b * sqrt(1 + m/M).
+    """
+    r_p = (rot_dist_mm * 1e-3) / (2.0 * math.pi)
+    m_rot_total = 2.0 * hw_specs["rotor_inertia_kg_m2"] / (r_p * r_p)
+    w_b = 2.0 * math.pi * f_tuned
+    w_rel = w_b * math.sqrt(1.0 + DAMP_M_HEAD_KG / m_rot_total)
+    return {
+        "r_p": r_p,
+        "m_rot_total": m_rot_total,
+        "k_nom": DAMP_M_HEAD_KG * w_b * w_b,
+        "w_b": w_b,
+        "w_rel": w_rel,
+        "c_crit": 2.0 * m_rot_total * w_rel,
+        "lsb_per_n": r_p / hw_specs["kt_nm_per_a"] / (DAMP_MA_PER_LSB * 1e-3),
+    }
+
+
+def make_damp_config(hw_specs, rot_dist_mm=40.0, outer_div=6, gain=0.0, force_gain=0.0,
+                     k_err=0.0, m_err=0.0, enc_cpr=4000.0, f_obs_hz=None, use_ref=False,
+                     observer=True, recoil=False, recoil_delay_ms=0.0, clamp_ma=750.0,
+                     f_tuned=120.0, zeta=0.05):
+    """Describe one --damping configuration (a plain dict; see _fill_damp_cfg)."""
+    return dict(
+        rot_dist_mm=rot_dist_mm, outer_div=outer_div, gain=gain, force_gain=force_gain,
+        k_err=k_err, m_err=m_err, enc_cpr=enc_cpr, f_obs_hz=f_obs_hz, use_ref=use_ref,
+        observer=observer, recoil=recoil, recoil_delay_ms=recoil_delay_ms, clamp_ma=clamp_ma,
+        f_tuned=f_tuned, zeta=zeta,
+    )
+
+
+def _fill_damp_cfg(cfg, d, hw_specs):
+    norm = damping_norm(hw_specs, d["rot_dist_mm"], d["f_tuned"])
+    tick_s = d["outer_div"] / DAMP_PWM_HZ
+    k_model = norm["k_nom"] * (1.0 + d["k_err"])
+    m_model = DAMP_M_HEAD_KG * (1.0 + d["m_err"])
+    c_model = 2.0 * d["zeta"] * math.sqrt(k_model * m_model)
+    f_obs = d["f_obs_hz"] if d["f_obs_hz"] else (1.0 / tick_s) / 16.0
+    ad, bd, ld = design_belt_observer(
+        norm["m_rot_total"], m_model, k_model, c_model, 2.0 * DAMP_ROTOR_VISCOUS, tick_s, f_obs)
+    cfg.outer_div = d["outer_div"]
+    cfg.obs_enable = 1 if d["observer"] else 0
+    cfg.recoil_enable = 1 if d["recoil"] else 0
+    cfg.use_ref = 1 if d["use_ref"] else 0
+    cfg.enc_cpr = d["enc_cpr"]
+    for i in range(16):
+        cfg.Ad[i] = ad[i]
+    for i in range(4):
+        cfg.Bd[i] = bd[i]
+        cfg.Ld[i] = ld[i]
+    cfg.k_model = k_model
+    cfg.c_model = c_model
+    cfg.gain_rate = d["gain"] * norm["c_crit"]
+    cfg.gain_force = d["force_gain"]
+    cfg.inj_clamp_lsb = d["clamp_ma"] / DAMP_MA_PER_LSB
+    cfg.rc_omega = math.sqrt(k_model / m_model)
+    cfg.rc_zeta = d["zeta"]
+    cfg.rc_mass = m_model
+    cfg.rc_delay_steps = d["recoil_delay_ms"] * 1e-3 * DAMP_PWM_HZ
+
+
+DAMP_BELT_BAND = (60.0, 300.0)   # Hz: default search band of fit_ringdown
+DAMP_ZETA_MAX = 0.6              # the fit only looks for oscillatory modes
+DAMP_FIT_SKIP_S = 0.015          # skip the fast, heavily damped part before fitting the tail
+DAMP_TAIL_WIN_S = (0.015, 0.075) # window of the model-free tail amplitude
+
+
+def fit_ringdown(lib, samples, dt, f_lo=DAMP_BELT_BAND[0], f_hi=DAMP_BELT_BAND[1],
+                 zeta_max=DAMP_ZETA_MAX, min_half_p2p=0.3):
+    """Fit one decaying sinusoid to a uniformly sampled trace (compiled C helper).
+
+    Model: e^{-sigma t}(A cos wt + B sin wt) + c0 + c1 t + E e^{-lambda t}.
+    Returns None when the trace swings less than min_half_p2p (same units as samples), else a
+    dict with freq_hz, zeta, amp (at the first sample), sigma and r2.
+    """
+    n = len(samples)
+    arr = (ctypes.c_double * n)(*samples)
+    out = (ctypes.c_double * 12)()
+    rc = lib.fit_decay_sinusoid(arr, n, dt, f_lo, f_hi, zeta_max, min_half_p2p, out)
+    if rc != 0:
+        return None
+    return {"freq_hz": out[0], "zeta": out[1], "amp": out[2], "sigma": out[3], "r2": out[4]}
+
+
+def mode_band_amplitude(x, i0, i1, dt, f_ref):
+    """Equivalent sine amplitude (sqrt(2) * RMS) of x[i0:i1] near f_ref, model-free.
+
+    A one-period (1/f_ref) moving average is subtracted first: it removes offset, drift and
+    slow settling and leaves a sinusoid at f_ref untouched (within about +/-13 % for
+    frequencies 15 % away). For a decaying ring this is its RMS level over the window.
+    """
+    n = len(x)
+    if dt <= 0 or f_ref <= 0 or n == 0:
+        return 0.0
+    h = max(1, int(round(0.5 / (f_ref * dt))))
+    lo, hi = max(i0, h), min(i1, n - h)
+    if hi - lo < 2:
+        return 0.0
+    acc = sum(x[lo - h:lo + h + 1])
+    width = 2 * h + 1
+    sq = (x[lo] - acc / width) ** 2
+    for i in range(lo + 1, hi):
+        acc += x[i + h] - x[i - h - 1]
+        sq += (x[i] - acc / width) ** 2
+    return math.sqrt(2.0 * sq / (hi - lo))
+
+
+def damping_stages(sd, bq, ts, rot_dist_mm=40.0, hw_specs=None, f_tuned=120.0, zeta=0.05):
+    """Stage parameter tuples for the --damping suite (same values as run_suite_1d)."""
+    if hw_specs is None:
+        hw_specs = load_printdb_hardware_specs()
+    fs_pwm = 25000.0
+    lpf_q29 = bq.biquad_tmc(*bq.biquad_lpf(fs_pwm, 1200.0, 0.707))
+    notch_q29 = bq.biquad_tmc(*bq.biquad_notch_depth(fs_pwm, f_tuned, 2.0, -12.0))
+    mzv = sd.get_mzv_smoother(f_tuned, zeta, normalize_coeffs=False)
+    flat_zvd = sd.get_flatness_zvd_smoother(f_tuned, zeta, normalize_coeffs=False)
+    eq_hard = ts.calc_equalizer_params(1000, bandwidth_hz=2.0, rotation_distance=rot_dist_mm)
+    hard_g = ts.calc_equalizer_hardening_params(
+        1000, lpf_hz=2.5, freeze_vel_mm_s=100.0, freeze_accel_mm_s2=2000.0,
+        rotation_distance=rot_dist_mm,
+    )
+    ff_off = ts.calc_feedforward_params(1000, rotation_distance=rot_dist_mm)
+    aff_opt = _calc_analytical_accel_ff_ma(DAMP_M_HEAD_KG, rot_dist_mm, hw_specs=hw_specs)
+    ff_on = ts.calc_feedforward_params(
+        1000, vel_gain=1.0, accel_ma_per_m_s2=aff_opt, accel_lpf_hz=150.0,
+        max_torque_ma=1500.0, rotation_distance=rot_dist_mm,
+    )
+    # Recoil cancellation supplies the load part of the inertial torque itself, so the firmware
+    # acceleration feedforward covers the rotor inertia only in those runs.
+    aff_rotor = _calc_analytical_accel_ff_ma(0.0, rot_dist_mm, hw_specs=hw_specs)
+    ff_rotor = ts.calc_feedforward_params(
+        1000, vel_gain=1.0, accel_ma_per_m_s2=aff_rotor, accel_lpf_hz=150.0,
+        max_torque_ma=1500.0, rotation_distance=rot_dist_mm,
+    )
+    return {
+        "stock": (mzv, 0, (0, 0, 500), (0, 0, 0), 0, ff_off, lpf_q29),
+        "eq_lpf": (mzv, 1, eq_hard, hard_g, 1, ff_off, lpf_q29),
+        "notch": (mzv, 1, eq_hard, hard_g, 1, ff_off, notch_q29),
+        "ff_mzv": (mzv, 1, eq_hard, hard_g, 1, ff_on, notch_q29),
+        "ff_zvd": (flat_zvd, 1, eq_hard, hard_g, 1, ff_on, notch_q29),
+        "rc_mzv": (mzv, 1, eq_hard, hard_g, 1, ff_rotor, notch_q29),
+        "rc_zvd": (flat_zvd, 1, eq_hard, hard_g, 1, ff_rotor, notch_q29),
+    }
+
+
+def belt_mode_band(f_plant):
+    """Frequency band (Hz) searched for the lightly damped belt mode of a plant at f_plant."""
+    return 0.60 * f_plant, 1.30 * f_plant
+
+
+def _tail_metrics(lib, defl, dt, f_plant):
+    """Lightly damped belt-mode tail of a ringdown that starts at defl[0].
+
+    Returns (fit, tail_um, f_ref): ``fit`` is fit_ringdown() of the belt deflection from
+    DAMP_FIT_SKIP_S onward (None if it swings under 0.3 um), ``tail_um`` the model-free
+    mode_band_amplitude() inside DAMP_TAIL_WIN_S, ``f_ref`` the frequency used for it.
+    """
+    if dt <= 0:
+        return None, 0.0, 0.0
+    i0 = int(round(DAMP_FIT_SKIP_S / dt))
+    w0, w1 = (int(round(t / dt)) for t in DAMP_TAIL_WIN_S)
+    f_lo, f_hi = belt_mode_band(f_plant)
+    seg = defl[i0:]
+    fit = fit_ringdown(lib, seg, dt, f_lo, f_hi) if len(seg) >= 16 else None
+    f_ref = fit["freq_hz"] if fit else 0.88 * f_plant
+    return fit, mode_band_amplitude(defl, w0, w1, dt, f_ref), f_ref
+
+
+def run_damping_case(lib, stage, accel, f_plant, hw_specs, damp=None, rot_dist_mm=40.0,
+                     speed=300.0, zeta=0.05, tap=True):
+    """Run the 1-axis move once, then tap the load, and fit both ringdowns.
+
+    ``damp`` is a dict from make_damp_config() or None (record only, nothing injected).
+    Result keys: ``mode_hz``/``mode_zeta``/``tap_tail_um`` (belt mode after the tap) and
+    ``move_hz``/``move_zeta``/``belt_ring_um`` (belt-mode ring left by the move itself).
+    """
+    (coeffs, t_sm), en, eq_p, hg, zoh, ff_p, bq_c = stage
+    arr = (ctypes.c_double * len(coeffs))(*coeffs)
+    buf = (ctypes.c_double * DAMP_TRACE_MAX)()
+    buf_d = (ctypes.c_double * DAMP_TRACE_MAX)()
+    cfg = DampCfg()
+    out = DampOut()
+    cfg.rec_decim = DAMP_TRACE_DECIM
+    cfg.rec_max = DAMP_TRACE_MAX
+    cfg.rec_x = ctypes.cast(buf, ctypes.POINTER(ctypes.c_double))
+    cfg.rec_d = ctypes.cast(buf_d, ctypes.POINTER(ctypes.c_double))
+    if tap:
+        cfg.tap_time = DAMP_TAP_TIME_S
+        cfg.tap_dv = DAMP_TAP_DV_M_S
+    if damp is not None:
+        _fill_damp_cfg(cfg, damp, hw_specs)
+    res = SimResult1D()
+    lib.sim_set_damping(ctypes.byref(cfg), ctypes.byref(out))
+    try:
+        lib.run_sim_1d(
+            len(coeffs), arr, t_sm, en,
+            eq_p[0], eq_p[1], eq_p[2], hg[0], hg[1], hg[2], zoh,
+            ff_p[0], ff_p[1], ff_p[2], ff_p[3], ff_p[4],
+            bq_c[0], bq_c[1], bq_c[3], bq_c[4], bq_c[5],
+            rot_dist_mm, speed, accel, f_plant, zeta, 0.12, 0.05, 0, 0, 0,
+            hw_specs["phase_resistance_ohm"], hw_specs["phase_inductance_h"],
+            hw_specs["n_pole_pairs"], hw_specs["kt_nm_per_a"], hw_specs["rotor_inertia_kg_m2"],
+            ctypes.byref(res),
+        )
+    finally:
+        lib.sim_set_damping(None, None)
+    trace = [buf[i] * 1e3 for i in range(out.rec_n)]    # nozzle position, um
+    defl = [buf_d[i] * 1e3 for i in range(out.rec_n)]   # belt deflection, um
+    dt = out.rec_dt
+    n = len(trace)
+    # Samples before the tap belong to the move's own ringdown
+    i_tap = n
+    if tap and dt > 0:
+        i_tap = max(0, min(n, int(math.ceil((DAMP_TAP_TIME_S - out.rec_t0) / dt)) + 1))
+    # Both ringdowns are read from the belt deflection (nozzle minus mean rotor): the servo's
+    # rigid-body settling largely cancels in it, and the rotors barely move in the belt mode,
+    # so its amplitude is close to the nozzle's own motion in that mode.
+    n_move = min(i_tap, int(round(0.19 / dt)) if dt > 0 else 0)
+    move_fit, belt_ring, f_ref = _tail_metrics(lib, defl[:n_move], dt, f_plant)
+    tap_fit, tap_tail = (None, 0.0)
+    if tap and n - i_tap >= 16:
+        tap_fit, tap_tail, f_ref = _tail_metrics(lib, defl[i_tap:], dt, f_plant)
+    # Oscillation still present long after the move (40 ms before the tap / end of run)
+    n_late = int(round(0.040 / dt)) if dt > 0 else 0
+    late_um = mode_band_amplitude(defl[:i_tap], i_tap - n_late, i_tap, dt, f_ref)
+    estop = res.shutdown_triggered != 0
+    sustained = late_um > 2.0
+    unstable = bool(out.nonfinite) or estop or late_um > 50.0
+    return {
+        "corner_um": res.corner_rounding_um,
+        "ring_um": res.post_corner_ring_um,
+        "follow_um": res.peak_follow_err_um,
+        "vdq_v": res.peak_vdq_v,
+        "mode_hz": tap_fit["freq_hz"] if tap_fit else None,
+        "mode_zeta": tap_fit["zeta"] if tap_fit else None,
+        "mode_r2": tap_fit["r2"] if tap_fit else None,
+        "move_hz": move_fit["freq_hz"] if move_fit else None,
+        "move_zeta": move_fit["zeta"] if move_fit else None,
+        "move_r2": move_fit["r2"] if move_fit else None,
+        "belt_ring_um": belt_ring,
+        "tap_tail_um": tap_tail,
+        "late_um": late_um,
+        "peak_inj_ma": out.peak_inj_lsb * DAMP_MA_PER_LSB,
+        "peak_cmd_ma": out.peak_cmd_lsb * DAMP_MA_PER_LSB,
+        "idle_inj_rms_ma": out.idle_inj_rms_lsb * DAMP_MA_PER_LSB,
+        "defl_err_um": out.rms_defl_err_um,
+        "estop": estop,
+        "nonfinite": bool(out.nonfinite),
+        "sustained": sustained,
+        "unstable": unstable,
+        "trace": trace,
+        "defl": defl,
+        "trace_dt": dt,
+        "tap_index": i_tap,
+    }
+
+
+def _fmt_fit(r):
+    """Belt mode after the tap (frequency, damping ratio, tail) and the ring left by the move."""
+    if r["mode_hz"] is None:
+        mode = f"{'n/a':>6} {'n/a':>6}"
+    else:
+        mode = f"{r['mode_hz']:6.1f} {r['mode_zeta']:6.3f}"
+    return f"{mode} {r['tap_tail_um']:5.1f}um {r['belt_ring_um']:5.1f}um"
+
+
+def _fmt_move_fit(r):
+    """Belt-mode ring left by the move itself (frequency, damping ratio, fit quality, amplitude)."""
+    if r["move_hz"] is None:
+        mode = f"{'n/a':>6} {'n/a':>6} {'n/a':>5}"
+    else:
+        mode = f"{r['move_hz']:6.1f} {r['move_zeta']:6.3f} {r['move_r2']:5.2f}"
+    return f"{mode} {r['belt_ring_um']:5.1f}um"
+
+
+def _fmt_state(r):
+    if r["nonfinite"]:
+        return "UNSTABLE(nan)"
+    if r["estop"]:
+        return "UNSTABLE(e-stop)"
+    if r["unstable"]:
+        return "UNSTABLE"
+    return "SUSTAINED" if r["sustained"] else "ok"
+
+
+def run_suite_damping(lib, sd, bq, ts, rot_dist_mm=40.0, hw_specs=None, accels=(37000.0, 60000.0),
+                      verbose=True):
+    """Suite 6: what damps the belt ring? Returns all rows as a dict of lists for tests."""
+    if hw_specs is None:
+        hw_specs = load_printdb_hardware_specs()
+    stages = damping_stages(sd, bq, ts, rot_dist_mm, hw_specs)
+    norm = damping_norm(hw_specs, rot_dist_mm)
+    say = print if verbose else (lambda *a, **k: None)
+    results = {"A": [], "B_gain": [], "B_model": [], "B_sens": [], "B_variants": [], "C": []}
+
+    say("\n[SUITE 6] BELT RING DAMPING: EXISTING CASCADE, OBSERVER INJECTION, ROTOR RECOIL CANCELLATION")
+    say("  Plant/servo/firmware: unchanged run_sim_1d (2 motors, 0.50 kg load, belt zeta 0.05, smoothers,")
+    say("  notch and firmware feedforward tuned to 120 Hz, 300 mm/s, real 1 kHz TIM6 ISR code).")
+    say("  How the belt mode is measured (all from the belt DEFLECTION = nozzle minus mean rotor, where the")
+    say("  servo's rigid-body settling largely cancels and which is close to the nozzle's motion in that mode):")
+    say("   - At t = 0.80 s, long after the move, the load gets a 0.02 m/s velocity tap (an unplanned")
+    say("     disturbance). The response has a fast, heavily damped part and a lightly damped tail; 'f Hz'")
+    say("     and 'zeta' are a decaying-sinusoid fit of the tail (from 15 ms after the tap; band 0.6-1.3 x")
+    say("     plant frequency, zeta <= 0.6, plus offset, slope and one real exponential).")
+    say("   - 'tap' = model-free tail left by the tap: equivalent sine amplitude (sqrt(2) x RMS) of the")
+    say("     deflection 15-75 ms after it, after removing a one-period moving average.")
+    say("   - 'belt' = the same measure 15-75 ms after the move's smoothed command ends (+2 ms).")
+    say("   - 'ring' = the existing suite metric (half peak-to-peak of NOZZLE position over the first ~80 ms")
+    say("     after the move); it is mostly the servo's own settling, which the measures above leave out.")
+    say("   - Section C fits the ring left by the move itself instead of a tap (same fit, no tap).")
+    say("  Simplifications:")
+    say("   - Outer loop runs on whole 40 us PWM steps: 1000, 2083 and 4167 Hz stand in for 1/2/4 kHz.")
+    say("     It is a separate block; the compiled firmware ISR (equalizer + feedforward) stays at 1 kHz.")
+    say("   - Only the observer's position input is quantised to 4000 counts/rev (10 um); the driver's")
+    say("     own loops keep the simulator's existing 65536 counts/rev feedback.")
+    say("   - Observer input is the commanded torque current sampled once per tick (not the real,")
+    say("     bus-limited, 1.3 kHz-lagged current). Rotor inertia, torque constant and rotor friction")
+    say("     are assumed known exactly; only belt stiffness and load mass are mis-set.")
+    say("   - One observer per motor pair on the mean rotor position and summed current; the injected")
+    say("     current is split equally and quantised to 1 LSB (1.272 mA), clamp +/-750 mA per motor.")
+    say("   - Injection is added where the 0x65 offset enters (after the torque limiter). The simulator's")
+    say("     torque limit is already 3.5 A, so compare 'cmd pk' with the 3500 mA ceiling yourself.")
+    say("   - Recoil cancellation: firmware accel feedforward covers rotor inertia only, the oscillator")
+    say("     supplies the load part (clamp +/-2000 mA); it reads the planned target once per tick, and")
+    say("     delay 0 still has the tick zero-order hold (0.12 ms average).")
+    say("   - The tap is a simulator-only disturbance; a real machine would need an external knock.")
+    say("   - Single axis, linear belt, no position-dependent frequency inside a move, no racking mode.")
+    say(f"  Gain normalisation: 1.0 = critical damping of the ideal free two-mass belt mode,")
+    say(f"   c_crit = 2*M*w_rel = {norm['c_crit']:.0f} N s/m total "
+        f"(M = {norm['m_rot_total']:.3f} kg rotors, w_rel/2pi = {norm['w_rel'] / (2 * math.pi):.0f} Hz),")
+    say(f"   i.e. {0.5 * norm['c_crit'] * norm['lsb_per_n'] * DAMP_MA_PER_LSB:.0f} mA per motor per m/s "
+        f"of estimated belt-deflection rate (rate law, B1-B3).")
+    say("   Reaction-force law (B4-B5): K = fraction of the estimated belt force on the rotors that is")
+    say("   added to the torque command (positive K lets the rotors yield to the belt).")
+    say("   Observer: poles at rate/16 and 1.6x that (zeta 0.7), predictor form, so its output is the")
+    say("   state expected one tick later, when the injection is actually applied.")
+
+    # ---- A. Baseline ringdown of the existing cascade ----
+    say("\n--- A. RINGDOWN OF THE EXISTING CASCADE ---")
+    say(f"{'accel':>6} {'bed':>7} {'stage':<34} | {'f Hz':>6} {'zeta':>6} {'tap':>7} {'belt':>7} | {'ring':>7} {'corner':>8}")
+    say("-" * 92)
+    a_stages = (("stock", "Stock (no sync, LPF, mzv)"), ("eq_lpf", "+ equalizer, still LPF (mzv)"),
+                ("notch", "+ BIQUAD_T notch for LPF (mzv)"),
+                ("ff_mzv", "+ feedforward, smooth_mzv"), ("ff_zvd", "+ feedforward, flatness_zvd"))
+    for accel in accels:
+        for pos, f_plant in DAMP_POSITIONS:
+            for key, label in a_stages:
+                r = run_damping_case(lib, stages[key], accel, f_plant, hw_specs, rot_dist_mm=rot_dist_mm)
+                r.update(accel=accel, pos=pos, stage=key)
+                results["A"].append(r)
+                say(f"{accel / 1000:5.0f}k {pos:>7} {label:<34} | {_fmt_fit(r)} | "
+                    f"{r['ring_um']:5.1f}um {r['corner_um']:6.1f}um")
+
+    # ---- B. Observer-based damping injection ----
+    hdr = (f"{'f Hz':>6} {'zeta':>6} {'tap':>7} {'belt':>7} | {'ring':>7} {'corner':>8} {'late':>6} | "
+           f"{'inj pk':>7} {'idle':>6} {'cmd pk':>7} {'est err':>7} | state")
+
+    def b_row(prefix, r):
+        say(f"{prefix} | {_fmt_fit(r)} | {r['ring_um']:5.1f}um {r['corner_um']:6.1f}um "
+            f"{r['late_um']:4.1f}um | {r['peak_inj_ma']:5.0f}mA {r['idle_inj_rms_ma']:4.1f}mA "
+            f"{r['peak_cmd_ma']:5.0f}mA {r['defl_err_um']:5.1f}um | {_fmt_state(r)}")
+
+    def b_case(key, accel, f_plant=120.0, **kw):
+        d = make_damp_config(hw_specs, rot_dist_mm, **kw)
+        return run_damping_case(lib, stages[key], accel, f_plant, hw_specs, damp=d,
+                                rot_dist_mm=rot_dist_mm)
+
+    say("\n  Columns for section B: 'late' = belt-mode oscillation still present in the 40 ms before the tap")
+    say("  (SUSTAINED if > 2 um, UNSTABLE if > 50 um, non-finite or firmware E-stop); 'inj pk' / 'cmd pk' =")
+    say("  peak injected / peak total commanded current per motor; 'idle' = RMS injected current at")
+    say("  standstill (0.72-0.80 s); 'est err' = RMS error of the observer's belt-deflection estimate.")
+
+    say("\n--- B1. RATE LAW AS SPECIFIED: inj = -gain * c_crit * (estimated belt-deflection rate) ---")
+    say("  Exact model, gain x loop rate. Base: feedforward + flatness_zvd, bed centre.")
+    say(f"{'accel':>6} {'rate':>8} {'gain':>5} | {hdr}")
+    say("-" * 122)
+    for accel in accels:
+        for div, rate_label in DAMP_RATES:
+            for gain in (0.0, 0.1, 0.25, 0.5, 0.75, 1.0):
+                r = b_case("ff_zvd", accel, outer_div=div, gain=gain)
+                r.update(accel=accel, rate=rate_label, div=div, gain=gain)
+                results["B_gain"].append(r)
+                b_row(f"{accel / 1000:5.0f}k {rate_label:>8} {gain:5.2f}", r)
+
+    model_cases = (
+        ("stiffness -25%", dict(k_err=-0.25)),
+        ("freq -12.3%", dict(k_err=0.877 ** 2 - 1.0)),
+        ("exact", dict()),
+        ("freq +12.3%", dict(k_err=1.123 ** 2 - 1.0)),
+        ("stiffness +25%", dict(k_err=0.25)),
+        ("load mass -25%", dict(m_err=-0.25)),
+        ("load mass +25%", dict(m_err=0.25)),
+    )
+    say("\n--- B2. RATE LAW, OBSERVER MODEL ERROR (4167 Hz, bed centre, plant at 120 Hz) ---")
+    say(f"{'accel':>6} {'model error':<18} {'gain':>5} | {hdr}")
+    say("-" * 128)
+    for accel in accels:
+        for gain in (0.5, 1.0):
+            for label, kw in model_cases:
+                r = b_case("ff_zvd", accel, outer_div=6, gain=gain, **kw)
+                r.update(accel=accel, case=label, gain=gain, law="rate")
+                results["B_model"].append(r)
+                b_row(f"{accel / 1000:5.0f}k {label:<18} {gain:5.2f}", r)
+
+    say("\n--- B3. RATE LAW, WHAT ELSE CHANGES IT (4167 Hz, 60k, exact model, bed centre) ---")
+    say("  'dev' = injection acts only on the deviation from the planned belt state (planned oscillator).")
+    say("  Negative gain is the opposite sign of the specified law, shown for the sign of the effect only.")
+    say(f"{'variant':<40} | {hdr}")
+    say("-" * 126)
+    rate_variants = (
+        ("gain 0.5, encoder 4000 cpr (default)", "ff_zvd", dict(gain=0.5)),
+        ("gain 0.5, encoder 65536 cpr", "ff_zvd", dict(gain=0.5, enc_cpr=65536.0)),
+        ("gain 0.5, encoder unquantised", "ff_zvd", dict(gain=0.5, enc_cpr=0.0)),
+        ("gain 0.5, observer poles 65 Hz", "ff_zvd", dict(gain=0.5, f_obs_hz=65.0)),
+        ("gain 0.5, observer poles 130 Hz", "ff_zvd", dict(gain=0.5, f_obs_hz=130.0)),
+        ("gain 0.5, observer poles 520 Hz", "ff_zvd", dict(gain=0.5, f_obs_hz=520.0)),
+        ("gain 0.5, dev", "ff_zvd", dict(gain=0.5, use_ref=True)),
+        ("gain 0.5, smooth_mzv base", "ff_mzv", dict(gain=0.5)),
+        ("gain -0.25 (opposite sign)", "ff_zvd", dict(gain=-0.25)),
+        ("gain -0.5 (opposite sign)", "ff_zvd", dict(gain=-0.5)),
+    )
+    for label, key, kw in rate_variants:
+        r = b_case(key, 60000.0, outer_div=6, **kw)
+        r.update(case=label, law="rate")
+        results["B_sens"].append(r)
+        b_row(f"{label:<40}", r)
+
+    say("\n--- B4. REACTION-FORCE LAW: inj = +K * (estimated belt force on the rotors), so the rotors yield ---")
+    say("  Not the law asked for; added because the rate law above removes damping in this servo-held plant.")
+    say("  'dev' = acts only on the deviation from the planned belt force. Exact model, bed centre.")
+    say(f"{'accel':>6} {'rate':>8} {'K':>5} {'dev':>4} | {hdr}")
+    say("-" * 127)
+    for accel in accels:
+        for div, rate_label in DAMP_RATES:
+            for k_gain, dev in ((0.25, True), (0.5, True), (1.0, True), (2.0, True), (1.0, False)):
+                r = b_case("ff_zvd", accel, outer_div=div, force_gain=k_gain, use_ref=dev)
+                r.update(accel=accel, rate=rate_label, div=div, force_gain=k_gain, dev=dev)
+                results["B_variants"].append(r)
+                b_row(f"{accel / 1000:5.0f}k {rate_label:>8} {k_gain:5.2f} {'yes' if dev else 'no':>4}", r)
+
+    say("\n--- B5. REACTION-FORCE LAW K = 1.0 (dev), ROBUSTNESS (4167 Hz) ---")
+    say("  Model error rows: plant at 120 Hz, observer and planned oscillator mis-set. Bed rows: observer,")
+    say("  planned oscillator and smoother stay at 120 Hz while the plant frequency moves.")
+    say(f"{'accel':>6} {'case':<32} | {hdr}")
+    say("-" * 125)
+    for accel in accels:
+        rows = [(label, "ff_zvd", 120.0, kw) for label, kw in model_cases]
+        rows += [
+            ("bed +12.3% (plant 134.8 Hz)", "ff_zvd", 134.8, dict()),
+            ("bed -12.3% (plant 105.2 Hz)", "ff_zvd", 105.2, dict()),
+            ("encoder 65536 cpr", "ff_zvd", 120.0, dict(enc_cpr=65536.0)),
+            ("encoder unquantised", "ff_zvd", 120.0, dict(enc_cpr=0.0)),
+            ("observer poles 65 Hz", "ff_zvd", 120.0, dict(f_obs_hz=65.0)),
+            ("observer poles 130 Hz", "ff_zvd", 120.0, dict(f_obs_hz=130.0)),
+            ("observer poles 520 Hz", "ff_zvd", 120.0, dict(f_obs_hz=520.0)),
+            ("smooth_mzv base", "ff_mzv", 120.0, dict()),
+        ]
+        for label, key, f_plant, kw in rows:
+            r = b_case(key, accel, f_plant=f_plant, outer_div=6, force_gain=1.0, use_ref=True, **kw)
+            r.update(accel=accel, case=label, law="force")
+            results["B_model"].append(r)
+            b_row(f"{accel / 1000:5.0f}k {label:<32}", r)
+
+    # ---- C. Rotor recoil cancellation ----
+    say("\n--- C. ROTOR RECOIL CANCELLATION (planned-trajectory belt oscillator at 4167 Hz, model fixed at 120 Hz) ---")
+    say("  'ref' rows are the existing full feedforward without recoil cancellation; 'bed' shifts the plant.")
+    say(f"{'accel':>6} {'smoother':<13} {'bed':>7} {'delay':>8} | {'f Hz':>6} {'zeta':>6} {'R2':>5} {'belt':>7} | "
+        f"{'ring':>7} {'corner':>8} {'follow':>8} | {'inj pk':>7} {'cmd pk':>7} | state")
+    say("-" * 122)
+    for accel in accels:
+        for sm_label, ref_key, rc_key in (("smooth_mzv", "ff_mzv", "rc_mzv"),
+                                          ("flatness_zvd", "ff_zvd", "rc_zvd")):
+            for pos, f_plant in DAMP_POSITIONS:
+                rows = [("ref", ref_key, None)]
+                for delay_ms in (0.0, 0.25, 0.5, 1.0):
+                    rows.append((f"{delay_ms:.2f} ms", rc_key, make_damp_config(
+                        hw_specs, rot_dist_mm, outer_div=6, observer=False, recoil=True,
+                        recoil_delay_ms=delay_ms, clamp_ma=2000.0)))
+                for delay_label, key, d in rows:
+                    r = run_damping_case(lib, stages[key], accel, f_plant, hw_specs, damp=d,
+                                         rot_dist_mm=rot_dist_mm, tap=False)
+                    r.update(accel=accel, smoother=sm_label, pos=pos, delay=delay_label)
+                    results["C"].append(r)
+                    say(f"{accel / 1000:5.0f}k {sm_label:<13} {pos:>7} {delay_label:>8} | {_fmt_move_fit(r)} | "
+                        f"{r['ring_um']:5.1f}um {r['corner_um']:6.1f}um {r['follow_um']:6.1f}um | "
+                        f"{r['peak_inj_ma']:5.0f}mA {r['peak_cmd_ma']:5.0f}mA | {_fmt_state(r)}")
+    return results
+
+
 def run_recommend_advisor(args, hw_specs=None):
     """Compute ready-to-paste printer.cfg values for the user's machine parameters."""
     if hw_specs is None:
@@ -1331,6 +2267,8 @@ def main():
     p.add_argument("--2d", dest="run_2d", action="store_true", help="Run 4-motor 2-axis CoreXY benchmark")
     p.add_argument("--bus", action="store_true", help="Run 48 V 20T vs 24T saturation analysis")
     p.add_argument("--faults", action="store_true", help="Run 5 C-ISR fault-injection checks")
+    p.add_argument("--damping", action="store_true",
+                   help="Run belt ring damping study (ringdown fit, observer injection, recoil cancel)")
     p.add_argument("--recommend", action="store_true", help="Print tuned printer.cfg recommendations")
     p.add_argument("--pulley", type=int, choices=(20, 24), default=20, help="Pulley tooth count (20 or 24)")
     p.add_argument("--motor", type=str, default=DEFAULT_MOTOR_ID,
@@ -1347,11 +2285,12 @@ def main():
     args = p.parse_args()
 
     hw_specs = load_printdb_hardware_specs(motor_id=args.motor)
-    run_all = not (args.run_1d or args.run_2d or args.bus or args.faults or args.recommend)
+    run_all = not (args.run_1d or args.run_2d or args.bus or args.faults or args.recommend
+                   or args.damping)
     rot_mm = float(args.pulley) * hw_specs["belt_pitch_mm"]
     sd, bq, ts = _load_kalico_modules()
 
-    needs_c = run_all or args.run_1d or args.run_2d or args.faults
+    needs_c = run_all or args.run_1d or args.run_2d or args.faults or args.damping
     if needs_c:
         with tempfile.TemporaryDirectory() as tmp:
             lib = _compile_sim_library(pathlib.Path(tmp))
@@ -1368,6 +2307,8 @@ def main():
                 run_fault_injection_suite(lib=lib, verbose=True, hw_specs=hw_specs)
             if run_all or args.recommend:
                 run_recommend_advisor(args, hw_specs=hw_specs)
+            if args.damping:
+                run_suite_damping(lib, sd, bq, ts, rot_mm, hw_specs=hw_specs)
     else:
         if args.bus:
             run_suite_bus_48v(hw_specs=hw_specs)
