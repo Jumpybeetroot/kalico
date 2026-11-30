@@ -2469,6 +2469,34 @@ freq_y:
 #   fraction. The default is 0.03.
 ```
 
+### [belt_ring_test]
+
+Corner-ringing test and belt-stretch calibration by nulling (requires a
+[resonance_tester](#resonance_tester) section for the toolhead
+accelerometer). See the [command reference](G-Codes.md#belt_ring_test).
+
+```
+[belt_ring_test]
+#cruise_time: 0.15
+#   Duration (in seconds) of the constant-speed part of the test move.
+#   The default is 0.15.
+#settle_time: 0.25
+#   Time (in seconds) the accelerometer keeps recording after the test
+#   move has stopped. The default is 0.25.
+#span: 0.06
+#points: 5
+#   BELT_STRETCH_CALIBRATE tries "points" belt frequencies within
+#   +/- "span" (a fraction) of the starting value. The defaults are
+#   0.06 and 5.
+#damping_step: 0.03
+#   Step of the damping ratio tried around the starting value. The
+#   default is 0.03.
+#x_points:
+#y_points:
+#   Bed coordinates of the grid BELT_STRETCH_CALIBRATE MAP=1 measures.
+#   The default is the grid of [belt_frequency_map], if there is one.
+```
+
 ### [belt_frequency_check]
 
 Pre-print belt frequency drift check (requires a

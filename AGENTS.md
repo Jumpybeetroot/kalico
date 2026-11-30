@@ -30,6 +30,9 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 | `klippy/extras/usable_accel.py` | Toolhead-side acceleration recommendation (`SHAPER_CALIBRATE USABLE_ACCEL=1`): rounding and ringing as the toolhead sees them, anchored to `smooth_mzv` at its stock `max_accel` on an unmapped bed; picks the `smooth_flatness` window. |
 | `klippy/extras/belt_frequency_map.py` | `[belt_frequency_map]` / `BELT_FREQUENCY_MAP`: measured belt frequency per axis by bed position (bilinear in `1/f²`), served to the smoother's stretch term, the feedforward table and the calibrator. |
 | `klippy/chelper/kin_shaper.c` | Stock shaper/smoother kinematics plus the map-scaled belt-stretch term (`input_shaper_set_stretch_params`, `input_shaper_set_stretch_map`). |
+| `klippy/extras/ring_analysis.py` | Pure measurement maths: ring fitting, calibration by nulling (`calibrate_stretch`), mode separation across accelerometers (`split_modes`). |
+| `klippy/extras/belt_ring_test.py` | `[belt_ring_test]`: `CORNER_RING_TEST` (ringing after a move, in microns) and `BELT_STRETCH_CALIBRATE` (belt frequency and damping by nulling; `MAP=1` prints a `[belt_frequency_map]`). |
+| `scripts/analyze_belt_modes.py` | Belt mode versus gantry racking from raw sweeps of an accelerometer on each X-beam end (and the toolhead). |
 | `klippy/extras/belt_frequency_check.py` | `[belt_frequency_check]` / `BELT_FREQUENCY_CHECK`: pre-print drift check of the measured belt peak against a stored reference and the active smoother's robust band. |
 | `klippy/extras/extruder_smoother.py` | `EXTURDER_SMOOTHERS` entries and exact physical-nozzle kernels for `smooth_flatness`, `smooth_flatness_zvd`, and `smooth_flatness_ei`. |
 | `config/example-awd-ouroboros.cfg` | Ready-to-adapt dual-Ouroboros AWD CoreXY config template with `AWD_STAGE_*` A/B toggle macros. |
@@ -44,6 +47,8 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 | `test/test_sim_belt_damping.py` | Sanity tests for the simulator's `--damping` suite (gain 0 reproduces the baseline, ring-fit helper, suite completes). |
 | `test/test_usable_accel.py` | Tests for the toolhead-side recommendation: the anchor scores its stock accel, the two limits, the map buying acceleration, the motor limit, stock results unchanged. |
 | `test/test_belt_frequency_map.py` | Tests for the map, the map-scaled stretch term on the real `klippy/chelper` kinematics and smoother code (position matches a smoother tuned to the local frequency; no map or gain 0 changes nothing), the `smoother_window` option, and the feedforward load model following the map. |
+| `test/test_ring_analysis.py` | Ring fitting, nulling calibration (on an ideal two-mass belt driven by the real `smooth_flatness` kernel, with noise and a second mode) and mode separation, on synthetic signals. |
+| `test/test_belt_ring_test.py` | `CORNER_RING_TEST` and `BELT_STRETCH_CALIBRATE` end to end against a stand-in printer with a simulated belt and accelerometer, and the mode-separation script on raw CSV files. |
 | `test/test_belt_stretch_tools.py` | Tests for the calibrator's frequency-spread sweep, feedforward acceleration coverage, and `BELT_FREQUENCY_CHECK`. |
 | `test/test_smooth_flatness.py` | Frequency-domain pole-zero cancellation tests + host-compiled `klippy/chelper/integrate.c` parabola pre-lead verification. |
 | `docs/AWD_ARCHITECTURE_HANDOFF.md` | Full architecture handoff, research findings, caveats, and review checklist. |
@@ -112,6 +117,7 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 - All three must be tuned to the **locked-rotor** belt frequency $f_b$ (not the lower coupled servo+belt ringdown peak).
 - `TypedInputSmootherParams.get_smoother()` in `klippy/extras/input_shaper.py` forwards `damping_ratio_x/y` (and `SET_INPUT_SHAPER DAMPING_RATIO_X/Y=...`) into smoothers.
 - `shaper_defs.INVERSE_MODEL_SMOOTHERS` is the single map from each inverse-model smoother to its toolhead-side kernel; `extruder_smoother.py` and `shaper_calibrate.py` both use it. Keep `SMOOTHER_ROBUST_BAND` keyed identically.
+- **Measurement tools (`ring_analysis.py`, `belt_ring_test.py`, `scripts/analyze_belt_modes.py`; tested on simulated data only):** the nulling calibration fits the residual as linear in `1/f²` (the stretch term), with the smoothing window held constant in time so only that term changes; keep both. It must restore the configured shaper on every exit path, must not apply a result that did not reduce the belt mode's ringing (`improved`), and must switch a `[belt_frequency_map]` off while it measures (`InputShaper.set_stretch_map_enabled`). A second mode is fitted alongside (`find_other_ring`) so it does not pull the null. The test speed makes the stop last an odd number of half belt periods; at other speeds the two deceleration residuals can cancel and hide the ringing. `split_modes` takes each sensor's sign from the rigid low end of the sweep before forming sum and difference.
 - **Whole-chain check (`scripts/sim_awd_corexy.py --chain`; simulator only):** on a belt whose frequency changes ±12.3% along the axis, the calibrator's recommended window and acceleration hold about 75-100% of their predicted gain against `smooth_mzv` at its stock recommendation (Y axis, 2WD and AWD, FOC host table and steppers: about 1.7× with a ±5% map, 1.9-2.6× at ±3%, 2.3-2.7× at ±2%, 1.15-1.3× with no map). Quote the simulated figure, not the calibrator's, as the expectation; ring after a move depends on how the acceleration phases line up with the belt period, so compare worst cases over several corner speeds and bed positions, never single runs.
 - **Toolhead-side recommendation and the map (not hardware-verified):** `usable_accel.py` is an additional report (`USABLE_ACCEL=1`), never a change to the stock fit: keep `smooth_mzv` at its stock `max_accel` on an unmapped bed as the anchor, so it scores exactly 1.0×, and keep both limits (equal toolhead-side rounding and equal ringing in microns). Only a kernel whose stretch term follows the map may be scored against `mapped_spread`; fixed kernels see the whole bed. With `[belt_frequency_map]`, `kin_shaper.c` adds `gain(x, y) ×` (stretch kernel `*` position) to a `smooth_flatness` axis, `gain = (f_ref / f_local)² − 1`: the stretch kernel must not be area-normalised (`init_smoother_raw`), must share the smoother's window and time offset, is cleared whenever the axis' smoother is set, and costs nothing while no map is set. The map and the step generator both interpolate `1/f²`; keep them the same. `smooth_flatness` takes `window_alpha` (`smoother_window_x/y`); the toolhead-side bell must be built with the same window.
 - `shaper_calibrate.py` scores these smoothers' vibrations on the worst case over `freq_spread` (default `DEFAULT_INVERSE_MODEL_FREQ_SPREAD = 0.123` for them, `0` for every other shaper so stock results are unchanged). Never score them at the measured peak alone. Smoothing / `max_accel` are scored on the kernel sent to the motor for **every** shaper: the toolhead-side second moment is the motor-side one minus `2/ω_b²` for conventional and inverse-model kernels alike, so scoring only the inverse-model ones on their toolhead-side kernel favours them by exactly that amount (an ideal-motor check gives a reversal miss of about 44 µm for `smooth_mzv` against about 96 µm for `smooth_flatness_zvd` at 25,000 mm/s² and 100 Hz, worst over 150-450 mm/s corners).
@@ -129,6 +135,7 @@ Run these before committing any change to AWD sync, TMC4671, or smoothers:
 .venv/bin/pytest --noconftest test/test_tmc4671_sync_config.py test/test_smooth_flatness.py test/test_awd_host_boot.py \
     test/test_tmc4671_sync_safety.py test/test_tmc4671_ff_table.py test/test_tmc4671_ff_table_host.py \
     test/test_belt_stretch_tools.py test/test_usable_accel.py test/test_belt_frequency_map.py \
+    test/test_ring_analysis.py test/test_belt_ring_test.py \
     test/test_sim_belt_damping.py test/test_sim_machines.py test/test_sim_stretch.py -v
 
 # 2. Python syntax & whitespace sanity
@@ -136,7 +143,9 @@ Run these before committing any change to AWD sync, TMC4671, or smoothers:
     klippy/extras/tmc4671.py \
     klippy/extras/tmc4671_profiles.py klippy/extras/shaper_defs.py klippy/extras/extruder_smoother.py \
     klippy/extras/shaper_calibrate.py klippy/extras/usable_accel.py klippy/extras/belt_frequency_map.py \
-    klippy/extras/belt_frequency_check.py klippy/extras/input_shaper.py test/test_belt_stretch_tools.py \
+    klippy/extras/belt_frequency_check.py klippy/extras/input_shaper.py klippy/extras/ring_analysis.py \
+    klippy/extras/belt_ring_test.py scripts/analyze_belt_modes.py test/test_ring_analysis.py \
+    test/test_belt_ring_test.py test/test_belt_stretch_tools.py \
     test/test_usable_accel.py test/test_belt_frequency_map.py \
     test/test_sim_belt_damping.py test/test_sim_machines.py test/test_sim_stretch.py \
     scripts/sim_awd_corexy.py test/test_tmc4671_sync_config.py test/test_smooth_flatness.py \

@@ -1875,6 +1875,35 @@ of both axes at the given bed position (default: the current toolhead
 position), the spread of the map, and the residual error it is assumed
 to leave.
 
+### [belt_ring_test]
+
+The following commands are available when a
+[belt_ring_test config section](Config_Reference.md#belt_ring_test)
+is enabled (they also need a `[resonance_tester]` section).
+
+#### CORNER_RING_TEST
+`CORNER_RING_TEST AXIS=<x|y> [ACCEL=<accel>[,<accel>...]] [SPEED=<speed>]
+[FREQ=<frequency>]`: Runs an accelerate / cruise / stop move along the
+axis for each acceleration, with the input shaper as currently
+configured, and reports the ringing the toolhead accelerometer records
+after the stop, in microns, with its frequency and damping ratio. The
+toolhead returns to where it started. `ACCEL` defaults to the current
+`max_accel`, `FREQ` (the expected belt frequency) to the configured
+shaper frequency, and `SPEED` to a value at which the stop lasts an odd
+number of half belt periods.
+
+#### BELT_STRETCH_CALIBRATE
+`BELT_STRETCH_CALIBRATE [AXIS=<x|y>] [ACCEL=<accel>] [SPEED=<speed>]
+[FREQ=<frequency>] [SPAN=<fraction>] [POINTS=<n>] [WINDOW=<belt periods>]
+[DAMPING=<0:1>] [APPLY=<0:1>] [MAP=<0:1>]`: Finds the belt frequency and
+damping ratio at which the `smooth_flatness` smoother leaves no ringing
+after the test move, on the requested axis (or both if `AXIS` is unset).
+`SPAN` is the `+/-` fraction of the starting frequency that is tried in
+`POINTS` steps. The configured shaper is restored afterwards unless
+`APPLY=1`, which keeps the result until restart. `MAP=1` repeats the
+calibration on a grid of bed positions and prints a
+`[belt_frequency_map]` section to paste into the config.
+
 ### [belt_frequency_check]
 
 The following command is available when a

@@ -546,6 +546,42 @@ smoother_window_y: 0.60
 
 Not hardware-verified. The step generator code was compiled and tested as a small library built from the `klippy/chelper` sources; the full helper library does not build on the development machine, so it has not run inside a live Klipper.
 
+### Measuring on the machine: modes, ringing, and calibration by nulling
+
+Three tools turn the open questions about a machine into measurements. None of them needs new firmware. They were tested against a simulated belt and accelerometer, not on hardware.
+
+**1. Is the Y resonance one mode or two? (`scripts/analyze_belt_modes.py`)** Mount an accelerometer on each end of the X beam, keep the one on the toolhead, and record one sweep with all of them:
+
+```
+TEST_RESONANCES AXIS=Y OUTPUT=raw_data CHIPS=beam_left,beam_right,toolhead NAME=modes
+python3 scripts/analyze_belt_modes.py /tmp/raw_data_y_beam_left_modes.csv \
+    /tmp/raw_data_y_beam_right_modes.csv --toolhead /tmp/raw_data_y_toolhead_modes.csv
+```
+
+What the two beam ends share is the gantry translating on the belts (the belt mode); where they differ is the gantry racking; what the toolhead does beyond the beam under it is the toolhead on its carriage (`--toolhead-fraction` says where along the beam it sat). The script lists the peaks of each and gives a verdict. A sensor mounted the other way round is detected from the low end of the sweep, where the gantry is rigid, and flipped. One stretch term cancels one mode, so racking that is both strong (over 15% of the belt mode) and close (within 35%) is the case to know about before relying on compensation for that axis.
+
+**2. How much does a move ring? (`CORNER_RING_TEST`)** With a `[belt_ring_test]` section (and `[resonance_tester]` for the accelerometer):
+
+```
+CORNER_RING_TEST AXIS=Y ACCEL=20000,40000,60000
+```
+
+runs an accelerate / cruise / stop move per acceleration with the input shaper as configured, and reports the ringing left after the stop in microns, with its frequency and damping. Run it with `smooth_mzv` and with `smooth_flatness` to see on the machine what acceleration is usable. The test speed is chosen so the stop lasts an odd number of half belt periods, where the ringing from the start and the end of the deceleration add instead of cancelling (`SPEED=` overrides).
+
+**3. Calibrate the stretch term by nulling (`BELT_STRETCH_CALIBRATE`).** The ringing a stretch-compensating smoother leaves is proportional to the error of its stretch term and flips sign through zero. A few moves at different settings therefore locate the right one far more sharply than a resonance peak does:
+
+```
+BELT_STRETCH_CALIBRATE AXIS=Y ACCEL=20000 [FREQ=98] [SPAN=0.06] [APPLY=1]
+BELT_STRETCH_CALIBRATE MAP=1 ACCEL=20000
+```
+
+- It sets the axis to `smooth_flatness`, runs the test move at five belt frequencies around the start value (window held constant in time, so only the stretch term changes), fits the null in `1/f²`, then does the same for the damping ratio, and makes one more move at the result to confirm what is left. The configured shaper is restored afterwards unless `APPLY=1`; a result that did not reduce the ringing is never applied.
+- On the simulated belt it finds the frequency to about 0.5% and the damping ratio to about ±0.01 from a start 3-5% off, and a second run from its own result lands within about 0.3%.
+- A second mode in the record is fitted alongside so it does not pull the null, and is reported: `Another mode keeps ringing: ... um at ... Hz`.
+- `MAP=1` repeats the calibration on a grid of bed positions (`x_points` / `y_points` of `[belt_ring_test]`, or those of an existing `[belt_frequency_map]`) and prints a ready-to-paste `[belt_frequency_map]`. A map present during calibration is switched off for the measurement and back on after.
+
+Suggested order on a machine: the mode check first (it says whether Y is worth compensating as it is), then `BELT_STRETCH_CALIBRATE MAP=1` cold, again hot and again after retensioning (how much the map moves is its `residual_spread`), then `CORNER_RING_TEST` across accelerations with each shaper.
+
 ### Feedforward acceleration coverage
 
 Torque feedforward is clamped (`ff_max_torque_ma`), so it only covers accelerations up to `clamp / ff_accel_ma_per_m_s2`, divided by two factors: the input smoother's motor acceleration overhead, and `√2` on CoreXY, where a diagonal move puts the whole acceleration on one motor pair. `SYNC_START` and `SYNC_TUNE` warn when `max_accel` is above that figure, and `DUMP_SYNC` prints it as `Feedforward accel coverage`. Above it the feedforward is clipped and the servo following error returns. It is a warning only; `max_accel` is not changed for you.
