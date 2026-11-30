@@ -413,7 +413,7 @@ Entries are sent on their own command queue, paced so at most about 20 are queue
 
 **What the MCU does** (`src/tmc4671_sync.c`).
 
-- `tmc4671_sync_queue_ff oid clock vel torque` queues one entry: the planned `0x67` and `0x65` values at MCU clock `clock`. The queue holds 31 entries. An entry that is not after the newest queued one, or that finds the queue full, is dropped and counted; it never stops the print.
+- `tmc4671_sync_queue_ff oid motor clock vel torque` queues one entry: the planned `0x67` and `0x65` values at MCU clock `clock`. `motor` is 0 for a pair (or the first motor in `feedforward` mode) and 1 for the second motor in `feedforward` mode. Each table holds 31 entries. An entry that is not after the newest queued one, or that finds the queue full, is dropped and counted; it never stops the print.
 - `tmc4671_sync_config_ff_table oid enable max_gap_ticks polarity guard_ticks min_delta` selects the source (0 = in-ISR differences, the default), empties the queue and resets the polarity logic.
 - Each sync tick in `position_equalizer` mode interpolates linearly between the two entries around the **middle of the tick** (the offset is held for a tick, so mid-tick is the value with no average delay) and writes both motors only when the value changed. The result does not depend on the phase between the entry clocks and the tick, and entries may be up to `max_gap_ticks` (default 16, at most 64) ticks apart.
 - **Polarity and the sign guard.** Table values are signed along the planned direction; the drive counts in its own direction. With `ff_table_polarity: auto` the ISR compares the sign of the table speed with the sign of the target delta it measures each tick, plays nothing until four moving ticks agree, then keeps that mapping. Whatever the setting, eight consecutive moving ticks that disagree trip a guard: the offsets are zeroed and the table is ignored until the next `SYNC_START`. `DUMP_SYNC` shows `polarity=` and `GUARD TRIPPED`. `auto` costs the feedforward for the first few ticks of the first move after `SYNC_START`; set `same` or `opposite` (as `DUMP_SYNC` reported) to avoid that.
@@ -427,8 +427,25 @@ Entries are sent on their own command queue, paced so at most about 20 are queue
 
 - CoreXY and Cartesian only; `SYNC_START` refuses anything else before it changes any state. The Leader must be a `stepper_x*` or `stepper_y*` driver.
 - Without a `[belt_frequency_map]` the load models use one belt frequency per axis, although it changes across the bed (about ±12% corner to centre on an AWD CoreXY). With a map they follow it.
-- `[tmc4671_sync]` still needs a Leader/Follower pair, so a 2WD machine cannot use it yet.
+- A 2WD machine uses `sync_mode: feedforward` (below); a single motor on a board of its own is not supported.
 - About 1000 entries per second per board are sent from Python. That host load, the USB message rate and the alignment of entry clocks with the step stream are unmeasured. `ff_table_entry_ticks: 2` halves the rate.
+
+**2WD: two independent motors (`sync_mode: feedforward`).** On a 2WD CoreXY one board drives the A and the B motor, each under its own STEP/DIR position loop. There is nothing to mirror or equalize, but the feedforward table still needs the sync tick. `sync_mode: feedforward` runs only that:
+
+```
+[tmc4671_sync xy]
+leader: stepper_x                    # the x+y belt motor
+follower: stepper_y                  # the x-y belt motor; "leader" and "follower" are just motor 0 and 1
+sync_mode: feedforward
+ff_source: host_table                # required in this mode
+ff_velocity_gain: 1.0
+# ff_table_* options as above; calc_table_gains(..., motors_per_belt=1)
+```
+
+- Each motor has its own table, its own learned polarity and sign guard, its own mode gate (`valid_mode_ticks`, target read first and mode second as in the other modes) and its own decimated following-error E-stop (same ±16384-count limit).
+- The MCU writes nothing to either drive except its two offsets. The host never changes the second motor's mode, targets or integrators, and `follower_stepper` is refused: both motors keep their own step generation.
+- `SYNC_START` refuses two drivers on the same belt (that is a pair: use `position_equalizer`), and keeps the chip-identity check and the burst-current refusal. `DUMP_SYNC` prints one `Feedforward table` line per motor.
+- In the simulator the 2WD "host table" row runs through this mode's real ISR.
 
 **First run on hardware, in this order:** (1) build and flash, and check `DUMP_SYNC` ISR duration with `ff_source: internal`; (2) `ff_source: host_table` with `ff_velocity_gain: 0` and all three torque gains 0: the table plays zeros, check `applied` counts up during moves and `underruns` / `rejected` stay 0; (3) `ff_velocity_gain: 1.0` at low speed and low acceleration: check `polarity=` settles and the guard does not trip, and compare motor following error with the built-in feedforward; (4) add the torque gains.
 
