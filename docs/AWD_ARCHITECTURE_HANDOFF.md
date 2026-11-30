@@ -10,7 +10,7 @@
 
 ## 1. Hardware Baseline
 
-- **Controllers:** 2× Isik's Tech Ouroboros (each = 1× STM32H723 + 2× TMC4671 on isolated 8 MHz `spi2`, 48 V supply, onboard brake resistors).
+- **Controllers:** 2× Isik's Tech Ouroboros (each = 1× STM32H723 + 2× TMC4671 on isolated `spi2` at 4.0625 MHz (`spi_speed: 8000000` rounds down to 130 MHz / 32), 48 V supply, onboard brake resistors).
   - Board #1: CoreXY Loop A (`A1` Leader + `A2` Follower)
   - Board #2: CoreXY Loop B (`B1` Leader + `B2` Follower)
 - **Motors:** 4× Isik's Tech NEMA 17 50-pole-pair hybrid steppers with 1000 PPR (4000 CPR) ABN encoders (`0.55 N·m` @ 2.5 A rated, `3.5 A` FOC burst, `1.2 Ω`, `1.6 mH`, `82 g·cm²` rotor inertia, `1.272 mA/LSB` current scale).
@@ -28,7 +28,7 @@
   └─ Extruder E  ──► [Planned fix: smooth onto pure W0_sextic, not W_flat]
           │
           ▼  (STEP/DIR to Leader only; Follower trapq unlinked via kalico_follower_stepper)
-[MCU: STM32H723 — TIM6_DAC_IRQHandler @ 1–2 kHz, 8 MHz spi2 w/ 500 ns split-read pause]
+[MCU: STM32H723 — TIM6_DAC_IRQHandler @ 1–2 kHz, 4.0625 MHz spi2 w/ 500 ns split-read pause]
   ├─ Read Leader:   0x68 (PID_POSITION_TARGET), 0x64 (PID_TORQUE_FLUX_TARGET), 0x63 (MODE_MOTION, read 2nd)
   ├─ Read Follower: 0x64 (PID_TORQUE_FLUX_TARGET)
   ├─ Gate:          if valid_mode_ticks >= 2 (two consecutive MODE_MOTION == 3 ticks):
@@ -121,7 +121,7 @@
 ## 5. Reviewer Checklist (What to Scrutinize)
 
 1. **`src/tmc4671_sync.c`:**
-   - Verify ISR timing budget at 8 MHz `spi2` (`position_equalizer` does 5 SPI transfers/tick + 2 decimated `0x6B` reads; confirm headroom at 1–2 kHz).
+   - Verify ISR timing budget at the real 4.0625 MHz `spi2` (`position_equalizer` does 5 SPI transfers/tick + 2 decimated `0x6B` reads, computed 51–72 µs of bus time per fire, 111 µs with both feedforward terms; `README_AWD.md` per-fire table). Confirm headroom at 1–2 kHz with `DUMP_SYNC` `ISR duration`.
    - Audit `TIM6_DAC_IRQHandler` state transitions (`paused`, `kalico_spi_active`, `valid_mode_ticks`, `pos_offset` wraparound, dual-motor E-stop).
    - Check `command_tmc4671_sync_start` / `stop` atomicity with `TIM6` enable/disable.
 2. **`klippy/extras/tmc4671_sync.py`:**

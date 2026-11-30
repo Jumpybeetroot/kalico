@@ -31,9 +31,9 @@ A printable, gate-by-gate checklist for bringing up a dual-Ouroboros AWD CoreXY 
 
 ---
 
-## Gate 2 — 8 MHz SPI Bus Integrity Check
+## Gate 2 — SPI Bus Integrity Check (4.0625 MHz)
 
-Run both integrity tests (verifies the mandatory 500 ns split-read pause at 8 MHz):
+Run both integrity tests (verifies the mandatory 500 ns split-read pause at the real bus rate: `spi_speed: 8000000` gives 4.0625 MHz on the Ouroboros, and reads above 2 MHz need the pause). If a scope is at hand, confirm about 4.06 MHz on SCK (PB13) during the test:
 ```gcode
 SPI_TEST_AWD_A_LOOP COUNT=5000
 SPI_TEST_AWD_B_LOOP COUNT=5000
@@ -56,7 +56,7 @@ Run these stages one by one, checking `AWD_DUMP_STATS` after each stage:
    AWD_STAGE_1_MIRROR
    AWD_DUMP_STATS
    ```
-   - [ ] Confirm **zero jump** on `SYNC_START` (latched `pos_offset`), `Overruns: 0`, `ISR duration: max <= 65 us / budget=1000.0us`.
+   - [ ] Confirm **zero jump** on `SYNC_START` (latched `pos_offset`), `Overruns: 0`, `ISR duration: max` no more than half of `budget=1000.0us` and close to the computed 72 µs worst `position_equalizer` fire (bus time at 4.0625 MHz, a lower bound; see the `README_AWD.md` per-fire table). Record the measured value.
    - [ ] Note baseline steady-state `Torque Target diff` (fighting current before equalization).
 3. **Stage 2 — Hardened 2 Hz Torque Equalizer + Runout LPF + Vel/Accel Freeze + ZOH Lead:**
    ```gcode
@@ -67,7 +67,7 @@ Run these stages one by one, checking `AWD_DUMP_STATS` after each stage:
    - [ ] Run `AWD_STRESS DIST=20 FEED=18000 COUNT=200` → then `AWD_DUMP_STATS`:
      - [ ] `Overruns: 0`
      - [ ] `Frozen frames > 0` (confirms high-speed/accel runout freeze is active)
-     - [ ] `ISR duration max <= 80 us`
+     - [ ] `ISR duration max` no more than half of `budget` and close to the Stage 1 value (computed lower bound 72 µs)
      - [ ] Zero false E-stops (both 10 mm Following-Error and 1800 mA / 250 ms Torque-Divergence guards stay quiet).
 
 ---
@@ -106,10 +106,10 @@ Print identical ringing towers at each stage so you can visually verify every ga
    - Typical AWD CoreXY (`±6–13.5%` shift): `AWD_STAGE_4_FLATNESS_ZVD FREQ_X=<fx> FREQ_Y=<fy> ZETA_X=<zx> ZETA_Y=<zy>`
    - Wide shift (`>13.5%`) or secondary Y racking peak: `AWD_STAGE_4_FLATNESS_EI FREQ_X=<fx> FREQ_Y=<fy> ZETA_X=<zx> ZETA_Y=<zy>`
 3. **Stage 5 — Symmetric `0x67` / `0x65` MCU Software Feedforward:**
-   - Start conservative with velocity FF only (`VEL_FF=0.8 ACCEL_FF=0`), verify smooth motion and `DUMP_SYNC` `Feedforward:` telemetry + `ISR duration max <= 100 us`.
-   - Step up to `VEL_FF=1.0 ACCEL_FF=<recommended_from_advisor> FF_LPF_HZ=150 FF_MAX_MA=1500`:
+   - Start conservative with velocity FF only (`VEL_FF=0.8 ACCEL_FF=0`), verify smooth motion and `DUMP_SYNC` `Feedforward:` telemetry + `ISR duration max` no more than half of `budget` (computed lower bound 92 µs with velocity FF, 111 µs with both terms).
+   - Step up to `VEL_FF=1.0 ACCEL_FF=<recommended_from_advisor> FF_LPF_HZ=150 FF_MAX_MA=1000` (with `run_current: 2.5`, 1000 mA is all the torque-FF room left under the 3.5 A burst rating; a larger value is trimmed, and with no room left the command is refused):
      ```gcode
-     AWD_STAGE_5_FEEDFORWARD VEL_FF=1.0 ACCEL_FF=13.0 FF_LPF_HZ=150 FF_MAX_MA=1500
+     AWD_STAGE_5_FEEDFORWARD VEL_FF=1.0 ACCEL_FF=13.0 FF_LPF_HZ=150 FF_MAX_MA=1000
      ```
    - [ ] Compare 20 mm circle roundness and 90° corner sharpness against Stage 0 baseline!
 
@@ -124,5 +124,5 @@ Print identical ringing towers at each stage so you can visually verify every ga
 | `Equalizer Trim` pegged at `±max_trim` (`±0.30 mm`) | Reversed motor/encoder polarity, large mechanical bind, or skipped tooth | Run `AWD_STAGE_0_BASELINE`, check belt & encoder alignment (Gate 1). |
 | `AWD Following Error E-Stop Triggered` | Encoder fault, loose coupler, stalled motor, or wrong `rotation_distance` | Check encoder wiring, coupler grub screws, and `rotation_distance` parity. |
 | `AWD Torque Divergence E-Stop Triggered` | Pulley slip, partial belt strip, broken phase wire, or threshold too tight | Inspect pulleys/phase wires; if tripping briefly on extreme 50k+ corners, raise `DIV_MA` (e.g. `2200`) or `DIV_MS` (`350`). |
-| `ISR duration max` approaching `budget` | `sync_rate` set too high for SPI2 transfers | Keep `sync_rate: 1000`, `trajectory_rate: 500` (`budget = 1000 us`, `ISR <= 100 us`). |
+| `ISR duration max` approaching `budget` | `sync_rate` set too high for SPI2 transfers at 4.0625 MHz | Keep `sync_rate: 1000`, `trajectory_rate: 500` (`budget = 1000 us`; computed worst fire 72–111 µs, see the `README_AWD.md` per-fire table). |
 | Corner ringing worse in corners than center | Using degree-6 `smooth_flatness` across >8% bed shift | Switch to `AWD_STAGE_4_FLATNESS_ZVD` (or `AWD_STAGE_4_FLATNESS_EI`). |

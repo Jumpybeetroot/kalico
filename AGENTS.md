@@ -7,7 +7,7 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 ## 1. System Overview & Target Hardware
 
 - **Goal:** Deterministic, zero-fighting closed-loop All-Wheel Drive (AWD) CoreXY motion control using hardware-level STM32H723 + TMC4671 synchronization and differential-flatness trajectory smoothing.
-- **Controllers:** 2× Isik's Tech Ouroboros boards (each = 1× STM32H723 + 2× TMC4671 on an isolated 8 MHz `spi2` bus, 48 V supply, onboard brake resistors). Board #1 drives CoreXY Loop A (`A1` + `A2`); Board #2 drives Loop B (`B1` + `B2`).
+- **Controllers:** 2× Isik's Tech Ouroboros boards (each = 1× STM32H723 + 2× TMC4671 on an isolated `spi2` bus, 48 V supply, onboard brake resistors). Board #1 drives CoreXY Loop A (`A1` + `A2`); Board #2 drives Loop B (`B1` + `B2`). `spi_speed: 8000000` gives a real **4.0625 MHz** bus (130 MHz / 32; the H7 SPI divider is a power of two), so the ISR budget and `sync_rate` ceilings in `README_AWD.md` are computed at 4.0625 MHz. The shared H7 clock code is deliberately unchanged (`docs/AWD_REVIEW_FINDINGS.md` finding 10).
 - **Motors:** 4× NEMA 17 50-pole-pair hybrid steppers with 1000 PPR (4000 CPR) ABN optical encoders (`0.55 N·m` @ 2.5 A rated, `3.5 A` FOC burst, `1.2 Ω`, `1.6 mH`, `82 g·cm²` rotor inertia).
 - **Mechanics:** 300×300 mm Monolith-style AWD CoreXY, 9–10 mm Gates 2GT EPDM (fiberglass) belts, 20T or 24T pulleys (24T extends the 48 V / 3.5 A cross-coupling voltage ceiling from about 775 to about 930 mm/s; `scripts/sim_awd_corexy.py --bus`).
 
@@ -39,7 +39,7 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 ## 3. Non-Negotiable Hardware & Firmware Invariants
 
 ### A. TMC4671 High-Speed SPI Read Timing (500 ns Rule)
-- TMC4671-LA supports 8 MHz SPI writes unconditionally, but **8 MHz SPI reads strictly require a ≥500 ns pause immediately after the 8-bit address byte** (otherwise reads are limited to 2 MHz and suffer MSB corruption).
+- TMC4671-LA supports SPI writes up to 8 MHz unconditionally, but **SPI reads above 2 MHz (up to 8 MHz) strictly require a ≥500 ns pause immediately after the 8-bit address byte** (otherwise reads are limited to 2 MHz and suffer MSB corruption; Datasheet 19-101065 Rev 1, pp. 17–18). The Ouroboros bus runs at 4.0625 MHz, so the pause is required there.
 - All ISR reads MUST go through `spidev_transfer_tmc4671_read()` in `src/spicmds.c`. Never remove or shorten the 500 ns `timer_read_time()` delay.
 
 ### B. Pipelined Sub-Register Serialization (`pause` / `resume`)
@@ -81,7 +81,7 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
   - Never live-schedule `BIQUAD_T` mid-move; call `toolhead.wait_moves()` before modifying biquad registers.
   - Validate post-quantization integers before any SPI write (S32 bounds, integer Jury stability, `r_max <= 0.999`, DC error `<= 0.1%`, and `|1/A|_inf <= 10,000`).
   - Use depth-limited (`-10` to `-15 dB`), moderate-Q (`1.5–2.5`) pre-warped bilinear notches in `BIQUAD_T`—never infinite-depth notches on position-varying CoreXY belts.
-- **Do NOT use TMC4671 Q2.30 hardware feedforward registers** (Datasheet §4.8.3 notes insufficient gain). Use MCU software feedforward via `0x67` (`PID_VELOCITY_OFFSET`) and `0x65` (`PID_TORQUE_FLUX_OFFSET`), implemented symmetrically for Leader+Follower in `src/tmc4671_sync.c` (`tmc4671_sync_config_ff`, default OFF / zero extra SPI, auto-zeroed on `valid_mode_ticks < 2` and `SYNC_STOP`).
+- **Do NOT use TMC4671 Q2.30 hardware feedforward registers** (Datasheet §4.8.3, p. 65: software feedforward through the offset registers is recommended because the hardware path has no amplification). Use MCU software feedforward via `0x67` (`PID_VELOCITY_OFFSET`) and `0x65` (`PID_TORQUE_FLUX_OFFSET`), implemented symmetrically for Leader+Follower in `src/tmc4671_sync.c` (`tmc4671_sync_config_ff`, default OFF / zero extra SPI, auto-zeroed on `valid_mode_ticks < 2` and `SYNC_STOP`).
 
 ### H. `smooth_flatness`, `smooth_flatness_zvd`, & `smooth_flatness_ei` Smoother Rules
 - `smooth_flatness` in `klippy/extras/shaper_defs.py` applies $(1 + \frac{2\zeta}{\omega_b}D + \frac{1}{\omega_b^2}D^2)$ to the sextic bell $w_0(\tau) = \frac{35}{16}(1-4\tau^2)^3$ over $t_{\text{sm}} = 0.70/f_b$.
