@@ -22,6 +22,8 @@ Usage:
     python3 scripts/sim_awd_corexy.py --2d --pulley 24
     python3 scripts/sim_awd_corexy.py --recommend --pulley 24 --freq-x 128 --freq-y 98
     python3 scripts/sim_awd_corexy.py --damping       # Belt ring damping study only
+    python3 scripts/sim_awd_corexy.py --paths         # Fine detail (whole 2D paths) against the
+                                                      # toolhead-side recommendation
 """
 
 import argparse
@@ -3518,7 +3520,15 @@ def _load_calibrator():
     import numpy
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
-    from klippy.extras import shaper_calibrate, shaper_defs, usable_accel
+    try:
+        from klippy.extras import shaper_calibrate, shaper_defs, usable_accel
+    except ImportError:
+        # Something already put klippy/ itself on the path, which makes "klippy"
+        # resolve to klippy/klippy.py instead of the package
+        klippy_dir = str(REPO_ROOT / "klippy")
+        if klippy_dir not in sys.path:
+            sys.path.insert(0, klippy_dir)
+        from extras import shaper_calibrate, shaper_defs, usable_accel
     return numpy, shaper_calibrate, usable_accel, shaper_defs
 
 
@@ -3650,6 +3660,373 @@ def run_suite_chain(lib, sd, bq, ts, machines, bed_spread=0.123,
     return rows
 
 
+# ---------------------------------------------------------------------------
+# Suite 11 (--paths): fine detail against the toolhead-side recommendation
+# ---------------------------------------------------------------------------
+# The calibrator's rule and --chain score a kernel on corners and reversals
+# whose acceleration phases are at least as long as the kernel. Fine detail is
+# a different test: short segments repeat at a rate that rises with
+# acceleration and approaches the belt frequency, where a kernel that
+# tolerates a belt-frequency error has to remove motion. This suite plans whole
+# 2D paths the way the host does (junction deviation, look-ahead, the
+# minimum_cruise_ratio limit on short moves), passes both axes through the
+# kernel and one belt mode with an ideal motor, and compares the toolhead path
+# with the commanded one.
+
+PATH_DT = 40e-6                    # sample time of the planned path, s
+PATH_SCV = 5.0                     # square_corner_velocity, mm/s
+PATH_MIN_CRUISE_RATIO = 0.5        # the host default
+PATH_PAD = 0.06                    # standstill before and after the path, s
+PATH_IDEAL_STEP_MM = 0.02          # spacing of the points the commanded path is checked at
+PATH_TOLERANCE = (1.02, 1.0)       # "no worse than the anchor": factor, plus microns
+PATH_FACTORS = tuple(0.5 + 0.125 * i for i in range(25))   # 0.5x .. 3.5x of the anchor
+PATH_CORNER = "square 20 mm"       # the path that stands for an ordinary corner
+
+
+def path_features():
+    """The test paths, as ordered (name, [(x, y), ...]) pairs in mm."""
+    feats = [(PATH_CORNER, [(0, 0), (20, 0), (20, 20), (0, 20), (0, 0)])]
+    feats.append(("acute corner (45 deg)",
+                  [(-15, 0), (0, 0), (-15 * math.cos(math.pi / 4), 15 * math.sin(math.pi / 4))]))
+    small = []
+    for _ in range(3):
+        small += [(0, 0), (2, 0), (2, 2), (0, 2)]
+    feats.append(("square 2 mm, 3 laps", small + [(0, 0)]))
+    zigzag = [(-10, 0), (0, 0)]
+    for i in range(10):
+        zigzag += [(i + 0.5, 2.0), (i + 1.0, 0.0)]
+    feats.append(("zigzag 1 mm pitch", zigzag + [(20, 0)]))
+    stairs = [(-10, 0), (0, 0)]
+    for i in range(10):
+        stairs += [(0.5 * i, 0.5 * (i + 1)), (0.5 * (i + 1), 0.5 * (i + 1))]
+    feats.append(("staircase 0.5 mm", stairs + [(15, 5)]))
+    feats.append(("notch 1 mm in a wall", [(-15, 0), (0, 0), (0, 1), (1, 1), (1, 0), (16, 0)]))
+    radius, laps = 1.5, 3
+    nseg = max(int(2.0 * math.pi * radius / 0.1), 24)
+    circle = [(radius * math.sin(2.0 * math.pi * i / nseg), -radius * math.cos(2.0 * math.pi * i / nseg))
+              for i in range(nseg * laps + 1)]
+    feats.append(("circle r 1.5 mm, 3 laps", [(-10, -radius)] + circle + [(10, -radius)]))
+    # A fixed pseudo-random walk of 0.3-2 mm segments (a linear congruential generator,
+    # so the path does not depend on the numpy version)
+    state, pos, heading, walk = 12345, [0.0, 0.0], 0.0, [(-10.0, 0.0), (0.0, 0.0)]
+    for _ in range(40):
+        state = (1103515245 * state + 12345) % 2147483648
+        heading += (state / 2147483648.0 - 0.5) * 4.4
+        state = (1103515245 * state + 12345) % 2147483648
+        length = 0.3 + 1.7 * state / 2147483648.0
+        pos = [pos[0] + length * math.cos(heading), pos[1] + length * math.sin(heading)]
+        walk.append((pos[0], pos[1]))
+    feats.append(("random short segments", walk + [(pos[0] + 10.0, pos[1])]))
+    return feats
+
+
+def path_plan_moves(points, accel, speed, scv=PATH_SCV, min_cruise_ratio=PATH_MIN_CRUISE_RATIO):
+    """Trapezoids for a polyline, as klippy/toolhead.py plans them.
+
+    Returns a list of dicts with ``start`` (x, y), ``dir`` (unit vector),
+    ``dist`` and the start / cruise / end speeds of each move.
+    """
+    moves = []
+    for (x0, y0), (x1, y1) in zip(points[:-1], points[1:]):
+        dist = math.hypot(x1 - x0, y1 - y0)
+        if dist > 1e-9:
+            moves.append({"start": (x0, y0), "dir": ((x1 - x0) / dist, (y1 - y0) / dist),
+                          "dist": dist})
+    junction_deviation = scv * scv * (math.sqrt(2.0) - 1.0) / accel
+    accel_to_decel = accel * (1.0 - min_cruise_ratio)
+    max_cruise_v2 = speed * speed
+    for i, mv in enumerate(moves):
+        mv["delta_v2"] = 2.0 * mv["dist"] * accel
+        mv["smooth_delta_v2"] = min(2.0 * mv["dist"] * accel_to_decel, mv["delta_v2"])
+        mv["max_start_v2"] = mv["max_smoothed_v2"] = 0.0
+        if i == 0:
+            continue
+        prev = moves[i - 1]
+        max_start_v2 = min(max_cruise_v2, prev["max_start_v2"] + prev["delta_v2"])
+        cos_theta = -(mv["dir"][0] * prev["dir"][0] + mv["dir"][1] * prev["dir"][1])
+        sin_half = math.sqrt(max(0.5 * (1.0 - cos_theta), 0.0))
+        cos_half = math.sqrt(max(0.5 * (1.0 + cos_theta), 0.0))
+        if 1.0 - sin_half > 0.0 and cos_half > 0.0:
+            r_jd = sin_half / (1.0 - sin_half)
+            quarter_tan = 0.25 * sin_half / cos_half
+            max_start_v2 = min(max_start_v2, r_jd * junction_deviation * accel,
+                               mv["delta_v2"] * quarter_tan, prev["delta_v2"] * quarter_tan)
+        mv["max_start_v2"] = max_start_v2
+        mv["max_smoothed_v2"] = min(max_start_v2,
+                                    prev["max_smoothed_v2"] + prev["smooth_delta_v2"])
+
+    def set_junction(mv, start_v2, cruise_v2, end_v2):
+        mv["start_v"], mv["cruise_v"], mv["end_v"] = (
+            math.sqrt(start_v2), math.sqrt(cruise_v2), math.sqrt(end_v2))
+
+    delayed = []
+    next_end_v2 = next_smoothed_v2 = peak_cruise_v2 = 0.0
+    for mv in reversed(moves):
+        reachable_start_v2 = next_end_v2 + mv["delta_v2"]
+        start_v2 = min(mv["max_start_v2"], reachable_start_v2)
+        reachable_smoothed_v2 = next_smoothed_v2 + mv["smooth_delta_v2"]
+        smoothed_v2 = min(mv["max_smoothed_v2"], reachable_smoothed_v2)
+        if smoothed_v2 < reachable_smoothed_v2:
+            if smoothed_v2 + mv["smooth_delta_v2"] > next_smoothed_v2 or delayed:
+                peak_cruise_v2 = min(max_cruise_v2, (smoothed_v2 + reachable_smoothed_v2) * 0.5)
+                if delayed:
+                    mc_v2 = peak_cruise_v2
+                    for m, ms_v2, me_v2 in reversed(delayed):
+                        mc_v2 = min(mc_v2, ms_v2)
+                        set_junction(m, min(ms_v2, mc_v2), mc_v2, min(me_v2, mc_v2))
+                    del delayed[:]
+            cruise_v2 = min((start_v2 + reachable_start_v2) * 0.5, max_cruise_v2, peak_cruise_v2)
+            set_junction(mv, min(start_v2, cruise_v2), cruise_v2, min(next_end_v2, cruise_v2))
+        else:
+            delayed.append((mv, start_v2, next_end_v2))
+        next_end_v2 = start_v2
+        next_smoothed_v2 = smoothed_v2
+    return moves
+
+
+def path_sample(np, moves, accel, dt=PATH_DT, pad=PATH_PAD):
+    """Commanded (x, y) every ``dt`` for planned moves; returns (xy, move time)."""
+    spans, t0 = [], 0.0
+    for mv in moves:
+        vs, vc, ve = mv["start_v"], mv["cruise_v"], mv["end_v"]
+        accel_t, decel_t = (vc - vs) / accel, (vc - ve) / accel
+        accel_d = (vc * vc - vs * vs) / (2.0 * accel)
+        decel_d = (vc * vc - ve * ve) / (2.0 * accel)
+        cruise_t = max(mv["dist"] - accel_d - decel_d, 0.0) / vc
+        spans.append((t0, accel_t, cruise_t, decel_t, accel_d))
+        t0 += accel_t + cruise_t + decel_t
+    total = t0
+    t = np.arange(-pad, total + pad, dt)
+    xy = np.empty((len(t), 2))
+    xy[:] = moves[0]["start"]
+    last = moves[-1]
+    xy[t >= total] = (last["start"][0] + last["dir"][0] * last["dist"],
+                      last["start"][1] + last["dir"][1] * last["dist"])
+    for mv, (tb, accel_t, cruise_t, decel_t, accel_d) in zip(moves, spans):
+        sel = (t >= tb) & (t < tb + accel_t + cruise_t + decel_t)
+        tt = t[sel] - tb
+        vs, vc = mv["start_v"], mv["cruise_v"]
+        td = tt - accel_t - cruise_t
+        s = np.where(tt < accel_t, vs * tt + 0.5 * accel * tt * tt,
+                     np.where(td < 0.0, accel_d + vc * (tt - accel_t),
+                              accel_d + vc * cruise_t + vc * td - 0.5 * accel * td * td))
+        s = np.clip(s, 0.0, mv["dist"])
+        xy[sel, 0] = mv["start"][0] + mv["dir"][0] * s
+        xy[sel, 1] = mv["start"][1] + mv["dir"][1] * s
+    return xy, total
+
+
+def path_kernel(np, smoother, dt=PATH_DT):
+    """A (coeffs, t_sm) smoother as samples every ``dt``, centred, summing to 1.
+
+    Each sample is the kernel's exact integral over its ``dt`` cell (clipped to
+    the window), so the kernel keeps its length to well under a sample. Returns
+    (samples, dt); the sample count is odd and the middle one is time zero.
+    """
+    coeffs, t_sm = smoother
+    hst = 0.5 * t_sm
+    half = int(math.ceil(hst / dt - 0.5))
+    centres = dt * np.arange(-half, half + 1)
+    lo = np.clip(centres - 0.5 * dt, -hst, hst)
+    hi = np.clip(centres + 0.5 * dt, -hst, hst)
+
+    def antiderivative(u):
+        out = np.zeros(len(u))
+        for k in range(len(coeffs) - 1, -1, -1):
+            out = (out + coeffs[k] / (k + 1.0)) * u
+        return out
+
+    w = antiderivative(hi) - antiderivative(lo)
+    return w / np.sum(w), dt
+
+
+def path_belt_response(np, freq, zeta, dt=PATH_DT):
+    """Discrete response of the belt mode w^2 / (s^2 + 2 zeta w s + w^2).
+
+    Exact for a piecewise-linear input sampled every ``dt`` (second difference
+    of the ramp response), so it adds no half-sample delay.
+    """
+    w = 2.0 * math.pi * freq
+    a, b = zeta * w, w * math.sqrt(1.0 - zeta * zeta)
+    n = int(min(16.0 / a, 0.6) / dt) + 2
+    t = dt * np.arange(-1, n + 1)
+    tp = np.maximum(t, 0.0)
+    ramp = tp - 2.0 * zeta / w + np.exp(-a * tp) / (w * w) * (
+        2.0 * a * np.cos(b * tp) - (b - a * a / b) * np.sin(b * tp))
+    ramp[t <= 0.0] = 0.0
+    return (ramp[2:] - 2.0 * ramp[1:-1] + ramp[:-2]) / dt
+
+
+def _path_convolve(np, signal, response):
+    n = len(signal) + len(response) - 1
+    size = 1 << (n - 1).bit_length()
+    return np.fft.irfft(np.fft.rfft(signal, size) * np.fft.rfft(response, size), size)[:n]
+
+
+def path_toolhead(np, xy, kernel, belt):
+    """Toolhead (x, y) for commanded samples: kernel, then the belt mode, per axis."""
+    half = (len(kernel) - 1) // 2
+    out = np.empty_like(xy)
+    for axis in range(2):
+        x0 = xy[0, axis]
+        # Hold the end value past the last sample so the kernel sees a standstill
+        sig = np.concatenate([xy[:, axis] - x0, np.full(len(kernel), xy[-1, axis] - x0)])
+        motor = np.convolve(sig, kernel)[half:half + len(xy)]
+        out[:, axis] = _path_convolve(np, motor, belt)[:len(xy)] + x0
+    return out
+
+
+def path_distance(np, toolhead, points, step=PATH_IDEAL_STEP_MM):
+    """(stray, missed) in mm between a toolhead path and the commanded polyline.
+
+    ``stray`` is the farthest the toolhead gets from the path, ``missed`` the
+    farthest any point of the path is from where the toolhead went: a feature
+    that is smoothed away shows up in the second, not the first.
+    """
+    # Drop standstill samples: they add nothing and cost time
+    keep = np.ones(len(toolhead), dtype=bool)
+    keep[1:] = np.hypot(*(toolhead[1:] - toolhead[:-1]).T) > 1e-5
+    th = toolhead[keep]
+    pts = np.asarray(points, dtype=float)
+    best = np.full(len(th), np.inf)
+    ideal = []
+    for p0, p1 in zip(pts[:-1], pts[1:]):
+        seg = p1 - p0
+        length2 = float(seg[0] * seg[0] + seg[1] * seg[1])
+        if length2 <= 0.0:
+            continue
+        frac = np.clip(((th[:, 0] - p0[0]) * seg[0] + (th[:, 1] - p0[1]) * seg[1]) / length2,
+                       0.0, 1.0)
+        d = np.hypot(th[:, 0] - (p0[0] + frac * seg[0]), th[:, 1] - (p0[1] + frac * seg[1]))
+        best = np.minimum(best, d)
+        count = max(int(math.ceil(math.sqrt(length2) / step)), 1)
+        ideal.append(p0 + np.outer(np.linspace(0.0, 1.0, count, endpoint=False), seg))
+    ideal.append(pts[-1:])
+    ideal = np.vstack(ideal)
+    missed = 0.0
+    for i in range(0, len(ideal), 256):
+        chunk = ideal[i:i + 256]
+        d2 = ((chunk[:, 0:1] - th[None, :, 0]) ** 2 + (chunk[:, 1:2] - th[None, :, 1]) ** 2)
+        missed = max(missed, float(np.sqrt(d2.min(axis=1).max())))
+    return float(best.max()), missed
+
+
+def path_error(np, points, smoother, freq, zeta, accel, speed, shifts=(0.0,)):
+    """Worst path error (mm) of a smoother over belt-frequency shifts; see path_distance."""
+    xy, total = path_sample(np, path_plan_moves(points, accel, speed), accel)
+    kernel, _ = path_kernel(np, smoother)
+    worst = 0.0
+    for shift in shifts:
+        belt = path_belt_response(np, freq * (1.0 + shift), zeta)
+        worst = max(worst, max(path_distance(np, path_toolhead(np, xy, kernel, belt), points)))
+    return worst, total
+
+
+def path_holds(np, points, smoother, anchor_error, anchor_accel, freq, zeta, speed, shifts,
+               factors=PATH_FACTORS):
+    """Highest multiple of the anchor's acceleration before the path error first exceeds it."""
+    factor_tol, slack_um = PATH_TOLERANCE
+    held = 0.0
+    for factor in factors:
+        err, _ = path_error(np, points, smoother, freq, zeta, anchor_accel * factor, speed,
+                            shifts)
+        if err > anchor_error * factor_tol + slack_um * 1e-3:
+            break
+        held = factor
+    return held
+
+
+def run_suite_paths(machines, bed_spread=0.123, speed=300.0, max_motor_accel=None,
+                    spreads=CHAIN_SPREADS, axes=("x", "y"), features=None,
+                    factors=PATH_FACTORS, verbose=True):
+    """Fine detail against the toolhead-side recommendation; returns the rows."""
+    np, sc, ua, sdp = _load_calibrator()
+    helper = sc.ShaperCalibrate(printer=None)
+    if max_motor_accel is None:
+        max_motor_accel = ua.DEFAULT_MAX_MOTOR_ACCEL_FACTOR
+    if features is None:
+        features = path_features()
+    rows = []
+    if verbose:
+        print("\n[SUITE 11] FINE DETAIL AGAINST THE TOOLHEAD-SIDE RECOMMENDATION")
+        print("  Whole 2D paths planned like the host plans them (square_corner_velocity"
+              f" {PATH_SCV:.0f} mm/s, look-ahead,")
+        print(f"   minimum_cruise_ratio {PATH_MIN_CRUISE_RATIO:.1f}), {speed:.0f} mm/s. Both axes go"
+              " through the kernel and the belt of the axis")
+        print("   under test: an ideal motor, one belt mode, no drive. The error of a path is the"
+              " larger of how far the")
+        print("   toolhead strays from it and how far any part of it is from where the toolhead"
+              " went.")
+        print("  Anchor: smooth_mzv at its stock max_accel, belt frequency off by up to"
+              f" +/-{bed_spread * 100.0:.1f}% (no map).")
+        print("  Candidate: smooth_flatness at the window SHAPER_CALIBRATE USABLE_ACCEL=1"
+              " recommends, belt frequency off")
+        print("   by the row's map error. 'holds' is the highest multiple of the anchor's"
+              " acceleration, in steps of")
+        print(f"   {factors[1] - factors[0]:.3f}, before the path error first exceeds the anchor's"
+              f" by more than {(PATH_TOLERANCE[0] - 1.0) * 100.0:.0f}% +"
+              f" {PATH_TOLERANCE[1]:.0f} um.")
+        print("  The calibrator's own figure and --chain are tested on corners and reversals"
+              " only. Not hardware-verified.")
+    for mach in machines:
+        if verbose:
+            print(f"\n--- {mach['label']} ---")
+        for axis in axes:
+            lp = machine_loop_params(mach, axis)
+            zeta = mach["axes"][axis]["zeta"]
+            f_ref = lp["f_locked"]
+            ref_smoother = sdp.get_mzv_smoother(f_ref, zeta)
+            a_ref = helper.find_max_accel(ref_smoother, 5.0, helper._get_smoother_smoothing)
+            bed_shifts = (-bed_spread, 0.0, bed_spread) if bed_spread else (0.0,)
+            anchor = {name: path_error(np, pts, ref_smoother, f_ref, zeta, a_ref, speed,
+                                       bed_shifts)[0]
+                      for name, pts in features}
+            if verbose:
+                print(f"\n  {axis.upper()} axis: belt {f_ref:.1f} Hz, anchor smooth_mzv at "
+                      f"{round(a_ref / 500.0) * 500.0:.0f} mm/s^2 (path errors "
+                      f"{min(anchor.values()) * 1e3:.0f}-{max(anchor.values()) * 1e3:.0f} um)")
+                print(f"  {'map good to':<12} | {'window':>6} | {'calibrator':>10} | "
+                      f"{'plain corner':>12} | fine detail (worst path)")
+                print("  " + "-" * 86)
+            for spread in spreads:
+                if spread is not None and spread >= bed_spread:
+                    continue            # a map no better than the bed itself is not a map
+                rec = ua.recommend(
+                    np, sc.estimate_smoother,
+                    lambda f, z, w: sdp.get_flatness_smoother(f, z, window_alpha=w),
+                    f_ref, zeta, ref_smoother, a_ref, bed_spread=bed_spread,
+                    mapped_spread=spread, max_motor_accel_factor=max_motor_accel)
+                name = "no map" if spread is None else "+/-%.0f%%" % (spread * 100.0)
+                best = rec["best"]
+                row = {"machine": mach["label"], "axis": axis, "spread": spread,
+                       "reference_accel": a_ref, "best": best, "anchor": anchor}
+                if best is None:
+                    rows.append(row)
+                    if verbose:
+                        print(f"  {name:<12} | {'-':>6} | {'no gain':>10} |")
+                    continue
+                err = bed_spread if spread is None else spread
+                shifts = (-err, 0.0, err) if err else (0.0,)
+                smoother = sdp.get_flatness_smoother(f_ref, zeta, window_alpha=best["window"])
+                holds = {fname: path_holds(np, pts, smoother, anchor[fname], a_ref, f_ref,
+                                           zeta, speed, shifts, factors)
+                         for fname, pts in features}
+                detail = {k: v for k, v in holds.items() if k != PATH_CORNER}
+                worst_name = min(detail, key=detail.get) if detail else PATH_CORNER
+                row.update({"window": best["window"], "predicted_gain": best["gain"],
+                            "holds": holds, "corner_gain": holds.get(PATH_CORNER),
+                            "detail_gain": holds[worst_name], "detail_path": worst_name})
+                rows.append(row)
+                if verbose:
+                    def fmt(value):
+                        return ("below %.2fx" % factors[0] if value <= 0.0 else
+                                "%s%.2fx" % (">= " if value >= factors[-1] else "", value))
+                    print(f"  {name:<12} | {best['window']:>6.2f} | {best['gain']:>9.2f}x | "
+                          f"{fmt(holds.get(PATH_CORNER, 0.0)):>12} | "
+                          f"{fmt(holds[worst_name])} ({worst_name})")
+    return rows
+
+
 def run_recommend_advisor(args, hw_specs=None):
     """Compute ready-to-paste printer.cfg values for the user's machine parameters."""
     if hw_specs is None:
@@ -3702,6 +4079,9 @@ def main():
     p.add_argument("--chain", action="store_true",
                    help="Run the whole chain (varying belt, mapped smoother and feedforward) against the "
                         "calibrator's toolhead-side recommendation")
+    p.add_argument("--paths", action="store_true",
+                   help="Run whole 2D paths with fine detail (short segments, zigzags, small "
+                        "circles) against the calibrator's toolhead-side recommendation")
     p.add_argument("--ring-limit", type=float, default=STRETCH_RING_LIMIT_UM,
                    help="--stretch / --feedforward: residual ring limit that defines usable accel (um)")
     p.add_argument("--machine", action="append", default=[], metavar="LABEL=SPEC[,key=value,...]",
@@ -3736,12 +4116,13 @@ def main():
     hw_specs = load_printdb_hardware_specs(motor_id=args.motor)
     run_all = not (args.run_1d or args.run_2d or args.bus or args.faults or args.recommend
                    or args.damping or args.machines or args.stretch or args.feedforward
-                   or args.chain)
+                   or args.chain or args.paths)
     rot_mm = float(args.pulley) * hw_specs["belt_pitch_mm"]
     sd, bq, ts = _load_kalico_modules()
 
     needs_c = (run_all or args.run_1d or args.run_2d or args.faults or args.damping
-               or args.machines or args.stretch or args.feedforward or args.chain)
+               or args.machines or args.stretch or args.feedforward or args.chain
+               or args.paths)
     if needs_c:
         with tempfile.TemporaryDirectory() as tmp:
             lib = _compile_sim_library(pathlib.Path(tmp))
@@ -3760,7 +4141,8 @@ def main():
                 run_recommend_advisor(args, hw_specs=hw_specs)
             if args.damping:
                 run_suite_damping(lib, sd, bq, ts, rot_mm, hw_specs=hw_specs)
-            if args.machines or args.stretch or args.feedforward or args.chain:
+            if (args.machines or args.stretch or args.feedforward or args.chain
+                    or args.paths):
                 wanted = ([parse_machine_arg(text) for text in args.machine]
                           or list(DEFAULT_MACHINES))
                 machines = [
@@ -3785,6 +4167,8 @@ def main():
             if args.chain:
                 run_suite_chain(lib, sd, bq, ts, machines, bed_spread=args.freq_spread,
                                 pos_bw_hz=args.pos_bw)
+            if args.paths:
+                run_suite_paths(machines, bed_spread=args.freq_spread, speed=args.speed)
     else:
         if args.bus:
             run_suite_bus_48v(hw_specs=hw_specs)
