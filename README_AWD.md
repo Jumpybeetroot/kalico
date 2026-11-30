@@ -297,6 +297,7 @@ python3 scripts/sim_awd_corexy.py --damping                 # Belt-mode ringdown
 python3 scripts/sim_awd_corexy.py --machines                # Usable accel per machine and drive configuration, machines read from PrintSim specs (not in the default run)
 python3 scripts/sim_awd_corexy.py --stretch                 # Belt-stretch compensation with a shortened smoothing window, swept over belt-frequency error (not in the default run)
 python3 scripts/sim_awd_corexy.py --feedforward             # What the FOC feedforward needs for stretch compensation: tick rate, look-ahead, two-mass model (not in the default run)
+python3 scripts/sim_awd_corexy.py --chain                   # Whole chain on a belt whose frequency changes along the axis, against the toolhead-side recommendation (not in the default run)
 python3 scripts/sim_awd_corexy.py --recommend --pulley 24 --freq-x 128 --freq-y 98
 python3 scripts/analyze_awd_resonances.py --x resonances_x_*.csv --y resonances_y_*.csv
 ```
@@ -495,6 +496,17 @@ A fixed kernel sees the whole bed spread. `smooth_flatness` sees `MAPPED_SPREAD`
 So the map is what buys acceleration: without it the stretch-compensating kernel is no better than `smooth_mzv`, and the double-zero `smooth_flatness_zvd` scores about half the anchor because it rounds more. Apply a recommendation with `smoother_window_x` / `smoother_window_y` (below).
 
 These figures assume one belt mode per axis, a linear belt, and a drive that follows its command (see the feedforward sections). They are not measured on a machine.
+
+**Checked against the whole chain in the simulator (`--chain`).** `scripts/sim_awd_corexy.py --chain` takes the recommended window and acceleration and runs them on a belt whose frequency changes by ±12.3% along the axis, with the mapped smoother, the map-following feedforward (through the firmware's real table code on FOC) and the servo. The map is wrong by the stated error in either direction, and each figure is the worst over four bed positions and three corner speeds. "Holds" is the highest acceleration at which corner error and ring are both within 10% + 3 µm of `smooth_mzv` at its stock recommendation on the same belt.
+
+| Y axis, map good to | Predicted | 2WD stand-in, FOC | 2WD stand-in, steppers | AWD preset, FOC | AWD preset, steppers |
+|---|---|---|---|---|---|
+| no map | 1.03× | 1.15× | over 1.28× | over 1.31× | over 1.31× |
+| ±5% | 1.9-2.0× | 1.69× | 1.69× | 1.97× | 1.73× |
+| ±3% | 2.5× | 2.16× | 1.85× | 2.55× | 2.23× |
+| ±2% | 3.0-3.1× | 2.64× | 2.27× | 2.73× | 2.34× |
+
+So on these two machines the full simulation holds about 75-100% of the predicted gain (a different test machine held only half on its worst axis, limited by a few microns of ring). At the predicted acceleration itself the corner error is typically 15-25% above the anchor's and the ring a few microns more: the prediction is for a drive that follows its command exactly, and the servo and the motor's own compliance add error that grows with acceleration. With an exact map the corner error is the same at every bed position. Read the calibrator's figure as an upper estimate and take about 0.85 of its gain. In absolute terms on Y: the 2WD stand-in goes from 16,000 to about 27,000 (±5%) or 34,500 (±3%), the AWD preset from 28,000 to about 55,000 or 71,000.
 
 ### Belt-frequency map (`[belt_frequency_map]`)
 
