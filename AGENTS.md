@@ -29,6 +29,7 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 | `scripts/sim_awd_corexy.py` | 25 kHz coupled 3-DOF/4-motor 2D AWD CoreXY physics + compiled C (`integrate.c` + `tmc4671_sync.c`) A/B & fault-injection simulator. |
 | `scripts/analyze_awd_resonances.py` | Pure-stdlib `TEST_RESONANCES` CSV auto-analyzer (3×3 grid shift, `-3 dB` damping, racking peak detection, Q3.29 notch validation). |
 | `test/test_tmc4671_sync_config.py` | Unit tests + host-compiled C tests for equalizer/slosh math and STM32H7-stubbed `TIM6_DAC_IRQHandler` (`-Wall -Wextra -Werror`). |
+| `test/test_tmc4671_sync_safety.py` | Host-only tests with fake drivers for the torque-feedforward trim and refusal (finding 13), the `SYNC_START` chip-reset check, and the opt-in STATUS-pin interlock with the real `TMCVirtualPinHelper` mask switching (finding 14). |
 | `test/test_smooth_flatness.py` | Frequency-domain pole-zero cancellation tests + host-compiled `klippy/chelper/integrate.c` parabola pre-lead verification. |
 | `docs/AWD_ARCHITECTURE_HANDOFF.md` | Full architecture handoff, research findings, caveats, and review checklist. |
 | `docs/AWD_UPGRADE_ROADMAP.md` | Hardware-agnostic staged upgrade roadmap (Stages 0–5) and prerequisites for each software feature. |
@@ -99,12 +100,14 @@ Run these before committing any change to AWD sync, TMC4671, or smoothers:
 
 ```bash
 # 1. Host unit + C-compiled ISR & chelper/integrate.c verification tests (via .venv with PrintDB installed)
-.venv/bin/pytest --noconftest test/test_tmc4671_sync_config.py test/test_smooth_flatness.py test/test_awd_host_boot.py -v
+.venv/bin/pytest --noconftest test/test_tmc4671_sync_config.py test/test_smooth_flatness.py test/test_awd_host_boot.py \
+    test/test_tmc4671_sync_safety.py -v
 
 # 2. Python syntax & whitespace sanity
 .venv/bin/python -m py_compile klippy/extras/tmc4671_sync.py klippy/extras/tmc4671.py \
     klippy/extras/tmc4671_profiles.py klippy/extras/shaper_defs.py klippy/extras/extruder_smoother.py \
-    scripts/sim_awd_corexy.py test/test_tmc4671_sync_config.py test/test_smooth_flatness.py
+    scripts/sim_awd_corexy.py test/test_tmc4671_sync_config.py test/test_smooth_flatness.py \
+    test/test_tmc4671_sync_safety.py
 git diff --check
 ```
 
