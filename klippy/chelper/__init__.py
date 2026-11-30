@@ -119,6 +119,8 @@ defs_itersolve = """
     double itersolve_get_commanded_pos(struct stepper_kinematics *sk);
     double itersolve_get_gen_steps_pre_active(struct stepper_kinematics *sk);
     double itersolve_get_gen_steps_post_active(struct stepper_kinematics *sk);
+    int32_t itersolve_sample_positions(struct stepper_kinematics *sk
+        , double start_time, double step_time, int32_t count, double *out);
 """
 
 defs_trapq = """

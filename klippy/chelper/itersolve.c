@@ -290,3 +290,33 @@ itersolve_get_gen_steps_post_active(struct stepper_kinematics *sk)
 {
     return sk->gen_steps_post_active;
 }
+
+// Sample the planned position of a stepper at regular times (host side
+// feedforward generation). Writes up to 'count' positions and returns
+// the number written; it stops early at the first time the move queue
+// does not cover (before the oldest queued move or past the last one).
+// Like step generation, a caller must not ask for times beyond the
+// current step generation time.
+int32_t __visible
+itersolve_sample_positions(struct stepper_kinematics *sk, double start_time
+                           , double step_time, int32_t count, double *out)
+{
+    if (!sk->tq || count <= 0)
+        return 0;
+    struct trapq *tq = sk->tq;
+    struct move *m = list_first_entry(&tq->moves, struct move, node);
+    int32_t i;
+    for (i = 0; i < count; i++) {
+        double t = start_time + i * step_time;
+        while (t >= m->print_time + m->move_t) {
+            if (list_is_last(&m->node, &tq->moves))
+                return i;
+            m = list_next_entry(m, node);
+        }
+        if (list_is_last(&m->node, &tq->moves) || t < m->print_time)
+            // The tail sentinel, or a time before the queued moves
+            return i;
+        out[i] = sk->calc_position_cb(sk, m, t - m->print_time);
+    }
+    return i;
+}
