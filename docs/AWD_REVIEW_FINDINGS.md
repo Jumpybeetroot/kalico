@@ -21,13 +21,18 @@
 | Firmware build for STM32H723 | Not run |
 | Any behaviour on real hardware | Not run |
 | FOCI source, 7 repos (findings 10–15) | Read only; nothing built, flashed or run |
-| TMC4671 datasheet (findings 11, 13, 14, 15) | Read 2026-11-29: Analog Devices `TMC4671 Data Sheet`, IC Version V1.3, document 19-101065 Rev 1 (02/24), 153 pages. Figures 32 and 36 were viewed as images, not only as text. kalico#1's notes also cite a Trinamic "Rev 2.08" (2022-07-26); no copy of that revision was found on the review machine, so every page and figure number in this document is ADI Rev 1. |
+| TMC4671 datasheet (findings 11, 13, 14, 15) | Read 2026-11-29: Analog Devices `TMC4671 Data Sheet`, IC Version V1.3, document 19-101065 Rev 1 (02/24), 153 pages. Figures 32 and 36 were viewed as images, not only as text. kalico#1's notes also cite a Trinamic "Rev 2.08" (2022-07-26); no copy of that revision was found on the review machine, so every page and figure number cited in this document is ADI Rev 1 (Rev 2.08 numbers appear only where kalico#1's history is described). |
 
 `pytest` is not installed in the system Python on the review machine. The tests were run with:
 
 ```bash
 uv run --no-project --with pytest python -m pytest --noconftest test/test_tmc4671_sync_config.py test/test_smooth_flatness.py -q
 ```
+
+**Reconciliation check (2026-11-29).** After merging kalico#1 into `feat/awd-equalizer-and-flatness`, the AWD tests were run both ways:
+- With the project venv, which has PrintDB installed (`AGENTS.md` §4): `test/test_tmc4671_sync_config.py`, `test/test_smooth_flatness.py`, `test/test_awd_host_boot.py` and `test/test_tmc4671_sync_safety.py` all pass.
+- With the `uv` command above (no PrintDB): the same files pass except `test_printdb_hardware_specs_and_physics_constants`, which imports `printdb` and fails without it.
+- The full `test/` suite was not run: klippy's chelper needs `sys/prctl.h`, which macOS does not have. Nothing was built for, flashed to or run on hardware.
 
 ## Summary
 
@@ -316,40 +321,46 @@ Finding 1 means current builds run at twice the configured rate, which halves th
 
 **Owner decision (2026-11-29):** keep the SPI bus at 4.06 MHz for now and correct the docs: the README speed and ISR timing budget, and the `spi_speed` comment in the example config. Don't change the shared H7 clock code. PLL2 stays available as a later speed-up if the ISR budget gets tight.
 
-**Status (2026-11-29): docs corrected, not measured.**
-- `README_AWD.md` now states the 4.0625 MHz bus rate and why, and replaces the old "~28 µs" figure with per-fire bus times computed at 4.0625 MHz. These are lower bounds with driver overhead not included: 30.5 µs for a plain `torque_mirror` fire, 51.2 µs for a `position_equalizer` fire, +20.7 µs for the decimated following-error check, and +39.4 µs with both feedforward terms on.
+**Status (2026-11-29, reconciled): docs corrected, not measured.** Fixed in kalico#1 (`85c046ef`); the merge keeps that version and makes the rest of the docs agree with it.
+- `README_AWD.md` states the 4.0625 MHz bus rate and why, and replaces the old "~28 µs" figure with per-fire bus times computed at 4.0625 MHz. These are lower bounds with driver overhead not included: 30.5 µs for a plain `torque_mirror` fire, 51.2 µs for a `position_equalizer` fire, +20.7 µs for the decimated following-error check, and +39.4 µs with both feedforward terms on.
 - The documented ceiling drops from 10000 Hz to 5000 Hz: at 10 kHz, `position_equalizer` with both feedforward terms needs 111 µs per 100 µs period. The host still accepts `sync_rate` up to 10000; changing that limit would be a code change and was not made.
-- The "≤ 60 µs" stress-test pass criterion is replaced, because `position_equalizer` cannot meet it at 4.0625 MHz.
-- The example config's `spi_speed` comment and header now give the real rate. `spi_speed: 8000000` is kept: anything from 4062500 to 8124999 gives 4.0625 MHz, while 4000000 would drop to 2.03 MHz.
+- The "≤ 60 µs" stress-test pass criterion is replaced, because `position_equalizer` cannot meet it at 4.0625 MHz. The bring-up checklist's 65 / 80 / 100 µs marks were below the computed bus time for the same reason; they now follow the same rule (at most half the budget, close to the computed per-fire figure).
+- The example config's `spi_speed` comment and header give the real rate. `spi_speed: 8000000` is kept: anything from 4062500 to 8124999 gives 4.0625 MHz, while 4000000 would drop to 2.03 MHz.
+- `AGENTS.md` §1 and §3.A, `docs/AWD_ARCHITECTURE_HANDOFF.md` and `docs/AWD_BRINGUP_CHECKLIST.md` now say 4.0625 MHz too. Those are the files where the base line's 48 V speed-ceiling commit (`44628743`, about 775 / 930 mm/s on 20T / 24T at 3.5 A) sits next to the bus rate. The two figures are independent (motor voltage versus SPI time), and both are labelled as computed, not measured.
 - `src/stm32/stm32h7.c` is unchanged.
 - Still to do on hardware: scope SCK (PB13) during `SPI_TEST` to confirm 4.06 MHz, and replace the computed table with `DUMP_SYNC` `ISR duration` readings.
-- `AGENTS.md` §1 still says "isolated 8 MHz `spi2` bus". It was left alone because other uncommitted `AGENTS.md` edits exist in the main checkout.
 
 ---
 
 ## 11. Signal placement of BIQUAD_V / BIQUAD_T
 
-**Resolved against the datasheet (2026-11-29).** Each side had one filter right.
+**Status (2026-11-29, reconciled): resolved against the datasheet; docs corrected once. Nothing tested on hardware.** Our `BIQUAD_T` placement was right, our `BIQUAD_V` placement was wrong. The base line (`56252feb`) and kalico#1 (`97e6d907`) reached the same answer independently; the merge keeps one statement in `AGENTS.md` §3.G and the handoff doc.
 
-| Filter | Datasheet (Figure 36, p. 64) | Our docs | FOCI's comments |
+| Filter | Datasheet (§4.8.1 and Figure 36, pp. 63–64) | Our docs | FOCI's comments |
 |---|---|---|---|
 | `BIQUAD_X` | Position target value | Position target | "feedback" (wrong) |
 | `BIQUAD_F` | Flux target value | — | "feedback" (wrong) |
-| `BIQUAD_T` | Torque target value | Torque target (right) | "Torque-current feedback" (wrong) |
+| `BIQUAD_T` | Torque target value (the velocity-PI output in velocity and position mode; not measured current) | Torque target (right) | "Torque-current feedback" (wrong) |
 | `BIQUAD_V` | **Actual velocity** → "filtered actual velocity value" | Velocity command (**wrong**) | "Velocity feedback" (right) |
 
-Section 4.8.1 text agrees with the figure: the velocity biquad "can be used to smoothen the measured velocity", and the torque-target biquad "can be designed to suppress a resonance or anti-resonance", with the "same statements" applying to the velocity biquad. `BIQUAD_T` and `BIQUAD_V` run at the PWM rate; `BIQUAD_X` follows the position controller's down-sampling.
+Section 4.8.1 text agrees with the figure: the velocity biquad "can be used to smoothen the measured velocity", and the torque-target biquad "can be designed to suppress a resonance or anti-resonance", with the "same statements" applying to the velocity biquad. `BIQUAD_T` and `BIQUAD_V` run at the PWM rate; `BIQUAD_X` follows the position controller's down-sampling. The same section confirms the rules we already had: Q3.29 coefficients, no stability check, and state reset on parameter change.
 
-**What this changes:**
-- The planned depth-limited belt notch in `BIQUAD_T` is in the place the design assumed (velocity controller output, inside the velocity loop). No change there.
-- `AGENTS.md` §3.G's sentence "`BIQUAD_V` filters velocity command, NOT velocity measurement. Only `BIQUAD_T` sits inside the closed velocity feedback loop" is wrong on both counts. `BIQUAD_V` is in the velocity feedback path, so it is also inside the loop.
-- `docs/AWD_ARCHITECTURE_HANDOFF.md:43` draws `Pos P ─► BIQUAD_V (350–400 Hz LPF) ─► [+0x67] ─► Vel P` and line 75 repeats the claim. A 350–400 Hz low-pass in `BIQUAD_V` does not smooth the command; it delays the velocity measurement. A Butterworth low-pass at 375 Hz costs about 27° of phase at a 120 Hz belt resonance (calculated, not measured), taken straight out of the velocity loop's margin.
-- `scripts/sim_awd_corexy.py` has no velocity filter in either path, so it is only valid with `BIQUAD_V` disabled.
-- The upstream driver already treats it as a loop filter: `_apply_motion_pid()` sets the velocity biquad to a low-pass tied to the velocity bandwidth.
+**What changed:**
+- `AGENTS.md` §3.G said "`BIQUAD_V` filters velocity command, NOT velocity measurement. Only `BIQUAD_T` sits inside the closed velocity feedback loop." Both halves were wrong. It now says: `BIQUAD_X` filters the position target, `BIQUAD_F` the flux target, `BIQUAD_T` the torque target and `BIQUAD_V` the measured velocity, so both `BIQUAD_T` (forward path) and `BIQUAD_V` (feedback path) are inside the velocity loop. The belt notch stays in `BIQUAD_T`, which removes the resonance from both the loop gain and the command-to-torque path; a `BIQUAD_V` notch would only remove it from the loop gain. `BIQUAD_V` is never a command smoother: keep it disabled or a mild low-pass well above the velocity bandwidth, and count its lag.
+- `docs/AWD_ARCHITECTURE_HANDOFF.md`: the control-structure diagram drew `BIQUAD_V (350–400 Hz LPF)` between position P and velocity P, and §4.A.2 repeated the claim. The diagram now shows `BIQUAD_V` in the feedback path and the 0x67/0x65 offsets added after the 0x60/0x5E limits, and §4.A.2 carries the same statement as `AGENTS.md`.
+- Phase cost, the same figure in both documents: a 400 Hz Q = 0.707 low-pass costs about 32° at 150 Hz (computed, not measured). The original review computed about 27° at 120 Hz for a 375 Hz Butterworth, which is the same filter shape at a lower frequency. The driver's motion-PID tuning sets the velocity biquad at `bandwidth_filter_ratio × velocity_bandwidth` (default 3 × 450 = 1350 Hz, about 9° at 150 Hz).
+- Citations: every reference now points at ADI 19-101065 Rev 1 (02/24). kalico#1 also cited a Trinamic "Rev 2.08" (2022-07-26) with its own numbering (Figure 35 p. 62, Figure 31 p. 57, §5 pp. 67–69) and reported that Rev 2.08's text calls `BIQUAD_V` the "velocity target value biquad", contradicting its own figure, while ADI Rev 1 corrects the text to "velocity actual value". No Rev 2.08 copy was found on the review machine, so those page numbers and that quote are not used or checked here.
+- `scripts/sim_awd_corexy.py`: its `BIQUAD_T` sits on the velocity-PI output, which matches the datasheet. It does not model `BIQUAD_V` at all, so it is exact only while `BIQUAD_V` is disabled; a real `BIQUAD_V` low-pass adds lag the simulator does not see (follow-up). It now adds the 0x65 offset after the torque limiter (base line `50767230`, see finding 13).
 
-**Datasheet inconsistency to check on the bench:** the section 4.8.1 text says the velocity biquad is a 200 Hz low-pass "by default" at 25 kHz, while the register table (p. 120) lists every `biquad_v_*` coefficient and `biquad_v_enable` with reset value 0. Read `CONFIG_BIQUAD_V_ENABLE` and the coefficients back after a chip reset before relying on either.
+**Datasheet inconsistencies to check on the bench:**
+- The §4.8.1 text (p. 64) says the velocity biquad is a 200 Hz low-pass "by default" at 25 kHz, while the register reset table (p. 120) gives 0 for every `biquad_v_*` coefficient and for `biquad_v_enable`. Read `CONFIG_BIQUAD_V_ENABLE` and the coefficients back after a chip reset before relying on either; the driver writes the filter explicitly.
+- The datasheet does not show where the biquads sit relative to the 0x5E/0x60 limiters (the block diagram shows no biquads).
 
-**Still to do (owner decision):** correct `AGENTS.md` §3.G and the handoff doc, and decide what `BIQUAD_V` should be on this machine (disabled, or a low-pass well above the velocity bandwidth).
+**Still open (owner decision):** what `BIQUAD_V` should be on this machine: disabled, or a low-pass well above the velocity bandwidth.
+
+**Owner decision (2026-11-29):** settle it from the TMC4671 Rev 2.08 datasheet (controller-structure figure and biquad section) before any bench work on the `BIQUAD_T` notch. Update `AGENTS.md` §3.G, the handoff doc and `scripts/sim_awd_corexy.py` only if our placement turns out to be wrong.
+
+The owner named Rev 2.08; it was settled from ADI 19-101065 Rev 1 because no Rev 2.08 copy was available here.
 
 The original write-up of the dispute follows.
 
@@ -366,31 +377,6 @@ The original write-up of the dispute follows.
 **How to confirm:** read the controller-structure figure and the biquad section of the TMC4671 datasheet (Rev 2.08) and note which signal each `CONFIG_BIQUAD_{X,V,T,F}` block sits on.
 
 **Suggested fix:** settle this before any bench work on the `BIQUAD_T` notch. If ours is wrong, update `AGENTS.md` §3.G, the handoff doc and `scripts/sim_awd_corexy.py` together.
-
-**Owner decision (2026-11-29):** settle it from the TMC4671 Rev 2.08 datasheet (controller-structure figure and biquad section) before any bench work on the `BIQUAD_T` notch. Update `AGENTS.md` §3.G, the handoff doc and `scripts/sim_awd_corexy.py` only if our placement turns out to be wrong.
-
-**Status (2026-11-29): settled from the datasheet. Our `BIQUAD_T` placement was right, our `BIQUAD_V` placement was wrong.**
-
-Sources: TMC4671 Datasheet Document Revision V2.08 (2022-July-26), cross-checked against the newer ADI edition (19-101065 Rev 1, 02/24), which renumbers figures but keeps the drawings.
-
-| Block | Signal it filters | Evidence |
-|---|---|---|
-| `CONFIG_BIQUAD_X` | Position target | Rev 2.08 Fig. 35 and text, p. 62 (ADI Rev 1 Fig. 36, p. 64) |
-| `CONFIG_BIQUAD_F` | Flux target | Same figure and text |
-| `CONFIG_BIQUAD_T` | Torque target, i.e. the velocity-PI output in velocity and position mode. Not measured current. | Same figure and text: "can be designed to suppress a resonance or anti-resonance" |
-| `CONFIG_BIQUAD_V` | **Measured (actual) velocity**, not the velocity command | Fig. 35 draws "Actual Velocity → Biquad Velocity → Filtered actual velocity value". Rev 2.08's text on p. 62 says "velocity target value biquad", contradicting its own figure. ADI Rev 1 p. 64 corrects the text to "velocity actual value biquad … can be used to smoothen the measured velocity". |
-
-- §4.8.1 (Rev 2.08 p. 61) also confirms the rules we already had: Q3.29 coefficients, "no built-in plausibility or stability check", state reset on parameter change, and torque and velocity biquads sampled at the PWM period.
-- The register reset table (Rev 2.08 p. 118, ADI Rev 1 p. 120) gives 0 for every `biquad_v_*` field, which contradicts the text's "200 Hz by default". Do not rely on either default; the driver writes the filter explicitly.
-- Neither revision shows where the biquads sit relative to the 0x5E/0x60 limiters. The block diagram (Fig. 6) shows no biquads.
-
-**What was wrong and what changed:**
-- `AGENTS.md` §3.G said "`BIQUAD_V` filters velocity command, NOT velocity measurement. Only `BIQUAD_T` sits inside the closed velocity feedback loop." Both halves were wrong. `BIQUAD_V` is in the velocity-loop feedback path, so it is also inside the loop. Corrected, with the figure references.
-- `docs/AWD_ARCHITECTURE_HANDOFF.md`: the control-structure diagram drew `BIQUAD_V` between position P and velocity P, and §4.A.2 repeated the claim. Both corrected. The diagram now shows `BIQUAD_V` in the feedback path and the 0x67/0x65 offsets added after the 0x60/0x5E limits.
-- The design conclusion stands: the belt notch belongs in `BIQUAD_T`. In the forward path it removes the resonance from both the loop gain and the command-to-torque path; a `BIQUAD_V` notch would only remove it from the loop gain.
-- New consequence: any `BIQUAD_V` low-pass adds phase lag inside the velocity loop. The handoff doc's planned "350–400 Hz LPF" would cost about 32° at 150 Hz (computed for a Q = 0.707 second-order LPF at 400 Hz). The driver's motion-PID tuning sets it at `bandwidth_filter_ratio × velocity_bandwidth` (default 3 × 450 = 1350 Hz, about 9° at 150 Hz).
-- `scripts/sim_awd_corexy.py` is unchanged. Its `BIQUAD_T` sits on the velocity-PI output, which matches the datasheet. It does not model `BIQUAD_V` at all, so it is exact only while `BIQUAD_V` is disabled; a real `BIQUAD_V` LPF adds lag the simulator does not see. Separately, the simulator clips torque *after* adding the 0x65 offset, while the datasheet adds the offset *after* the limit (see finding 13). These are simulator follow-ups, not placement errors.
-- Nothing here was tested on hardware.
 
 ---
 
@@ -416,14 +402,35 @@ If that is right, our `!` inversion means Klipper drives the pin high when it be
 
 ## 13. Torque feedforward clamp ignores the torque limit
 
-**Confirmed against the datasheet (2026-11-29).** Figure 32 (p. 58) draws every PI controller the same way: the target passes through the target input limiter first, and the offset (`X_offset`) is added at the summing node *after* that limiter, together with the subtracted actual value. Section 4.7.5 names the input limiter of the torque/flux controller as `PID_TORQUE_FLUX_LIMITS` (0x5E) and of the velocity controller as `PID_VELOCITY_LIMIT` (0x60). So:
-- `PID_TORQUE_FLUX_OFFSET` (0x65) is **not** limited by `PID_TORQUE_FLUX_LIMITS`. The current the torque controller is asked for can be the limit plus the offset. FOCI's headroom split is the right model.
-- `PID_VELOCITY_OFFSET` (0x67) is likewise added after `PID_VELOCITY_LIMIT`.
-- Only the controller's voltage output is still clipped (`PIDOUT_UQ_UD_LIMITS`).
+**Status (2026-11-29, reconciled): trim, and refuse if trimmed to 0. Host side done and unit-tested; not run on hardware.**
 
-`scripts/sim_awd_corexy.py` clamps `t_filt + torque_offset` to the current limit, i.e. it models the offset as added *before* the limiter. The simulator therefore understates the worst-case current when torque feedforward is on.
+**Datasheet answer (both lines agree): the offset is added after the limiter, as FOCI assumes.**
+- §4.7.5 (p. 57): "The input of the torque and flux controller is limited by register 0x5E PID_TORQUE_FLUX_LIMITS", and the velocity controller's input by 0x60 `PID_VELOCITY_LIMIT`.
+- Figure 32 (p. 58), "PI Controllers for Position, Velocity, and Current": the target passes the target input limiter first, and the offset (`X_offset`) is added afterwards at the error summing node, together with the subtracted actual value. Only the controller's output is clipped again (`PIDOUT_UQ_UD_LIMITS`, 0x5D). The figure also taps `pidin_target_torque` after the limiter and before the offset, so `INTERIM_DATA` `PIDIN_TARGET_TORQUE` will not show the feedforward.
+- So the worst-case torque-current target is `PID_TORQUE_FLUX_LIMITS` + |`PID_TORQUE_OFFSET`|, and `PID_VELOCITY_OFFSET` (0x67) is likewise not limited by `PID_VELOCITY_LIMIT`.
+- §4.8.3 (p. 65) recommends software feedforward through 0x65/0x67, which is what we do.
 
-**Status (2026-11-29):** the owner chose "validate and refuse". `_check_ff_current_headroom()` in `klippy/extras/tmc4671_sync.py` reads the live `PID_TORQUE_FLUX_LIMITS` on both drivers at `SYNC_START`, and on `SYNC_TUNE` while sync is active, and refuses torque feedforward when limit + clamp exceeds the new `ff_current_ceiling_ma` option (default 3500 mA). The example config's clamp dropped from 1500 to 1000 mA, because 2.5 A + 1.5 A was over the 3.5 A burst rating. The simulator now adds the offset after the limiter. Not covered: a `run_current` raised while sync is already running with feedforward on is not re-checked until the next `SYNC_TUNE` or `SYNC_START`.
+**What the code does now (`klippy/extras/tmc4671_sync.py`):**
+- **Trim.** The torque feedforward clamp is `min(ff_max_torque_ma, motor_burst_current_ma − PID_TORQUE_FLUX_LIMITS)` on the worse of Leader and Follower, each in its own `current_scale_ma_lsb` (`calc_ff_torque_headroom_lsb()`). Rounding is floored, so limit + clamp never rounds above the burst rating. The limit is the larger of each driver's `run_current` and `homing_current`, and `SYNC_START` also re-reads the live register.
+- **Refuse if trimmed to 0.** When torque feedforward is requested (`ACCEL_FF` > 0 and `FF_MAX_MA` > 0) and the trim leaves no room (a limit at or above the burst rating, or a limit that cannot be determined), `SYNC_START` refuses before the follower trapq is unlinked or anything is sent, and `SYNC_TUNE` refuses and rolls every tunable back. The error names the driver with no room and says to lower `run_current` or set `ACCEL_FF=0`. A partial trim is applied and reported, not refused. `ACCEL_FF=0` or `FF_MAX_MA=0` is never refused, and velocity feedforward is not affected.
+- **During sync.** The register wrappers catch every `PID_TORQUE_FLUX_LIMITS` write (`set_register`, `set_register_once`, and FieldProxy `_write_raw`, which covers `SET_TMC_CURRENT` and the homing current) and re-apply the trim. On a raise the reduced clamp is sent first; a status query then acts as a barrier, and the host waits 3 sync periods so the ISR has rewritten `0x65` before the new limit goes out. On a drop the clamp is widened only after the write is read back. A raise that leaves no room is not refused: torque feedforward is switched off, the console is told once, and the next `SYNC_TUNE` or `SYNC_START` refuses until `ACCEL_FF=0`. This closes the base line's gap "a `run_current` raised while sync is already running is not re-checked".
+- **One ceiling setting:** `motor_burst_current_ma`, default and maximum 3500 mA (the motors' 3.5 A FOC burst rating). The base line's `ff_current_ceiling_ma` option and its `_check_ff_current_headroom()` refusal (`50767230`) were dropped in the merge, because the trim makes them a second mechanism for the same limit.
+- Feedforward stays off by default. The example config keeps `ff_max_torque_ma: 1000` (from the base line), which is exactly the room `run_current: 2.5` leaves; the bring-up checklist and README examples use `FF_MAX_MA=1000`.
+- `scripts/sim_awd_corexy.py` now clips the torque target to the limit and then adds the 0x65 offset, as the chip does (base line `50767230`). Its default suite output did not change.
+
+**Tests:** `test/test_tmc4671_sync_safety.py` covers the headroom math (a limit equal to, just above and far above the burst rating all give 0), a sweep showing limit + clamp ≤ burst, config-time and `SYNC_START` trims, refusals at `SYNC_START` (with no side effects) and `SYNC_TUNE` (with rollback), the worst driver being named, `FF_MAX_MA=0`, and the ordering of runtime limit raises and drops, including a raise to the burst rating. `test/test_tmc4671_sync_config.py`'s lifecycle test checks the refusal and rollback against the live register.
+
+**Not covered:**
+- The flux axis. The clamp assumes zero flux current. The ISR's `0x65` writes also zero `PID_FLUX_OFFSET`, which overrides any `flux_current` setting while torque feedforward runs; that is a separate, pre-existing issue.
+- The MCU-side 2750 LSB ceiling in `src/tmc4671_sync.c` is unchanged.
+- Bench check still to do: low `PID_TORQUE_FLUX_LIMITS`, held rotor, large `ACCEL_FF`; read `PID_TORQUE_ACTUAL` and confirm it never exceeds limit + applied clamp.
+
+**Owner decisions (2026-11-29), in order:**
+- kalico#1: clamp the feedforward on the host to (motor burst rating − configured torque limit), so the total can't exceed the burst rating however the chip applies the offset.
+- Base line (status of `50767230`): "the owner chose 'validate and refuse'", implemented as a refusal against `ff_current_ceiling_ma`.
+- Reconciliation: **trim, and refuse if trimmed to 0**, with one setting for the burst ceiling, feedforward off by default and the example config's clamp safe for its `run_current`. That is what the code above does.
+
+The original write-up follows.
 
 **Location:** `src/tmc4671_sync.c:181-184`; `klippy/extras/tmc4671_sync.py:199-200`, `:234`, `:337-338`
 
@@ -438,32 +445,6 @@ FOCI's design assumes the chip adds the offset *after* the torque limit. `foci-f
 **How to confirm:** check the datasheet's controller-structure figure. On the bench, set a low `PID_TORQUE_FLUX_LIMITS`, hold the motor, write a large `0x65`, and read the actual torque current.
 
 **Suggested fix (owner decision):** either clamp `ff_max_torque_lsb` to (burst rating − configured torque limit) on the host, or adopt FOCI's split: reserve headroom by lowering the limit while feedforward is armed, and restore it on `SYNC_STOP`.
-
-**Owner decision (2026-11-29):** clamp the feedforward on the host to (motor burst rating − configured torque limit), so the total can't exceed the burst rating however the chip applies the offset.
-
-**Datasheet answer (2026-11-29): the offset is added after the limiter, as FOCI assumes.**
-- Rev 2.08 §4.7.5 (p. 56): "The input of the torque and flux controller is limited by register 0x5E PID_TORQUE_FLUX_LIMITS."
-- Rev 2.08 Fig. 31 (p. 57), "PI Controllers for position, velocity and current": the target value passes the `X_target_input_limit` clip first, and `X_offset` ("target offset") is added afterwards at the error summing node. No further clip is drawn on the sum before the PI; only the PI output is clipped (to `PIDOUT_UQ_UD_LIMITS`, 0x5D).
-- ADI Rev 1 Fig. 32 (p. 58) is the same drawing. It also shows `pidin_target_torque` tapped after the limiter and before the offset, so `INTERIM_DATA` `PIDIN_TARGET_TORQUE` will not show the feedforward.
-- So the worst-case torque-current target is `PID_TORQUE_FLUX_LIMITS` + |`PID_TORQUE_OFFSET`|. The same structure applies to `PID_VELOCITY_OFFSET` (0x67) and `PID_VELOCITY_LIMIT` (0x60).
-- §4.8.3 (Rev 2.08 p. 62) recommends software feedforward through 0x65/0x67, which is what we do.
-
-**Status (2026-11-29): host clamp implemented and unit-tested, not run on hardware.**
-- `klippy/extras/tmc4671_sync.py` now clamps the torque feedforward to `min(ff_max_torque_ma, motor_burst_current_ma − PID_TORQUE_FLUX_LIMITS)`. It uses the worse of leader and follower, each in its own `current_scale_ma_lsb`, through `calc_ff_torque_headroom_lsb()`.
-- `motor_burst_current_ma` is a new option, default and maximum 3500. Rounding is floored, so limit + clamp never rounds above the burst rating.
-- A limit at or above the burst rating, or a limit that cannot be determined, gives 0 headroom. The torque term is then switched off entirely (`accel_gain_q16 = 0`, so no `0xE5` writes), and `SYNC_START`, `SYNC_TUNE` and the log say why.
-- Feedforward stays off by default; the clamp only matters once `ff_accel_ma_per_m_s2` > 0.
-- The limit is taken from each driver's `run_current` and `homing_current` (the larger), and `SYNC_START` also re-reads the live `PID_TORQUE_FLUX_LIMITS` before starting TIM6.
-- While sync is active, the register wrappers catch every `PID_TORQUE_FLUX_LIMITS` write (`set_register`, `set_register_once`, and FieldProxy `_write_raw`, which covers `SET_TMC_CURRENT` and the homing current).
-  - On a raise, the reduced clamp is sent first. A status query then acts as a barrier, and the host waits 3 sync periods so the ISR has rewritten `0x65`, before the new limit goes out.
-  - On a drop, the clamp is widened only after the write is read back.
-- Consequence for the example config: with `run_current: 2.5` the applied clamp is about 1000 mA (786 LSB), not the requested 1500 mA. At `run_current` ≥ 3.5 A, torque feedforward is off. To use more feedforward, lower `run_current`.
-- Tests: `test/test_tmc4671_sync_safety.py` covers the headroom math (including a limit equal to, just above and far above the burst rating, which all give 0), a sweep showing limit + clamp ≤ burst, config-time and `SYNC_START` clamps, `SYNC_TUNE FF_MAX_MA` above the headroom, and the ordering of runtime limit raises and drops.
-- Not covered:
-  - The flux axis. The clamp assumes zero flux current. The ISR's `0x65` writes also zero `PID_FLUX_OFFSET`, which overrides any `flux_current` setting while torque feedforward runs; that is a separate, pre-existing issue.
-  - The simulator still clips torque after adding the offset (see finding 11 status).
-  - The MCU-side 2750 LSB ceiling in `src/tmc4671_sync.c` is unchanged.
-- Bench check still to do: low `PID_TORQUE_FLUX_LIMITS`, held rotor, large `ACCEL_FF`; read `PID_TORQUE_ACTUAL` and confirm it never exceeds limit + applied clamp.
 
 ---
 
@@ -481,30 +462,24 @@ FOCI's design assumes the chip adds the offset *after* the torque limit. `foci-f
 - **STATUS interlock:** `STATUS_MASK` is set to bit 26 (`ADC_I_CLIPPED`) at boot (`ouroboros-fw/src/tmc_control/board.rs:43`). STATUS goes to EXTI2 on PE2 (channel 0) and a TIM15 input capture on PA2 (channel 1), because PA2 and PE2 cannot share EXTI line 2 (`ouroboros-fw/src/board_init.rs:196-232`). The handler stops the step timer and drops both enables within microseconds. A 1 s audit cross-checks the pin against `STATUS_FLAGS`.
 - **Chip-reset sentinel:** before every arm, FOCI reads back `MOTOR_TYPE_N_POLE_PAIRS` (expects `0x00020032`, two-phase with 50 pole pairs) and its PI-representation register, and refuses to arm on a mismatch (`foci-firmware/src/commission_dispatch/lifecycle.rs`). Its boot sequence also checks `CHIPINFO_SI_TYPE = 0x34363731`.
 
-**Status (2026-11-29):** the start-time check below is implemented as `_check_chip_identity()` in `klippy/extras/tmc4671_sync.py`, covered by the host lifecycle test. The runtime items (STATUS-pin interlock, mode-gate auto-stop) are still open, so a reset during active sync is still not detected.
+**Status (2026-11-29, reconciled): (a) one `SYNC_START` reset check, done; (b) STATUS-pin interlock, host side done, opt-in, for owner review. Nothing run on hardware.**
 
-**Suggested fix:**
-- At `SYNC_START`, read `MOTOR_TYPE_N_POLE_PAIRS` (and `CHIPINFO_SI_TYPE`) on both drivers and refuse on mismatch. No owner decision is needed for this part.
-- Owner decision: a runtime STATUS-pin interlock during sync. The pin is already wired as `diag_pin` for homing, so the mask would have to be switched between homing and running, or use bits that homing doesn't need.
-- Consider counting mode-gate closures in the ISR and auto-stopping sync, with a reported reason, if the gate stays closed for N ticks while sync is active.
-
-**Owner decision (2026-11-29):** add both: the `SYNC_START` read-back of `MOTOR_TYPE_N_POLE_PAIRS` and `CHIPINFO_SI_TYPE` (refuse to arm on a mismatch), and a STATUS-pin hardware interlock during sync, with the mask switched between homing and running.
-
-**Status (2026-11-29): (a) done; (b) host side done and stopped for owner review. Nothing run on hardware.**
-
-**(a) Chip-reset check, done and unit-tested.**
-- `cmd_SYNC_START` calls `_verify_driver_identity()` after `wait_moves()` and before any state change: no trapq unlink, no follower arming, no feedforward config.
-- It reads `CHIPINFO_SI_TYPE` and `MOTOR_TYPE_N_POLE_PAIRS` on both drivers. TIM6 is stopped at that point, so the multiplexed CHIPINFO read needs no pause.
-- It refuses with a `command_error` naming the driver and the values when:
-  - `CHIPINFO_SI_TYPE` ≠ `0x34363731`;
-  - `MOTOR_TYPE_N_POLE_PAIRS` ≠ the value the host configured (from the driver's `FieldHelper.registers`). The power-on value `0x00000001` (Rev 2.08 reset table: MOTOR_TYPE 0, N_POLE_PAIRS 1) is called out as a chip reset;
-  - the configured value is unknown;
-  - leader and follower report different values.
+**(a) Chip-reset check, done and unit-tested.** Both lines added one: the base line's `_check_chip_identity()` (`a01dc178`) and kalico#1's `_verify_driver_identity()` (`c4109914`). The merge keeps a single check, kalico#1's function with the base line's extra behaviour ported in:
+- `cmd_SYNC_START` runs it after `wait_moves()` and before any state change: no trapq unlink, no follower arming, no feedforward config. TIM6 is stopped at that point, so the multiplexed CHIPINFO read needs no pause.
+- It reads `CHIPINFO_SI_TYPE` and `MOTOR_TYPE_N_POLE_PAIRS` on both drivers and refuses, with one error naming each driver by role ("Leader 'stepper_x'", "Follower 'stepper_x1'") and the values, when:
+  - `CHIPINFO_SI_TYPE` ≠ `0x34363731` ("4671"): the chip is unpowered, held in reset, or SPI reads are failing;
+  - `MOTOR_TYPE_N_POLE_PAIRS` ≠ the value the host configured (from the driver's `FieldHelper.registers`). The power-on value `0x00000001` (reset table, p. 115: MOTOR_TYPE 0, N_POLE_PAIRS 1) is called out as a chip reset;
+  - the configured value is not known;
+  - Leader and Follower report different values.
+- The undefined top byte of `MOTOR_TYPE_N_POLE_PAIRS` (bits 31:24; the register holds N_POLE_PAIRS in 15:0 and MOTOR_TYPE in 23:16, p. 87) is ignored in every comparison.
 - The error tells the user to `FIRMWARE_RESTART`, because a reset chip has also lost its encoder alignment.
+- `SYNC_START CHIP_CHECK=0` skips the check and says so, for a bench or simulator with no TMC4671 attached; never use it with motors powered.
+- Tests: `test/test_tmc4671_sync_safety.py` (each refusal with no side effects, the top byte, `CHIP_CHECK=0`) and the lifecycle test in `test/test_tmc4671_sync_config.py`.
+- Still open: the check runs only at start, so a reset *during* active sync is still not detected (after a reset `STATUS_MASK` is 0, so the interlock below cannot see it either). The mode-gate auto-stop idea under "Suggested fix" is not implemented.
 
 **(b) STATUS-pin interlock, host side.**
 - New `status_interlock` option, off by default. When on, it needs `diag_pin` in both `[tmc4671]` sections.
-- Running fault mask = bit 26 `ADC_I_CLIPPED` only. Rev 2.08 §5, pp. 67–69: limiter flags (bits 0–18) and `pwm_min`/`pwm_max` (24/25) "usual operation", `ref_sw_*` and `ENC_N` bits are position events, ADC clipping is "a good indicator of wrong or faulty behavior". `aenc_clipped` (27) is left out because the Ouroboros uses an ABN encoder. `not_PLL_locked` (19) is left out because the datasheet does not describe it beyond its name. Our existing 1 s `TMCErrorCheck` already treats `ADC_I_CLIPPED` as its only error bit.
+- Running fault mask = bit 26 `ADC_I_CLIPPED` only. §5 and Table 30, pp. 69–71: limiter flags (bits 0–18) and `pwm_min`/`pwm_max` (24/25) "usual operation", `ref_sw_*` and `ENC_N` bits are position events, ADC clipping is "a good indicator of wrong or faulty behavior". `aenc_clipped` (27) is left out because the Ouroboros uses an ABN encoder. Bit 19 is left out: ADI Rev 1's Table 30 lists it as reserved (kalico#1's Rev 2.08 notes call it `not_PLL_locked`, undescribed). Our existing 1 s `TMCErrorCheck` already treats `ADC_I_CLIPPED` as its only error bit.
 - `klippy/extras/tmc4671.py`: `TMCVirtualPinHelper` is now kept as `driver.virtual_pin_helper`, has `running_status_mask` and `set_running_status_mask()`, and restores the running mask after every homing move instead of writing 0. With the interlock off the running mask is 0, so homing behaves exactly as before.
 - `SYNC_START` arms after TIM6 starts: flags cleared, mask set, flags cleared, on both drivers. `SYNC_STOP`, motor-disable auto-stop and the start rollback restore mask 0.
 - The pin is watched with Klipper's standard `buttons` module on the same pin (`allow_multi_use_pin`), so no MCU firmware change is needed. An asserted edge while armed and not homing calls `printer.invoke_shutdown()`.
@@ -523,12 +498,19 @@ FOCI's design assumes the chip adds the offset *after* the torque limit. `foci-f
 4. False trips: whether `ADC_I_CLIPPED` latches during normal aggressive moves at 3.5 A / 48 V. `TMCErrorCheck` only errors on clipping that persists after a clear; the interlock trips on any latched clip.
 5. Whether 50 ms is the right homing grace window.
 6. What the shutdown actually does to the power stage. The interlock relies on MCU shutdown dropping the enable pins, which depends on finding 12 (enable polarity) being right.
-7. 14a on a real chip after a real reset, i.e. that the register really reads `0x00000001` after a brownout on the Ouroboros.
+7. 14a on a real chip after a real reset, i.e. that the register really reads `0x00000001` (the reset table value, p. 115) after a brownout on the Ouroboros.
 
 **Not implemented, for owner review:** a faster MCU-side reaction.
 - Option 1, about one sync period (1 ms at 1 kHz): read both STATUS GPIOs in `TIM6_DAC_IRQHandler` each tick and call `try_shutdown()` while an "armed" flag is set. The host would clear the flag around homing through a new `tmc4671_sync_config_status` command.
 - Option 2, microseconds: EXTI on PE2 plus TIM15 input capture on PA2, as FOCI does.
 - Both change `src/tmc4671_sync.c` and the MCU protocol. The logic could be tested in the host-compiled ISR harness, but pin behaviour and timing could not, so per the brief this stops at the host side.
+
+**Owner decision (2026-11-29):** add both: the `SYNC_START` read-back of `MOTOR_TYPE_N_POLE_PAIRS` and `CHIPINFO_SI_TYPE` (refuse to arm on a mismatch), and a STATUS-pin hardware interlock during sync, with the mask switched between homing and running.
+
+**Original suggested fix:**
+- At `SYNC_START`, read `MOTOR_TYPE_N_POLE_PAIRS` (and `CHIPINFO_SI_TYPE`) on both drivers and refuse on mismatch. No owner decision is needed for this part.
+- Owner decision: a runtime STATUS-pin interlock during sync. The pin is already wired as `diag_pin` for homing, so the mask would have to be switched between homing and running, or use bits that homing doesn't need.
+- Consider counting mode-gate closures in the ISR and auto-stopping sync, with a reported reason, if the gate stays closed for N ticks while sync is active.
 
 ---
 
@@ -606,12 +588,12 @@ FOCI's design assumes the chip adds the offset *after* the torque limit. `foci-f
 6. Ask the owner about findings 5, 6, 7 and 8 before touching them.
 7. Documentation corrections last, once the numbers above are settled.
 
-For findings 10–15 (added 2026-11-29):
+For findings 10–15 (added 2026-11-29; statuses after the kalico#1 reconciliation):
 
-1. Done 2026-11-29: datasheet check for findings 11 and 13. Follow-ups: correct `AGENTS.md` §3.G and the handoff doc for `BIQUAD_V` (owner decision), and fix the simulator's offset-before-limiter model.
+1. Done 2026-11-29: datasheet check for findings 11 and 13, and the `AGENTS.md` §3.G / handoff corrections. Still open: what `BIQUAD_V` should be on this machine (owner decision), and a `BIQUAD_V` model in the simulator.
 2. Finding 12 (schematic check of enable polarity) before powering motors on the bench.
-3. Done 2026-11-29: finding 14's chip-reset check at `SYNC_START`.
-4. Finding 10: ask the owner whether to change the H7 clock tree or keep 4.06 MHz; either way, re-measure the ISR cost and correct the README.
-5. Ask the owner about the STATUS-pin interlock (finding 14) and the feedforward headroom policy (finding 13).
+3. Done 2026-11-29: finding 14's chip-reset check at `SYNC_START`, and the host side of the opt-in STATUS-pin interlock. Owner review: an MCU-side reaction, and its bench checks.
+4. Done 2026-11-29: finding 10, keeping 4.06 MHz and correcting the docs. Still to do: measure the ISR cost on hardware and replace the computed tables.
+5. Done 2026-11-29: finding 13's feedforward policy (trim, and refuse if trimmed to 0). Still to do: the bench check under finding 13.
 
 Run the `AGENTS.md` §4 verification commands before each commit, and keep firmware, host and doc changes in separately scoped commits.
