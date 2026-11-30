@@ -176,3 +176,61 @@ def test_stretch_suite_runs(sim, env):
     for r in rows:
         assert 0.0 <= r["usable_accel"] <= 60000.0
         assert (r["failure"] is None) == (r["usable_accel"] == 60000.0)
+
+
+# ----------------------------------------------------------------------
+# --feedforward suite
+# ----------------------------------------------------------------------
+
+FIRMWARE_LIKE = {"div": 25, "lookahead": False, "two_mass": False, "quantize": True,
+                 "lpf_hz": 150.0}
+
+
+@pytest.mark.parametrize("drive_mode", ["awd", "2wd"])
+def test_simulator_feedforward_block_reproduces_the_firmware_step(sim, env, drive_mode):
+    # Same tick, same past-target differences, same one-mass model and filter as the
+    # firmware feedforward step: the two must land close together
+    mach = _machine(sim, drive_mode)
+    kernel = sim.stretch_comp_kernel(env["sd"], 0.45)
+    firmware = _case(sim, env, mach, "foc", True, 40000.0, kernel=kernel)
+    block = _case(sim, env, mach, "foc", FIRMWARE_LIKE, 40000.0, kernel=kernel)
+    assert block["follow_um"] == pytest.approx(firmware["follow_um"], rel=0.15)
+    assert block["corner_um"] == pytest.approx(firmware["corner_um"], rel=0.15, abs=10.0)
+
+
+def test_one_tick_of_lookahead_removes_most_of_the_follow_error(sim, env):
+    mach = _machine(sim, "2wd")
+    kernel = sim.stretch_comp_kernel(env["sd"], 0.45)
+    past = _case(sim, env, mach, "foc", dict(FIRMWARE_LIKE, lpf_hz=0.0), 40000.0, kernel=kernel)
+    ahead = _case(sim, env, mach, "foc", dict(FIRMWARE_LIKE, lpf_hz=0.0, lookahead=True),
+                  40000.0, kernel=kernel)
+    both = _case(sim, env, mach, "foc",
+                 dict(FIRMWARE_LIKE, lpf_hz=0.0, lookahead=True, two_mass=True),
+                 40000.0, kernel=kernel)
+    exact = _case(sim, env, mach, "foc", "exact", 40000.0, kernel=kernel)
+    assert ahead["follow_um"] < 0.4 * past["follow_um"]
+    assert both["follow_um"] <= ahead["follow_um"]
+    assert exact["follow_um"] <= both["follow_um"] + 1.0
+
+
+def test_feedforward_settings_default_to_the_exact_block(sim, env):
+    mach = _machine(sim)
+    exact = _case(sim, env, mach, "foc", "exact", 30000.0)
+    same = _case(sim, env, mach, "foc", {}, 30000.0)
+    spelled = _case(sim, env, mach, "foc", dict(sim.FF_EXACT), 30000.0)
+    for key in ("corner_um", "ring_um", "follow_um", "peak_cur_ma"):
+        assert same[key] == exact[key] and spelled[key] == exact[key]
+
+
+def test_feedforward_suite_runs(sim, env):
+    machines = [_machine(sim, "2wd")]
+    variants = (sim.FF_STUDY_VARIANTS[0], sim.FF_STUDY_VARIANTS[3], sim.FF_STUDY_VARIANTS[-1])
+    rows = sim.run_suite_feedforward(
+        env["lib"], env["sd"], env["bq"], env["ts"], machines, variants=variants,
+        windows=(0.45,), freq_errors=(0.05,), grid=(10000.0, 30000.0, 60000.0), verbose=False)
+    assert len(rows) == len(variants) * 2
+    assert {r["feedforward"] for r in rows} == {v[0] for v in variants}
+    for r in rows:
+        assert 0.0 <= r["usable_accel"] <= 60000.0 and math.isfinite(r["follow_um"])
+    follow = {r["feedforward"]: r["follow_um"] for r in rows}
+    assert follow[variants[1][0]] < follow[variants[0][0]]
