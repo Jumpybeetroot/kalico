@@ -328,8 +328,14 @@ class FakeHmove:
 
 
 class FakeGcode:
+    def __init__(self):
+        self.msgs = []
+
     def register_command(self, name, fn, desc=""):
         pass
+
+    def respond_info(self, msg):
+        self.msgs.append(msg)
 
 
 class FakeGcmd:
@@ -503,6 +509,11 @@ def test_config_time_clamp_uses_configured_run_current():
     assert int(ff["max_torque_lsb"]) == BURST_LSB - 1965 == 786
     assert int(ff["accel_gain_q16"]) > 0
     assert sync.ff_max_torque_lsb == 786
+    # A trim is applied, not refused, and SYNC_START says so.
+    gcmd = FakeGcmd()
+    sync.cmd_SYNC_START(gcmd)
+    assert sync._is_sync_active
+    assert any("trimmed to 1000 mA (of 1500 mA requested)" in m for m in gcmd.msgs)
 
 
 def test_requested_clamp_below_headroom_is_kept():
@@ -524,21 +535,61 @@ def test_feedforward_stays_off_by_default():
         4.0,                      # far above
     ],
 )
-def test_limit_at_or_above_burst_gives_zero_feedforward(run_current):
-    sync, log, _l, _f = make_sync(run_current=run_current)
+def test_limit_at_or_above_burst_refuses_torque_feedforward(run_current):
+    sync, log, _l, follower_tmc = make_sync(run_current=run_current)
+    # Config time: nothing armed yet, the MCU is sent the torque term off.
     ff = config_ff_cmd(sync)
     assert int(ff["max_torque_lsb"]) == 0
     assert int(ff["accel_gain_q16"]) == 0  # torque term fully off, no 0xE5 writes
 
-    gcmd = FakeGcmd()
-    sync.cmd_SYNC_START(gcmd)
-    start_ff = sent(log, "tmc4671_sync_config_ff")[-1][2]
-    assert start_ff[2] == 0 and start_ff[5] == 0
-    assert any("torque feedforward disabled" in m for m in gcmd.msgs)
+    # SYNC_START refuses instead of running with torque FF silently off, and
+    # changes nothing first.
+    log.clear()
+    with pytest.raises(FakeGcmd.error) as exc:
+        sync.cmd_SYNC_START(FakeGcmd())
+    msg = str(exc.value)
+    assert "not started: torque feedforward refused" in msg
+    assert "Leader 'stepper_x' has a torque limit" in msg and "leaves no room" in msg
+    assert "ACCEL_FF=0" in msg
+    assert not sync._is_sync_active
+    assert [e for e in log if e[0] in ("cmd", "reg_write", "raw_write")] == []
+    assert follower_tmc.fields["MODE_MOTION"] == 3
 
     dump = FakeGcmd()
     sync.cmd_DUMP_TMC4671_SYNC(dump)
     assert "clamp=+/-0mA" in dump.msgs[0]
+
+    # With torque feedforward turned off the same start goes ahead.
+    sync.cmd_SYNC_TUNE(FakeGcmd({"ACCEL_FF": 0.0}))
+    sync.cmd_SYNC_START(FakeGcmd())
+    assert sync._is_sync_active
+
+
+def test_refusal_names_the_driver_with_no_room():
+    sync, _log, _l, _f = make_sync(run_current=2.5, follower_run_current=3.5)
+    with pytest.raises(FakeGcmd.error, match="Follower 'stepper_x1' has a torque limit"):
+        sync.cmd_SYNC_START(FakeGcmd())
+
+
+def test_ff_max_ma_zero_is_not_a_refusal():
+    # FF_MAX_MA=0 already asks for no torque feedforward, so there is nothing
+    # to refuse even when the limit is at the burst rating.
+    sync, _log, _l, _f = make_sync(run_current=3.5, extra_cfg={"ff_max_torque_ma": 0.0})
+    sync.cmd_SYNC_START(FakeGcmd())
+    assert sync._is_sync_active and sync.ff_accel_gain_q16 == 0
+
+
+def test_sync_tune_refuses_torque_feedforward_with_no_room():
+    sync, log, _l, _f = make_sync(run_current=3.5, extra_cfg={"ff_accel_ma_per_m_s2": 0.0})
+    log.clear()
+    with pytest.raises(FakeGcmd.error, match="torque feedforward refused"):
+        sync.cmd_SYNC_TUNE(FakeGcmd({"ACCEL_FF": 10.0, "VEL_FF": 1.0}))
+    # Rolled back: the host still matches what the MCU runs, nothing was sent.
+    assert sync.ff_accel_ma_per_m_s2 == 0.0 and sync.ff_velocity_gain == 0.0
+    assert sent(log, "tmc4671_sync_config_ff") == []
+    # Velocity feedforward alone is fine.
+    sync.cmd_SYNC_TUNE(FakeGcmd({"VEL_FF": 1.0}))
+    assert sync.ff_vel_gain_q16 > 0 and sync.ff_accel_gain_q16 == 0
 
 
 def test_unknown_limits_give_zero_feedforward():
@@ -609,10 +660,23 @@ def test_runtime_limit_write_to_burst_turns_feedforward_off():
     sync, log, leader_tmc, _f = make_sync(run_current=2.5)
     sync.cmd_SYNC_START(FakeGcmd())
     log.clear()
+    # Mid-sync the limit write is not refused: the trim is re-applied (to 0),
+    # and the console is told.
     sync.leader.mcu_tmc.set_register("PID_TORQUE_FLUX_LIMITS", BURST_LSB)
     ff = sent(log, "tmc4671_sync_config_ff")[0][2]
     assert ff[2] == 0 and ff[5] == 0  # accel gain and clamp both zero
     assert sync.ff_max_torque_lsb == 0
+    assert leader_tmc.regs["PID_TORQUE_FLUX_LIMITS"] == BURST_LSB
+    gcode_msgs = sync.printer.lookup_object("gcode").msgs
+    assert len(gcode_msgs) == 1 and "switched off during sync" in gcode_msgs[0]
+    # A second write while already off does not repeat the message.
+    sync.leader.mcu_tmc.set_register("PID_TORQUE_FLUX_LIMITS", BURST_LSB + 1)
+    assert len(gcode_msgs) == 1
+    # SYNC_TUNE refuses until torque feedforward is turned off.
+    with pytest.raises(FakeGcmd.error, match="torque feedforward refused"):
+        sync.cmd_SYNC_TUNE(FakeGcmd({"BANDWIDTH": 2.0}))
+    sync.cmd_SYNC_TUNE(FakeGcmd({"ACCEL_FF": 0.0}))
+    assert sync.ff_accel_gain_q16 == 0
 
 
 def test_other_register_writes_are_not_intercepted():

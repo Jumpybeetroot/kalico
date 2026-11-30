@@ -25,11 +25,12 @@ MOTOR_TYPE_N_POLE_PAIRS_MASK = 0x00FFFFFF
 # means the chip has reset since the host configured it.
 MOTOR_TYPE_N_POLE_PAIRS_RESET = 0x00000001
 # Running STATUS_MASK for the sync fault interlock: bit 26 ADC_I_CLIPPED.
-# Datasheet Rev 2.08 section 5 (pp. 67-69): the limiter flags (bits 0-18)
-# and pwm_min/pwm_max (24/25) are "usual operation", ref_sw / ENC_N bits
-# are position events, and "ADC clipping ... is a good indicator of wrong
-# or faulty behavior". aenc_clipped (27) is left out because the Ouroboros
-# uses an ABN encoder, so the analog encoder inputs are unused.
+# Datasheet 19-101065 Rev 1 section 5 and Table 30 (pp. 69-71): the limiter
+# flags (bits 0-18) and pwm_min/pwm_max (24/25) are "usual operation",
+# ref_sw / ENC_N bits are position events, and "ADC clipping ... is a good
+# indicator of wrong or faulty behavior". aenc_clipped (27) is left out
+# because the Ouroboros uses an ABN encoder, so the analog encoder inputs
+# are unused.
 STATUS_FAULT_MASK_ADC_I_CLIPPED = 1 << 26
 # Ignore STATUS-pin edges reported this soon after a homing move ends; they
 # may still be the homing mask. A pin that stays asserted is re-checked.
@@ -264,8 +265,9 @@ def calc_ff_torque_headroom_lsb(burst_current_ma, drivers):
     at or under the motor burst rating.
 
     The TMC4671 adds PID_TORQUE_FLUX_OFFSET (0x65) *after* clipping the
-    torque target to PID_TORQUE_FLUX_LIMITS (0x5E) (Datasheet Rev 2.08
-    Fig. 31, p. 57), so the worst-case torque-current target is
+    torque target to PID_TORQUE_FLUX_LIMITS (0x5E) (Datasheet 19-101065
+    Rev 1, section 4.7.5 p. 57 and Figure 32 p. 58), so the worst-case
+    torque-current target is
     ``limit + |offset|``. Clamping the offset to ``burst - limit`` keeps the
     total under the burst rating whichever side of the limiter the offset
     is applied.
@@ -428,9 +430,11 @@ class TMC4671Sync:
             "ff_max_velocity_rpm", 200000, minval=0, maxval=1000000)
         self.ff_max_torque_ma = config.getfloat(
             "ff_max_torque_ma", 1500.0, minval=0.0, maxval=3500.0)
-        # Motor burst current rating. The torque feedforward is clamped to
-        # (burst - PID_TORQUE_FLUX_LIMITS) on each driver because the chip
-        # adds the 0x65 offset after its torque limiter.
+        # Motor burst current rating, the one ceiling for torque feedforward.
+        # The chip adds the 0x65 offset after its torque limiter (datasheet
+        # Figure 32), so the clamp is trimmed to (burst - PID_TORQUE_FLUX_LIMITS)
+        # on the worse driver, and SYNC_START / SYNC_TUNE refuse torque
+        # feedforward when that trim leaves 0.
         self.motor_burst_current_ma = config.getfloat(
             "motor_burst_current_ma", 3500.0, minval=0.0, maxval=3500.0)
         # (limit_lsb, current_scale_ma_lsb) per role; None = not known yet,
@@ -603,20 +607,55 @@ class TMC4671Sync:
     def _ff_clamp_ma(self):
         return self.ff_max_torque_lsb * self.equalizer_current_scale_ma_lsb
 
-    def _ff_torque_blocked_msg(self):
-        """Describe why a requested torque feedforward is off, or None."""
-        if self._ff_accel_gain_q16_requested == 0 or self.ff_max_torque_lsb > 0:
+    def _ff_torque_requested(self):
+        """True when ACCEL_FF and FF_MAX_MA both ask for torque feedforward."""
+        return (self._ff_accel_gain_q16_requested > 0
+                and self._ff_max_torque_lsb_requested > 0)
+
+    def _ff_torque_blocked_reason(self):
+        """Why the requested torque feedforward was trimmed to 0, or None.
+
+        None when torque feedforward is not requested, or when the trim to
+        (motor_burst_current_ma - PID_TORQUE_FLUX_LIMITS) still leaves room.
+        """
+        if not self._ff_torque_requested() or self.ff_max_torque_lsb > 0:
             return None
-        known = [lim for lim, _ in self._torque_limits.values() if lim is not None]
+        known = {role: lim for role, lim in self._torque_limits.items()
+                 if lim[0] is not None and lim[1]}
         if len(known) < 2:
-            why = "the PID_TORQUE_FLUX_LIMITS of both drivers is not known"
-        else:
-            why = (f"PID_TORQUE_FLUX_LIMITS ({max(known)} LSB) leaves no "
-                   f"headroom under motor_burst_current_ma "
-                   f"({self.motor_burst_current_ma:.0f} mA)")
-        return (f"TMC4671 Sync '{self.name}': torque feedforward disabled "
-                f"because {why}. Lower run_current or raise "
-                f"motor_burst_current_ma to use it.")
+            return ("the torque limit (PID_TORQUE_FLUX_LIMITS) of both drivers "
+                    "is not known")
+
+        def room(role):
+            limit_lsb, scale = known[role]
+            return (math.floor(self.motor_burst_current_ma / scale)
+                    - int(limit_lsb))
+        role = min(("leader", "follower"), key=room)
+        limit_lsb, scale = known[role]
+        name = self.leader_name if role == "leader" else self.follower_name
+        return (f"{role.capitalize()} '{name}' has a torque limit "
+                f"(PID_TORQUE_FLUX_LIMITS) of {limit_lsb * scale:.0f} mA "
+                f"({limit_lsb} LSB), which leaves no room under "
+                f"motor_burst_current_ma ({self.motor_burst_current_ma:.0f} mA)")
+
+    def _ff_torque_refused_msg(self, reason):
+        return (f"torque feedforward refused: {reason}. The TMC4671 adds the "
+                f"0x65 torque offset after that limit (datasheet Figure 32), "
+                f"so any torque feedforward could push the motor past its "
+                f"burst rating. Lower run_current (and homing_current), or "
+                f"turn torque feedforward off (ACCEL_FF=0).")
+
+    def _ff_torque_trim_msg(self):
+        """Describe a clamp trimmed below the requested FF_MAX_MA, or None."""
+        if (not self._ff_torque_requested()
+                or self.ff_max_torque_lsb == 0
+                or self.ff_max_torque_lsb >= self._ff_max_torque_lsb_requested):
+            return None
+        return (f"TMC4671 Sync '{self.name}': torque feedforward clamp trimmed "
+                f"to {self._ff_clamp_ma():.0f} mA (of "
+                f"{self.ff_max_torque_ma:.0f} mA requested) so torque limit + "
+                f"feedforward stays within motor_burst_current_ma "
+                f"({self.motor_burst_current_ma:.0f} mA).")
 
     def _driver_torque_limit(self, driver, read_live):
         """Return (limit_lsb, current_scale_ma_lsb) for one driver.
@@ -686,6 +725,7 @@ class TMC4671Sync:
         and new limit and, if it shrinks, applied on the MCU first. After the
         write, the register is read back and the clamp follows the real value.
         """
+        ff_was_on = self.ff_max_torque_lsb > 0
         limits = dict(self._torque_limits)
         old_limit, scale = limits.get(role, (None, None))
         if not scale:
@@ -715,9 +755,19 @@ class TMC4671Sync:
             self._apply_ff_torque_headroom(limits)
             if changed:
                 self._send_ff_config()
-            msg = self._ff_torque_blocked_msg()
-            if msg is not None:
+            reason = self._ff_torque_blocked_reason()
+            if ff_was_on and reason is not None:
+                # Mid-sync the write itself is not refused: the trim to 0
+                # keeps the motor within its burst rating, and SYNC_TUNE and
+                # the next SYNC_START refuse until the user turns FF off.
+                msg = (f"TMC4671 Sync '{self.name}': torque feedforward "
+                       f"switched off during sync because {reason}. SYNC_TUNE "
+                       f"and SYNC_START will refuse it until run_current is "
+                       f"lowered or ACCEL_FF=0.")
                 logging.warning(msg)
+                gcode = self.printer.lookup_object("gcode", None)
+                if gcode is not None and hasattr(gcode, "respond_info"):
+                    gcode.respond_info(msg)
 
     # ------------------------------------------------------------------
     # Chip identity check (finding 14a)
@@ -939,9 +989,12 @@ class TMC4671Sync:
         # Configured torque limits bound the torque-feedforward headroom from
         # the first config command on (no SPI yet; SYNC_START re-reads live).
         self._apply_ff_torque_headroom(self._read_torque_limits(read_live=False))
-        msg = self._ff_torque_blocked_msg()
-        if msg is not None:
-            logging.warning(msg)
+        reason = self._ff_torque_blocked_reason()
+        if reason is not None:
+            logging.warning(
+                "TMC4671 Sync '%s': configured %s SYNC_START will refuse to "
+                "start until this is fixed.", self.name,
+                self._ff_torque_refused_msg(reason))
 
         if self.follower_stepper_name is not None:
             self.follower_stepper = self.printer.lookup_object(
@@ -1482,6 +1535,13 @@ class TMC4671Sync:
                 self._recompute_equalizer_params()
             except ValueError as e:
                 raise gcmd.error(str(e))
+            # Trim and refuse if trimmed to 0 (finding 13): torque feedforward
+            # that leaves no room under the burst rating is refused here, not
+            # sent to the MCU switched off.
+            reason = self._ff_torque_blocked_reason()
+            if reason is not None:
+                raise gcmd.error(f"TMC4671 Sync '{self.name}': "
+                                 f"{self._ff_torque_refused_msg(reason)}")
         except Exception:
             for k, v in saved_tunables.items():
                 setattr(self, k, v)
@@ -1530,7 +1590,7 @@ class TMC4671Sync:
             f"lpf={self.ff_accel_lpf_hz:.0f}Hz, max={self.ff_max_torque_ma:.0f}mA "
             f"requested, {self._ff_clamp_ma():.0f}mA applied)"
         )
-        msg = self._ff_torque_blocked_msg()
+        msg = self._ff_torque_trim_msg()
         if msg is not None:
             gcmd.respond_info(msg)
 
@@ -1595,6 +1655,15 @@ class TMC4671Sync:
                 f"TMC4671 Sync '{self.name}': CHIP_CHECK=0, skipping the "
                 f"chip identity and reset check.")
 
+        # Trim the torque feedforward to the live PID_TORQUE_FLUX_LIMITS of
+        # both drivers (direct register, TIM6 stopped) and refuse if that
+        # leaves no room, before anything is changed (finding 13).
+        self._apply_ff_torque_headroom(self._read_torque_limits(read_live=True))
+        reason = self._ff_torque_blocked_reason()
+        if reason is not None:
+            raise gcmd.error(f"TMC4671 Sync '{self.name}' not started: "
+                             f"{self._ff_torque_refused_msg(reason)}")
+
         follower_unlinked = False
         sync_started = False
         try:
@@ -1626,14 +1695,9 @@ class TMC4671Sync:
                 except Exception:
                     pass
 
-            # Re-read the live PID_TORQUE_FLUX_LIMITS on both drivers (TIM6 is
-            # stopped, so no pause is needed) and send the torque-feedforward
-            # clamp before the ISR can write 0x65.
-            self._apply_ff_torque_headroom(self._read_torque_limits(read_live=True))
+            # Send the trimmed torque-feedforward clamp (live limits read
+            # above) before the ISR can write 0x65.
             self._send_ff_config()
-            ff_blocked_msg = self._ff_torque_blocked_msg()
-            if ff_blocked_msg is not None:
-                logging.warning(ff_blocked_msg)
 
             # For position_equalizer mode, latch the exact encoder/target offset
             # while stationary so engaging sync at any bed position has zero jump.
@@ -1673,8 +1737,9 @@ class TMC4671Sync:
                     pass
             raise
         gcmd.respond_info(f"TMC4671 Sync '{self.name}' started at {self.sync_rate}Hz.")
-        if ff_blocked_msg is not None:
-            gcmd.respond_info(ff_blocked_msg)
+        trim_msg = self._ff_torque_trim_msg()
+        if trim_msg is not None:
+            gcmd.respond_info(trim_msg)
 
     def cmd_SPI_TEST(self, gcmd):
         count = gcmd.get_int("COUNT", 1000, minval=1, maxval=100000)

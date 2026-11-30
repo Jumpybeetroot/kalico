@@ -734,9 +734,9 @@ def test_host_sync_lifecycle_pause_scope_and_rollback():
 
     # Chip-reset sentinel: SYNC_START must refuse, before touching the follower
     # or the MCU, when either chip is absent or has lost its configuration.
-    def assert_start_refused(match):
+    def assert_start_refused(match, exc=FakePrinter.command_error):
         mcu.cmd_log.clear()
-        with pytest.raises(FakePrinter.command_error, match=match):
+        with pytest.raises(exc, match=match):
             sync.cmd_SYNC_START(FakeGcmd())
         assert not sync._is_sync_active
         assert follower_stepper.engaged_history == []
@@ -757,6 +757,18 @@ def test_host_sync_lifecycle_pause_scope_and_rollback():
     leader_tmc.regs["MOTOR_TYPE_N_POLE_PAIRS"] = 0x00020004
     assert_start_refused("Leader 'stepper_x': MOTOR_TYPE_N_POLE_PAIRS reads 0x00020004")
     leader_tmc.regs["MOTOR_TYPE_N_POLE_PAIRS"] = 0x00020032
+    # Feedforward headroom (datasheet Fig. 32: 0x65 joins after the torque limiter):
+    # torque FF enabled with a 3.5 A torque limit on the leader trims to 0, so the
+    # start is refused before anything changes.
+    sync.ff_accel_ma_per_m_s2 = 20.0
+    sync._recompute_equalizer_params()
+    leader_tmc.regs["PID_TORQUE_FLUX_LIMITS"] = 2752
+    assert_start_refused(
+        r"Leader 'stepper_x' has a torque limit \(PID_TORQUE_FLUX_LIMITS\) of 3501 mA",
+        exc=FakeGcmd.error)
+    leader_tmc.regs["PID_TORQUE_FLUX_LIMITS"] = 1572
+    sync.ff_accel_ma_per_m_s2 = 0.0
+    sync._recompute_equalizer_params()
     # Undefined top byte is ignored in the comparison
     leader_tmc.regs["MOTOR_TYPE_N_POLE_PAIRS"] = 0xAB020032
     mcu.cmd_log.clear()
@@ -764,7 +776,7 @@ def test_host_sync_lifecycle_pause_scope_and_rollback():
     # SYNC_START waits for moves, syncs PID_POSITION_TARGET=ACTUAL, zeroes I gains, latches pos_offset=+50
     gcmd = FakeGcmd()
     sync.cmd_SYNC_START(gcmd)
-    assert toolhead.wait_moves_calls == 4  # three refused starts + this one
+    assert toolhead.wait_moves_calls == 5  # four refused starts + this one
     assert follower_tmc.regs["PID_POSITION_TARGET"] == 1050
     assert follower_tmc.fields["PID_POSITION_I"] == 0
     assert follower_tmc.fields["PID_VELOCITY_I"] == 0
@@ -802,6 +814,24 @@ def test_host_sync_lifecycle_pause_scope_and_rollback():
     assert sync.eq_gain_q16 == 0
     sync.cmd_SYNC_TUNE(FakeGcmd({"PRESET": "config"}))
     assert sync.equalizer_bandwidth_hz == 2.0 and sync.eq_lpf_alpha_q16 > 0 and sync.equalizer_zoh_lead is True
+
+    # Live feedforward headroom: 2.0 A limit leaves 1.5 A under the 3.5 A burst rating...
+    sync.cmd_SYNC_TUNE(FakeGcmd({"ACCEL_FF": 20.0, "FF_MAX_MA": 1500.0}))
+    assert sync.ff_accel_gain_q16 > 0 and sync.ff_max_torque_lsb == 1179
+    # ...a 3.5 A limit written to the follower during sync trims it to 0 (FF off)...
+    sync.follower.mcu_tmc.set_register("PID_TORQUE_FLUX_LIMITS", 2752)
+    assert sync.ff_max_torque_lsb == 0 and sync.ff_accel_gain_q16 == 0
+    # ...and then any SYNC_TUNE that keeps torque FF requested is refused, nothing
+    # is sent to the MCU, and the host keeps the values the MCU is running.
+    mcu.cmd_log.clear()
+    with pytest.raises(FakeGcmd.error, match="Follower 'stepper_x1' has a torque limit"):
+        sync.cmd_SYNC_TUNE(FakeGcmd({"FF_MAX_MA": 1000.0}))
+    assert sync.ff_max_torque_ma == 1500.0 and sync.ff_accel_ma_per_m_s2 == 20.0
+    assert mcu.cmd_log == []
+    # Turning torque feedforward off is always allowed.
+    sync.cmd_SYNC_TUNE(FakeGcmd({"ACCEL_FF": 0.0}))
+    assert sync.ff_accel_gain_q16 == 0
+    sync.follower.mcu_tmc.set_register("PID_TORQUE_FLUX_LIMITS", 1572)
 
     # Motor disable auto-stops sync, restores I gains, and relinks follower trapq
     mcu.cmd_log.clear()
