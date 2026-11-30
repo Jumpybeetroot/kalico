@@ -10,7 +10,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 
-from . import shaper_calibrate
+from . import shaper_calibrate, shaper_defs
 
 
 class TestAxis:
@@ -551,6 +551,27 @@ class ResonanceTester:
         max_smoothing = gcmd.get_float(
             "MAX_SMOOTHING", self.max_smoothing, minval=0.05
         )
+        # Optional explicit candidate list, e.g. to include the
+        # smooth_flatness* smoothers that are not auto-tuned by default
+        shapers_str = gcmd.get("SHAPERS", None)
+        shapers = None
+        if shapers_str is not None:
+            shapers = [s.strip().lower() for s in shapers_str.split(",")]
+            known = [
+                cfg.name
+                for cfg in shaper_defs.INPUT_SMOOTHERS
+                + shaper_defs.INPUT_SHAPERS
+            ]
+            unknown = [s for s in shapers if s not in known]
+            if unknown or not shapers:
+                raise gcmd.error(
+                    "Unsupported SHAPERS value(s): %s" % (",".join(unknown),)
+                )
+        # Belt frequency spread across the bed (+/- fraction) to pessimize
+        # the remaining vibrations over
+        freq_spread = gcmd.get_float(
+            "FREQ_SPREAD", None, minval=0.0, maxval=0.5
+        )
 
         name_suffix = gcmd.get("NAME", time.strftime("%Y%m%d_%H%M%S"))
         if not self.is_valid_name_suffix(name_suffix):
@@ -583,10 +604,12 @@ class ResonanceTester:
             max_freq = self._get_max_calibration_freq()
             best_shaper, all_shapers = helper.find_best_shaper(
                 calibration_data[axis],
+                shapers=shapers,
                 max_smoothing=max_smoothing,
                 scv=scv,
                 max_freq=max_freq,
                 logger=gcmd.respond_info,
+                freq_spread=freq_spread,
             )
             gcmd.respond_info(
                 "Recommended shaper_type_%s = %s, shaper_freq_%s = %.1f Hz"

@@ -78,6 +78,7 @@ def calibrate_shaper(
     max_smoothing,
     test_damping_ratios,
     max_freq,
+    freq_spread=None,
 ):
     helper = shaper_calibrate.ShaperCalibrate(printer=None)
     if isinstance(datas[0], shaper_calibrate.CalibrationData):
@@ -101,6 +102,7 @@ def calibrate_shaper(
         test_damping_ratios=test_damping_ratios,
         max_freq=max_freq,
         logger=print,
+        freq_spread=freq_spread,
     )
     if not shaper:
         print(
@@ -296,6 +298,16 @@ def main():
         help="a comma-separated liat of damping ratios to test "
         + "input shaper for",
     )
+    opts.add_option(
+        "--freq_spread",
+        type="float",
+        dest="freq_spread",
+        default=None,
+        help="belt frequency spread across the bed as a +/- fraction "
+        + "(e.g. 0.123); remaining vibrations are scored on the worst "
+        + "case over it (default: 0.123 for the smooth_flatness* "
+        + "smoothers, 0 for all others)",
+    )
     options, args = opts.parse_args()
     if len(args) < 1:
         opts.error("Incorrect number of arguments")
@@ -369,6 +381,7 @@ def main():
         max_smoothing=options.max_smoothing,
         test_damping_ratios=test_damping_ratios,
         max_freq=max_freq,
+        freq_spread=options.freq_spread,
     )
     if selected_shaper is None:
         return

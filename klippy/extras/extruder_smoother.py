@@ -163,21 +163,17 @@ def get_extruder_smoother(
     # L(s) W_0_10 (strictly non-negative at alpha = 1.18). Pass pure_bell=False
     # to fall back to the numerical least-squares fit.
     if pure_bell and not return_velocities:
-        if shaper_name == "smooth_flatness":
+        if shaper_name in shaper_defs.INVERSE_MODEL_SMOOTHERS:
             if smooth_time <= 0.0:
                 return shaper_defs.get_none_smoother()
-            equiv_freq = shaper_defs.FLATNESS_WINDOW_ALPHA / float(smooth_time)
-            return shaper_defs.get_flatness_bell_smoother(
-                equiv_freq, normalize_coeffs=normalize_coeffs
+            alpha = (
+                shaper_defs.FLATNESS_WINDOW_ALPHA
+                if shaper_name == "smooth_flatness"
+                else shaper_defs.FLATNESS_ZVD_WINDOW_ALPHA
             )
-        if shaper_name in ("smooth_flatness_zvd", "smooth_flatness_ei"):
-            if smooth_time <= 0.0:
-                return shaper_defs.get_none_smoother()
-            equiv_freq = shaper_defs.FLATNESS_ZVD_WINDOW_ALPHA / float(
-                smooth_time
-            )
-            return shaper_defs.get_flatness_zvd_nozzle_smoother(
-                equiv_freq,
+            return shaper_defs.get_nozzle_smoother(
+                shaper_name,
+                alpha / float(smooth_time),
                 damping_ratio=damping_ratio,
                 normalize_coeffs=normalize_coeffs,
             )

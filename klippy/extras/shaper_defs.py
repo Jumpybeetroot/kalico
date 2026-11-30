@@ -482,6 +482,75 @@ def get_flatness_ei_smoother(
     )
 
 
+# Inverse-model ("differential flatness") smoothers pre-lead the motor by the
+# predicted belt stretch, so the kernel sent to the motor is not the kernel the
+# toolhead follows. If the belt model holds, the toolhead follows the kernels
+# below (motor kernel passed through the belt plant G(s) = 1 / L(s)). Corner
+# smoothing, and therefore the suggested max_accel, is a property of the
+# toolhead-side kernel; motor torque demand is a property of the motor-side one.
+INVERSE_MODEL_SMOOTHERS = {
+    "smooth_flatness": get_flatness_bell_smoother,
+    "smooth_flatness_zvd": get_flatness_zvd_nozzle_smoother,
+    "smooth_flatness_ei": get_flatness_zvd_nozzle_smoother,
+}
+
+# Belt-frequency error (as a +/- fraction of the tuned frequency) each
+# inverse-model smoother is designed to absorb: about 5-7% for the single
+# zero pair, <3% residual vibration across +/-12.3% for the double zero and
+# <4.5% across +/-20% for the split zeros (see get_flatness_*_smoother()).
+SMOOTHER_ROBUST_BAND = {
+    "smooth_flatness": 0.05,
+    "smooth_flatness_zvd": 0.123,
+    "smooth_flatness_ei": 0.20,
+}
+
+# Default belt-frequency spread assumed when scoring inverse-model smoothers:
+# the +/-12.3% corner-to-center shift of a 300 mm AWD CoreXY. An exact zero is
+# only as good as the frequency it is placed at, so these kernels are scored
+# on their worst case over the spread instead of at the measured peak alone.
+DEFAULT_INVERSE_MODEL_FREQ_SPREAD = 0.123
+
+
+def get_nozzle_smoother(
+    name, shaper_freq, damping_ratio=None, normalize_coeffs=True
+):
+    """Toolhead-side kernel of an inverse-model smoother, or None.
+
+    Returns None for conventional shapers and smoothers, whose kernel is
+    scored as-is.
+    """
+    func = INVERSE_MODEL_SMOOTHERS.get(name.lower())
+    if func is None:
+        return None
+    return func(shaper_freq, damping_ratio, normalize_coeffs=normalize_coeffs)
+
+
+def get_smoother_l1_norm(C, t_sm, normalized=True, steps=2000):
+    """L1 norm of a smoother kernel relative to its integral (>= 1.0).
+
+    This bounds the motor-side acceleration (and so the inertial motor
+    torque) relative to the commanded toolhead acceleration: 1.0 for a
+    non-negative kernel, about 1.09-1.17 for the inverse-model smoothers,
+    whose negative lobes are the belt-stretch pre-lead.
+    """
+    if not C or t_sm <= 0.0:
+        return 1.0
+    half = 0.5 * t_sm if normalized else 0.5
+    h = 2.0 * half / steps
+    total = total_abs = 0.0
+    for i in range(steps + 1):
+        u = -half + i * h
+        w = 0.0
+        for c in reversed(C):
+            w = w * u + c
+        weight = 0.5 if i in (0, steps) else 1.0
+        total += weight * w
+        total_abs += weight * abs(w)
+    if total == 0.0:
+        return 1.0
+    return max(1.0, total_abs / abs(total))
+
+
 def get_smoother_offset(C, t_sm, normalized=True):
     int_t0 = int_t1 = 0.0
     if normalized:

@@ -424,6 +424,16 @@ class AxisInputSmoother:
     def get_name(self):
         return "smoother_" + self.get_axis()
 
+    def get_motor_accel_factor(self):
+        # Upper bound on motor acceleration relative to the commanded
+        # toolhead acceleration (the kernel's L1 norm): above 1.0 for the
+        # inverse-model smoothers, whose negative lobes pre-lead belt stretch
+        if not self.is_enabled():
+            return 1.0
+        return shaper_defs.get_smoother_l1_norm(
+            self.coeffs, self.smooth_time, normalized=False
+        )
+
     def get_type(self):
         return self.params.get_type()
 

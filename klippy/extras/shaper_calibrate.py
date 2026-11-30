@@ -75,10 +75,41 @@ class CalibrationData:
         return self._psd_map[axis]
 
 
+# motor_accel_factor and freq_spread describe how an inverse-model smoother
+# was scored (see shaper_defs.INVERSE_MODEL_SMOOTHERS); they are 1.0 and 0.0
+# for conventional shapers and smoothers.
 CalibrationResult = collections.namedtuple(
     "CalibrationResult",
-    ("name", "freq", "vals", "vibrs", "smoothing", "score", "max_accel"),
+    (
+        "name",
+        "freq",
+        "vals",
+        "vibrs",
+        "smoothing",
+        "score",
+        "max_accel",
+        "motor_accel_factor",
+        "freq_spread",
+    ),
+    defaults=(1.0, 0.0),
 )
+
+
+def get_freq_spread_shifts(freq_spread):
+    """Relative belt-frequency shifts to pessimize remaining vibrations over.
+
+    Five points, because a split-zero kernel has its worst case between the
+    band edges and the center rather than at either of them.
+    """
+    if not freq_spread:
+        return [0.0]
+    return [
+        -freq_spread,
+        -0.5 * freq_spread,
+        0.0,
+        0.5 * freq_spread,
+        freq_spread,
+    ]
 
 
 def step_response(np, t, omega, damping_ratio):
@@ -442,10 +473,24 @@ class ShaperCalibrate:
         max_freq,
         estimate_shaper,
         get_shaper_smoothing,
+        freq_spread=None,
     ):
         np = self.numpy
 
         damping_ratio = damping_ratio or shaper_defs.DEFAULT_DAMPING_RATIO
+        # An inverse-model smoother sends the motor a kernel with a
+        # belt-stretch pre-lead, but the toolhead follows the narrower
+        # toolhead-side kernel. Corner smoothing (and so max_accel) is scored
+        # on the latter. In exchange, its exact zeros are scored on the worst
+        # case over the belt-frequency spread, not at the measured peak alone.
+        nozzle_func = shaper_defs.INVERSE_MODEL_SMOOTHERS.get(shaper_cfg.name)
+        if freq_spread is None:
+            freq_spread = (
+                shaper_defs.DEFAULT_INVERSE_MODEL_FREQ_SPREAD
+                if nozzle_func is not None
+                else 0.0
+            )
+        spread_shifts = get_freq_spread_shifts(freq_spread)
         test_damping_ratios = test_damping_ratios or TEST_DAMPING_RATIOS
 
         shaper = shaper_cfg.init_func(1.0, damping_ratio)
@@ -480,7 +525,15 @@ class ShaperCalibrate:
         results = []
         for test_freq in test_freqs[::-1]:
             shaper = shaper_cfg.init_func(test_freq, damping_ratio)
-            shaper_smoothing = get_shaper_smoothing(shaper, scv=scv)
+            if nozzle_func is not None:
+                smoothing_kernel = nozzle_func(test_freq, damping_ratio)
+                motor_accel_factor = shaper_defs.get_smoother_l1_norm(
+                    shaper[0], shaper[1]
+                )
+            else:
+                smoothing_kernel = shaper
+                motor_accel_factor = 1.0
+            shaper_smoothing = get_shaper_smoothing(smoothing_kernel, scv=scv)
             if max_smoothing and shaper_smoothing > max_smoothing and best_res:
                 return best_res
             shaper_vals = np.interp(
@@ -489,7 +542,25 @@ class ShaperCalibrate:
             shaper_vibrations = self._estimate_remaining_vibrations(
                 freq_bins, shaper_vals, psd
             )
-            max_accel = self.find_max_accel(shaper, scv, get_shaper_smoothing)
+            for shift in spread_shifts:
+                if not shift:
+                    continue
+                # A belt resonance that moves from f to f * (1 + shift) meets
+                # the shaper response at the shifted frequency
+                shifted_vals = np.interp(
+                    freq_bins * (1.0 + shift),
+                    test_freq_bins * test_freq,
+                    test_shaper_vals,
+                )
+                shaper_vibrations = max(
+                    shaper_vibrations,
+                    self._estimate_remaining_vibrations(
+                        freq_bins, shifted_vals, psd
+                    ),
+                )
+            max_accel = self.find_max_accel(
+                smoothing_kernel, scv, get_shaper_smoothing
+            )
             # The score trying to minimize vibrations, but also accounting
             # the growth of smoothing. The formula itself does not have any
             # special meaning, it simply shows good results on real user data
@@ -508,6 +579,8 @@ class ShaperCalibrate:
                     smoothing=shaper_smoothing,
                     score=shaper_score,
                     max_accel=max_accel,
+                    motor_accel_factor=motor_accel_factor,
+                    freq_spread=freq_spread,
                 )
             )
             if best_res is None or best_res.vibrs > results[-1].vibrs:
@@ -565,6 +638,7 @@ class ShaperCalibrate:
         test_damping_ratios=None,
         max_freq=None,
         logger=None,
+        freq_spread=None,
     ):
         best_shaper = None
         all_shapers = []
@@ -585,6 +659,7 @@ class ShaperCalibrate:
                     max_freq,
                     estimate_smoother,
                     self._get_smoother_smoothing,
+                    freq_spread,
                 ),
             )
             if logger is not None:
@@ -605,6 +680,20 @@ class ShaperCalibrate:
                     "max_accel <= %.0f mm/sec^2"
                     % (smoother.name, round(smoother.max_accel / 100.0) * 100.0)
                 )
+                if smoother.name in shaper_defs.INVERSE_MODEL_SMOOTHERS:
+                    logger(
+                        "'%s' is an inverse-model smoother: smoothing and "
+                        "max_accel are for the toolhead-side kernel and "
+                        "assume the belt model holds, the vibration score is "
+                        "the worst case over a +/-%.1f%% belt frequency "
+                        "shift, and the motors accelerate up to %.2fx the "
+                        "commanded value"
+                        % (
+                            smoother.name,
+                            smoother.freq_spread * 100.0,
+                            smoother.motor_accel_factor,
+                        )
+                    )
             all_shapers.append(smoother)
             if (
                 best_shaper is None
@@ -633,6 +722,7 @@ class ShaperCalibrate:
                     max_freq,
                     estimate_shaper,
                     self._get_shaper_smoothing,
+                    freq_spread,
                 ),
             )
             if logger is not None:
