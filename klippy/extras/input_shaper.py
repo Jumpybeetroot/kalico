@@ -645,6 +645,9 @@ class InputShaper:
         ]
         self.input_shaper_stepper_kinematics = []
         self.orig_stepper_kinematics = []
+        # Calibration switches the belt-frequency map off to measure one
+        # stretch term on its own
+        self.stretch_map_enabled = True
         # Register gcode commands
         gcode = self.printer.lookup_object("gcode")
         gcode.register_command(
@@ -750,7 +753,9 @@ class InputShaper:
         [belt_frequency_map], if there is one. Setting a smoother clears its
         stretch kernel in the C code, so without a map nothing is left on."""
         ffi_main, ffi_lib = chelper.get_ffi()
-        belt_map = self.printer.lookup_object("belt_frequency_map", None)
+        belt_map = None
+        if self.stretch_map_enabled:
+            belt_map = self.printer.lookup_object("belt_frequency_map", None)
         kernels = {}
         if belt_map is not None:
             for shaper in self.shapers:
@@ -776,6 +781,15 @@ class InputShaper:
         ffi_lib.input_shaper_set_stretch_map(
             is_sk, len(xs), len(ys), xs, ys, gains["x"], gains["y"]
         )
+
+    def set_stretch_map_enabled(self, enabled):
+        """Use (default) or ignore the [belt_frequency_map] in the step
+        generator. Returns the previous setting."""
+        previous = self.stretch_map_enabled
+        self.stretch_map_enabled = bool(enabled)
+        if previous != self.stretch_map_enabled and self.toolhead is not None:
+            self._update_input_shaping()
+        return previous
 
     def disable_shaping(self):
         for shaper in self.shapers:
