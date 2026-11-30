@@ -478,16 +478,20 @@ class ShaperCalibrate:
         np = self.numpy
 
         damping_ratio = damping_ratio or shaper_defs.DEFAULT_DAMPING_RATIO
-        # An inverse-model smoother sends the motor a kernel with a
-        # belt-stretch pre-lead, but the toolhead follows the narrower
-        # toolhead-side kernel. Corner smoothing (and so max_accel) is scored
-        # on the latter. In exchange, its exact zeros are scored on the worst
-        # case over the belt-frequency spread, not at the measured peak alone.
-        nozzle_func = shaper_defs.INVERSE_MODEL_SMOOTHERS.get(shaper_cfg.name)
+        # Smoothing (and so max_accel) is scored on the kernel sent to the
+        # motor for every shaper, inverse-model smoothers included. The belt
+        # sharpens what the toolhead does by the same amount for all of them
+        # (its second moment is the motor-side one minus 2 / omega_b^2), so
+        # scoring only the inverse-model smoothers on their narrower
+        # toolhead-side kernel would favour them by exactly that amount.
+        # What is different about them is robustness: their exact zeros are
+        # scored on the worst case over the belt-frequency spread, not at
+        # the measured peak alone.
+        inverse_model = shaper_cfg.name in shaper_defs.INVERSE_MODEL_SMOOTHERS
         if freq_spread is None:
             freq_spread = (
                 shaper_defs.DEFAULT_INVERSE_MODEL_FREQ_SPREAD
-                if nozzle_func is not None
+                if inverse_model
                 else 0.0
             )
         spread_shifts = get_freq_spread_shifts(freq_spread)
@@ -525,15 +529,13 @@ class ShaperCalibrate:
         results = []
         for test_freq in test_freqs[::-1]:
             shaper = shaper_cfg.init_func(test_freq, damping_ratio)
-            if nozzle_func is not None:
-                smoothing_kernel = nozzle_func(test_freq, damping_ratio)
+            if inverse_model:
                 motor_accel_factor = shaper_defs.get_smoother_l1_norm(
                     shaper[0], shaper[1]
                 )
             else:
-                smoothing_kernel = shaper
                 motor_accel_factor = 1.0
-            shaper_smoothing = get_shaper_smoothing(smoothing_kernel, scv=scv)
+            shaper_smoothing = get_shaper_smoothing(shaper, scv=scv)
             if max_smoothing and shaper_smoothing > max_smoothing and best_res:
                 return best_res
             shaper_vals = np.interp(
@@ -558,9 +560,7 @@ class ShaperCalibrate:
                         freq_bins, shifted_vals, psd
                     ),
                 )
-            max_accel = self.find_max_accel(
-                smoothing_kernel, scv, get_shaper_smoothing
-            )
+            max_accel = self.find_max_accel(shaper, scv, get_shaper_smoothing)
             # The score trying to minimize vibrations, but also accounting
             # the growth of smoothing. The formula itself does not have any
             # special meaning, it simply shows good results on real user data
@@ -682,12 +682,10 @@ class ShaperCalibrate:
                 )
                 if smoother.name in shaper_defs.INVERSE_MODEL_SMOOTHERS:
                     logger(
-                        "'%s' is an inverse-model smoother: smoothing and "
-                        "max_accel are for the toolhead-side kernel and "
-                        "assume the belt model holds, the vibration score is "
-                        "the worst case over a +/-%.1f%% belt frequency "
-                        "shift, and the motors accelerate up to %.2fx the "
-                        "commanded value"
+                        "'%s' is an inverse-model smoother: its vibration "
+                        "score is the worst case over a +/-%.1f%% belt "
+                        "frequency shift, and the motors accelerate up to "
+                        "%.2fx the commanded value"
                         % (
                             smoother.name,
                             smoother.freq_spread * 100.0,

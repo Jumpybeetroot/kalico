@@ -1,8 +1,8 @@
 """Tests for the belt-stretch tooling around the inverse-model smoothers.
 
 Covers:
-  - toolhead-side ("nozzle") kernel scoring and the belt-frequency-spread
-    sweep in ``klippy/extras/shaper_calibrate.py``
+  - the belt-frequency-spread sweep in ``klippy/extras/shaper_calibrate.py``
+    (and that every kernel is still scored as sent to the motor)
   - the kernel L1-norm / robust-band tables in ``klippy/extras/shaper_defs.py``
   - the torque-feedforward acceleration coverage in
     ``klippy/extras/tmc4671_sync.py``
@@ -115,7 +115,7 @@ def test_axis_smoother_reports_motor_accel_factor():
 
 
 # ----------------------------------------------------------------------
-# shaper_calibrate: toolhead-side scoring + frequency-spread sweep
+# shaper_calibrate: frequency-spread sweep, motor-side scoring for all
 # ----------------------------------------------------------------------
 
 
@@ -141,7 +141,7 @@ def test_freq_spread_shifts():
     assert res.motor_accel_factor == 1.0 and res.freq_spread == 0.0
 
 
-def test_calibrator_scores_inverse_kernels_on_toolhead_side_and_spread():
+def test_calibrator_scores_inverse_kernels_over_the_frequency_spread():
     np = pytest.importorskip("numpy")
     sc = _import_extras("shaper_calibrate")
     sd = _import_extras("shaper_defs")
@@ -181,16 +181,17 @@ def test_calibrator_scores_inverse_kernels_on_toolhead_side_and_spread():
         < 0.5 * res["smooth_flatness_zvd"].max_accel
     )
 
-    # With no spread the exact single zero looks excellent - which is why the
-    # spread sweep is the default for these kernels
+    # With no spread the exact single zero fits right at the peak and looks
+    # better than smooth_mzv - which is why the spread sweep is the default
+    # for these kernels
     exact = fit(0.0)
     assert exact["smooth_flatness"].freq == pytest.approx(100.0, abs=3.0)
-    assert (
-        exact["smooth_flatness"].max_accel
-        > 2.0 * exact["smooth_mzv"].max_accel
-    )
+    assert exact["smooth_flatness"].max_accel > exact["smooth_mzv"].max_accel
 
-    # max_accel comes from the toolhead-side kernel, not the motor-side one
+    # max_accel comes from the kernel sent to the motor, as for every other
+    # shaper. The toolhead-side kernel is narrower by the belt's 2/omega^2,
+    # which every conventional kernel gains as well, so scoring it only for
+    # the inverse-model smoothers would favour them.
     zvd = exact["smooth_flatness_zvd"]
     motor_kernel = sd.get_flatness_zvd_smoother(zvd.freq, sd.DEFAULT_DAMPING_RATIO)
     nozzle_kernel = sd.get_nozzle_smoother(
@@ -202,7 +203,7 @@ def test_calibrator_scores_inverse_kernels_on_toolhead_side_and_spread():
     nozzle_accel = helper.find_max_accel(
         nozzle_kernel, 5.0, helper._get_smoother_smoothing
     )
-    assert zvd.max_accel == pytest.approx(nozzle_accel, rel=1e-6)
+    assert zvd.max_accel == pytest.approx(motor_accel, rel=1e-6)
     assert nozzle_accel > 1.3 * motor_accel
 
     # An explicit spread applies to every candidate, so equal-robustness

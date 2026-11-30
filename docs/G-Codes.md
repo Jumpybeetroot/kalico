@@ -1847,8 +1847,7 @@ auto-tuned by default. `FREQ_SPREAD` is the `+/-` fraction by which the
 resonance frequency varies across the bed (for example `0.123`); when
 set, every candidate is scored on its worst case over that spread. If
 unset, it is `0.123` for the `smooth_flatness*` smoothers and `0` for
-all others. For the `smooth_flatness*` smoothers the reported smoothing
-and suggested max_accel are those of the toolhead-side kernel.
+all others.
 
 ### [belt_frequency_check]
 

@@ -485,9 +485,11 @@ def get_flatness_ei_smoother(
 # Inverse-model ("differential flatness") smoothers pre-lead the motor by the
 # predicted belt stretch, so the kernel sent to the motor is not the kernel the
 # toolhead follows. If the belt model holds, the toolhead follows the kernels
-# below (motor kernel passed through the belt plant G(s) = 1 / L(s)). Corner
-# smoothing, and therefore the suggested max_accel, is a property of the
-# toolhead-side kernel; motor torque demand is a property of the motor-side one.
+# below (motor kernel passed through the belt plant G(s) = 1 / L(s)); the
+# extruder is synchronised to them. Do not use them to compare corner
+# smoothing with a conventional smoother: the belt narrows what the toolhead
+# does for every kernel by the same 2 / omega_b^2 of second moment, so the
+# motor-side kernels are the like-for-like comparison.
 INVERSE_MODEL_SMOOTHERS = {
     "smooth_flatness": get_flatness_bell_smoother,
     "smooth_flatness_zvd": get_flatness_zvd_nozzle_smoother,
