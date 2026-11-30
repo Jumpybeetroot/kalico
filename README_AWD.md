@@ -294,6 +294,7 @@ See [config/example-awd-ouroboros.cfg](config/example-awd-ouroboros.cfg) for a r
 python3 scripts/sim_awd_corexy.py                           # Full 5-suite run (1D, 4-motor 2D CoreXY, 48V bus, faults, advisor)
 python3 scripts/sim_awd_corexy.py --faults                  # 5 mandatory C-ISR fault-injection & wraparound checks
 python3 scripts/sim_awd_corexy.py --damping                 # Belt-mode ringdown of the cascade, observer damping injection, rotor recoil cancellation (~9 s, not in the default run)
+python3 scripts/sim_awd_corexy.py --machines                # Usable accel per machine and drive configuration, machines read from PrintSim specs (not in the default run)
 python3 scripts/sim_awd_corexy.py --recommend --pulley 24 --freq-x 128 --freq-y 98
 python3 scripts/analyze_awd_resonances.py --x resonances_x_*.csv --y resonances_y_*.csv
 ```
@@ -317,11 +318,33 @@ smoother_freq_y: 105.0
 damping_ratio_y: 0.05
 ```
 
+### Comparing machines (`--machines`)
+
+`scripts/sim_awd_corexy.py --machines` reads machines from PrintSim YAML specs and runs each one as open-loop steppers and as TMC4671 FOC, with and without feedforward, with several smoothers. PrintSim supplies the moving masses, the per-axis stiffness breakdown, the pulley and the motor; the simulator supplies the servo, the firmware sync code and the belt. It reports the highest acceleration at which the toolhead misses a 300 mm/s reversal point by no more than a limit (`--corner-limit`, 100 µm by default) on X and Y, at bed centre and with the belt frequency shifted by `--freq-spread` (±12.3%).
+
+```
+python3 scripts/sim_awd_corexy.py --machines \
+    --machine "My 2WD=examples/my_build.yaml" \
+    --machine "Same as AWD=examples/my_build.yaml,gantry.drive_mode=awd" \
+    --pos-bw 25 --detail
+```
+
+- `--machine LABEL=SPEC[,key=value,...]` is repeatable. `SPEC` is absolute or relative to the PrintSim checkout (`--printsim-dir`, `$PRINTSIM_DIR`, default `../printsim`); `key=value` pairs are dotted-path overrides applied to the spec before PrintSim evaluates it. PrintSim results are cached in the system temp folder.
+- `--pos-bw` sets the FOC position-loop bandwidth. **The FOC rows depend strongly on it**: at 25 Hz the servo's own lag dominates corner error, at 100 Hz the smoother does. Measure it on the machine before trusting a ranking.
+- `--detail` prints the worst corner error and ring at every grid acceleration.
+
+How to read it:
+
+- Corner error is a net figure. Kernel rounding makes the toolhead fall short of a corner; belt (and stepper magnetic-spring) stretch throws it long; the two partly cancel for a conventional smoother. An inverse-model smoother removes the stretch and so keeps its full kernel rounding. With a motor that tracks well, `smooth_mzv` therefore misses a reversal by less than `smooth_flatness_zvd` (about 30 µm against 91 µm at 25,000 mm/s² and 100 Hz with an ideal motor), while `smooth_flatness_zvd` leaves about half the ringing across the bed.
+- The open-loop stepper is ideal (no mid-band resonance, detent torque or microstep error), so its rows are optimistic.
+- 2WD FOC feedforward is simulated only: the firmware feedforward step is run per motor inside the simulator, which the firmware cannot do yet.
+- One axis at a time; diagonal moves, racking and the second axis are not simulated.
+
 ### Scoring the inverse-model smoothers (`SHAPER_CALIBRATE`)
 
-The three `smooth_flatness*` smoothers send the motor a kernel with a belt-stretch pre-lead, but the toolhead follows a narrower kernel. `SHAPER_CALIBRATE` and `scripts/calibrate_shaper.py` account for that:
+The three `smooth_flatness*` smoothers place exact zeros on the belt resonance, and an exact zero is only as good as the frequency it sits at. `SHAPER_CALIBRATE` and `scripts/calibrate_shaper.py` account for that:
 
-- **Smoothing and suggested `max_accel` use the toolhead-side kernel** (`shaper_defs.INVERSE_MODEL_SMOOTHERS`). This assumes the belt model holds; it is a prediction, not a measurement.
+- **Smoothing and suggested `max_accel` are scored on the kernel sent to the motor, as for every other shaper.** The toolhead follows a narrower kernel than the motor for *every* shaper, by the same amount (the belt takes `2/ω_b²` off the second moment), so the motor-side kernels are the like-for-like comparison.
 - **Their vibration score is the worst case over a belt-frequency spread**, `±12.3%` by default (`DEFAULT_INVERSE_MODEL_FREQ_SPREAD`). An exact zero is only as good as the frequency it sits at, so single-zero `smooth_flatness` is rejected once the spread is included.
 - **The log reports the motor acceleration overhead** (the kernel's L1 norm, `1.09–1.17×`).
 
