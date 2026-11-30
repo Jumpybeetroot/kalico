@@ -154,7 +154,8 @@ def _compile_sim_library(tmp_dir: pathlib.Path) -> ctypes.CDLL:
     )
     (tmp_dir / "board" / "misc.h").write_text(
         "#pragma once\n#include <stdint.h>\n"
-        "static inline uint32_t timer_read_time(void) { return 0; }\n"
+        "extern uint32_t sim_clock;\n"
+        "static inline uint32_t timer_read_time(void) { return sim_clock; }\n"
     )
     (tmp_dir / "byteorder.h").write_text(
         "#pragma once\n#include <stdint.h>\n"
@@ -197,6 +198,7 @@ volatile uint8_t kalico_spi_active = 0;
 int sim_shutdown_triggered = 0;
 int sim_shutdown_step = -1;
 int sim_current_step = 0;
+uint32_t sim_clock = 0;  // MCU clock seen by the firmware (480 MHz ticks)
 
 // 4 SPI devices: 1=A1 (Loop A Leader), 2=A2 (Loop A Follower),
 //                3=B1 (Loop B Leader), 4=B2 (Loop B Follower)
@@ -402,6 +404,9 @@ typedef struct {
     int ff_lookahead;       // ff_exact: use planned targets one tick ahead instead of past ones
     int ff_two_mass;        // ff_exact: belt force from the planned load, not one rigid mass
     int ff_quantize;        // ff_exact: round the offsets to the register LSBs
+    int ff_table;           // host-computed feedforward played through the firmware table queue
+    int ff_table_phase;     // ff_table: PWM steps between a sync tick and the entry clocks (0-24)
+    int ff_table_entry_ticks; // ff_table: sync ticks between entries (1 = one entry per tick)
 } MachineCfg;
 
 typedef struct {
@@ -410,6 +415,9 @@ typedef struct {
     int lost_sync;          // open-loop: the load angle passed pi (lost steps)
     int limit_steps;        // FOC: PWM steps with the torque target on its limit
     int nonfinite;
+    int table_applied;      // ff_table: sync ticks on which the firmware applied a table value
+    int table_underruns;    // ff_table: firmware underrun counter at the end of the run
+    int table_rejected;     // ff_table: entries the firmware refused
 } MachineOut;
 
 static const MachineCfg *g_mach_cfg = NULL;
@@ -678,6 +686,10 @@ void run_sim_1d(
         command_tmc4671_sync_config_ff(cff);
         uint32_t cgd[3] = { 1, div_thresh_lsb, div_ticks };
         command_tmc4671_sync_config_guard(cgd);
+        if (g_mach_cfg && g_mach_cfg->ff_table) {
+            uint32_t ctb[3] = { 1, 1, 16 };
+            command_tmc4671_sync_config_ff_table(ctb);
+        }
         uint32_t st[4] = { 1, 0, 480000, (uint32_t)latched_pos_off };
         command_tmc4671_sync_start(st);
     }
@@ -708,6 +720,21 @@ void run_sim_1d(
     double fx_prev_x = 0.0, fx_prev_v = 0.0, fx_xh = 0.0, fx_vh = 0.0;
     double fx_xm_prev = 0.0, fx_a_lpf = 0.0;
     double fx_vel_rpm = 0.0, fx_trq_lsb = 0.0;
+    // Host-computed feedforward through the real firmware table queue. The "host" below
+    // runs the exact two-mass feedforward TB_LEAD_STEPS ahead of time and queues entries;
+    // the firmware (the sync ISR for a pair, the same table step for a single motor)
+    // interpolates them at the middle of each tick. The clock starts close to the 32-bit
+    // wrap so every table run crosses it.
+    enum { TB_LEAD_STEPS = 500, TB_SINGLE_OID = 9, TB_CLOCK_PER_STEP = 19200 };
+    const int ff_table = mc && mc->ff_table && !open_loop;
+    const uint32_t tb_clock_base = ff_table ? 0xF8000000u : 0u;
+    double tb_prev_x = 0.0, tb_prev_v = 0.0, tb_xh = 0.0, tb_vh = 0.0;
+    if (ff_table && !enable_sync) {
+        ffs.rest_time = 480000;
+        ffs.ff_table_enable = 1;
+        ffs.ff_table_max_gap_ticks = 16;
+        oid_slots[TB_SINGLE_OID] = &ffs;
+    }
 
     // --damping suite state (dc == NULL for every other suite: no effect on them)
     const DampCfg *dc = g_damp_cfg;
@@ -727,6 +754,7 @@ void run_sim_1d(
 
     for (int step = 0; step < total_steps; step++) {
         sim_current_step = step;
+        sim_clock = tb_clock_base + (uint32_t)step * TB_CLOCK_PER_STEP;
         double t_now = step * dt;
         double cmd_mm = eval_smoothed_axis(&sm, moves, 8, 'x', t_now);
         int32_t rel_cmd_cnt = (int32_t)llround(cmd_mm * counts_per_mm);
@@ -797,6 +825,51 @@ void run_sim_1d(
             ffs_prev_tgt = tgt;
             ffs_prev_delta = delta;
             if (ffs_ticks < 2) ffs_ticks++;
+        }
+
+        if (ff_table) {
+            // "Host": exact two-mass feedforward for the time TB_LEAD_STEPS ahead
+            double tg = t_now + TB_LEAD_STEPS * dt;
+            double xg = eval_smoothed_axis(&sm, moves, 8, 'x', tg) * 1e-3;
+            if (step == 0) { tb_prev_x = xg; tb_xh = xg; }
+            double vg = (xg - tb_prev_x) / dt;
+            double ag = (vg - tb_prev_v) / dt;
+            tb_prev_x = xg; tb_prev_v = vg;
+            double wm = 2.0 * M_PI * mc->ff_model_hz;
+            double acc_h = wm * wm * (xg - tb_xh) + 2.0 * mc->ff_model_zeta * wm * (vg - tb_vh);
+            tb_vh += acc_h * dt; tb_xh += tb_vh * dt;
+            int entry_div = 25 * (mc->ff_table_entry_ticks > 1 ? mc->ff_table_entry_ticks : 1);
+            if ((step + mc->ff_table_phase) % entry_div == 0) {
+                double f_motor = (j_motor / (r_p * r_p)) * ag + 0.15 * vg
+                                 + m_head * acc_h / (single ? 1.0 : 2.0);
+                double trq = f_motor * r_p / kt / (ma_per_lsb * 1e-3);
+                if (trq > mc->ff_clamp_lsb) trq = mc->ff_clamp_lsb;
+                else if (trq < -mc->ff_clamp_lsb) trq = -mc->ff_clamp_lsb;
+                double vel = vg / (rot_dist_mm * 1e-3) * 60.0;
+                uint32_t qa[4] = {
+                    enable_sync ? 1u : (uint32_t)TB_SINGLE_OID,
+                    tb_clock_base + (uint32_t)(step + TB_LEAD_STEPS) * TB_CLOCK_PER_STEP,
+                    (uint32_t)(int32_t)llround(vel), (uint32_t)(int32_t)llround(trq) };
+                command_tmc4671_sync_queue_ff(qa);
+            }
+            if (!enable_sync && (step % 25 == 0)) {
+                // Single motor: no sync ISR, so run the same table step at the same tick
+                int32_t v_ff = 0;
+                int16_t t_ff = 0;
+                if (tmc4671_ff_table_step(&ffs, sim_clock + ffs.rest_time / 2, &v_ff, &t_ff)) {
+                    ffs.ff_table_applied++;
+                } else {
+                    if (vtmc[0].vel_offset != 0 || vtmc[0].torque_offset != 0)
+                        ffs.ff_table_underruns++;
+                    v_ff = 0; t_ff = 0;
+                }
+                for (int m = 0; m < 2; m++) {
+                    vtmc[m].vel_offset = v_ff;
+                    vtmc[m].torque_offset = t_ff;
+                    int16_t a_t = t_ff < 0 ? (int16_t)-t_ff : t_ff;
+                    if (a_t > vtmc[m].max_abs_trq_ff) vtmc[m].max_abs_trq_ff = a_t;
+                }
+            }
         }
 
         if (ff_exact && (step % ff_div == 0)) {
@@ -1075,6 +1148,14 @@ void run_sim_1d(
     if (dc) {
         dout->idle_inj_rms_lsb = idle_n > 0 ? sqrt(idle_sq / idle_n) : 0.0;
         dout->rms_defl_err_um = derr_n > 0 ? sqrt(derr_sq / derr_n) * 1e6 : 0.0;
+    }
+    if (ff_table && mout) {
+        const struct tmc4671_sync_s *tb = enable_sync ? sync_global : &ffs;
+        if (tb) {
+            mout->table_applied = (int)tb->ff_table_applied;
+            mout->table_underruns = (int)tb->ff_table_underruns;
+            mout->table_rejected = (int)tb->ff_table_rejected;
+        }
     }
     out->rms_fight_ma = fight_samples > 0 ? sqrt(sum_sq_fight / fight_samples) : 0.0;
     out->corner_rounding_um = fabs(corner_peak_x - max_nozzle_x) * 1e3;
@@ -2439,7 +2520,14 @@ MACHINE_REF_ACCEL = 25000.0        # fixed acceleration reported next to the usa
 # overrides some of these): PWM steps per tick, planned targets one tick ahead instead of
 # past ones, belt force from the planned load instead of one rigid mass, offsets rounded to
 # the register LSBs, low-pass on the acceleration estimate (Hz, 0 = none)
-FF_EXACT = {"div": 1, "lookahead": False, "two_mass": True, "quantize": False, "lpf_hz": 0.0}
+# "table": instead of the simulator-side block, a simulated host computes the exact
+# two-mass feedforward ahead of time and queues it through the firmware's real table
+# code (tmc4671_sync_queue_ff, interpolated by the ISR at mid-tick); "table_phase" is the
+# offset in PWM steps between the sync tick and the entry clocks, "table_entry_ticks"
+# the spacing of the entries in sync ticks.
+FF_EXACT = {"div": 1, "lookahead": False, "two_mass": True, "quantize": False, "lpf_hz": 0.0,
+            "table": False, "table_phase": 7, "table_entry_ticks": 1}
+FF_TABLE = {"table": True}
 DEFAULT_PRINTSIM_SPEC = "examples/voron_monolith_awd.yaml"
 DEFAULT_MACHINES = (
     ("Monolith 2WD (stand-in: AWD preset switched to 2WD)", DEFAULT_PRINTSIM_SPEC,
@@ -2477,6 +2565,9 @@ class MachineCfg(ctypes.Structure):
         ("ff_lookahead", ctypes.c_int),
         ("ff_two_mass", ctypes.c_int),
         ("ff_quantize", ctypes.c_int),
+        ("ff_table", ctypes.c_int),
+        ("ff_table_phase", ctypes.c_int),
+        ("ff_table_entry_ticks", ctypes.c_int),
     ]
 
 
@@ -2487,6 +2578,9 @@ class MachineOut(ctypes.Structure):
         ("lost_sync", ctypes.c_int),
         ("limit_steps", ctypes.c_int),
         ("nonfinite", ctypes.c_int),
+        ("table_applied", ctypes.c_int),
+        ("table_underruns", ctypes.c_int),
+        ("table_rejected", ctypes.c_int),
     ]
 
 
@@ -2735,11 +2829,16 @@ def run_machine_case(lib, sd, bq, ts, mach, axis, drive, feedforward, smoother_n
         ff_model = FF_EXACT
     elif foc and isinstance(feedforward, dict):
         ff_model = dict(FF_EXACT, **feedforward)
+    table_ff = ff_model is not None and bool(ff_model["table"])
     exact_ff = ff_model is not None
     if foc and feedforward_on and not exact_ff:
         ff_p = ts.calc_feedforward_params(
             1000, vel_gain=1.0, accel_ma_per_m_s2=lp["aff_ma"], accel_lpf_hz=150.0,
             max_torque_ma=clamp_ma, rotation_distance=rot)
+    elif table_ff:
+        # Gains stay 0 (the in-ISR differences are not used); the torque clamp is the
+        # one the MCU applies to table values
+        ff_p = ts.calc_feedforward_params(1000, max_torque_ma=clamp_ma, rotation_distance=rot)
     else:
         ff_p = ts.calc_feedforward_params(1000, rotation_distance=rot)
     if foc and pair:
@@ -2762,7 +2861,11 @@ def run_machine_case(lib, sd, bq, ts, mach, axis, drive, feedforward, smoother_n
     cfg.n_motors = lp["n_loop"]
     cfg.drive = 0 if foc else 1
     cfg.ff_single = 1 if (foc and feedforward_on and not exact_ff and not pair) else 0
-    cfg.ff_exact = 1 if exact_ff else 0
+    cfg.ff_exact = 1 if (exact_ff and not table_ff) else 0
+    cfg.ff_table = 1 if table_ff else 0
+    if table_ff:
+        cfg.ff_table_phase = int(ff_model["table_phase"]) % 25
+        cfg.ff_table_entry_ticks = max(1, int(ff_model["table_entry_ticks"]))
     cfg.ff_model_hz = f_tuned
     cfg.ff_model_zeta = ax["zeta"]
     cfg.ff_clamp_lsb = clamp_ma / 1.272
@@ -2810,6 +2913,9 @@ def run_machine_case(lib, sd, bq, ts, mach, axis, drive, feedforward, smoother_n
         "shutdown": res.shutdown_triggered != 0,
         "nonfinite": bool(out.nonfinite),
         "f_tuned": f_tuned,
+        "table_applied": out.table_applied,
+        "table_underruns": out.table_underruns,
+        "table_rejected": out.table_rejected,
     }
 
 
@@ -3164,6 +3270,7 @@ FF_STUDY_VARIANTS = (
      {"div": 12, "lookahead": True, "two_mass": True, "quantize": True}),
     ("4 kHz, past targets, two-mass",
      {"div": 6, "lookahead": False, "two_mass": True, "quantize": True}),
+    ("Host table through the firmware queue, 1 kHz", FF_TABLE),
     ("Exact (PWM rate, no delay, two-mass)", "exact"),
 )
 
@@ -3194,10 +3301,15 @@ def run_suite_feedforward(lib, sd, bq, ts, machines, corner_limit_um=100.0,
               " tick from planned")
         print("   targets up to one tick ahead; 'one mass' treats motor and toolhead as rigid,"
               " 'two-mass' sends the")
-        print("   rotor's own inertia torque plus the belt force of a planned load model. All"
-              " but the first and last")
-        print("   rows are a simulator-side block with the offsets rounded to the register LSBs;"
-              " none is in firmware.")
+        print("   rotor's own inertia torque plus the belt force of a planned load model. The"
+              " rows between the")
+        print("   first and the host table are a simulator-side block with the offsets rounded to"
+              " the register LSBs.")
+        print("  'Host table': a simulated host computes the two-mass feedforward ahead of time and"
+              " queues it through")
+        print("   the firmware's real table code (tmc4671_sync_queue_ff), which the sync tick"
+              " interpolates at mid-tick.")
+        print("   The firmware side exists (off by default); the host generator does not yet.")
         print(f"  Follow error: peak motor-to-command error at {FF_STUDY_FOLLOW_ACCEL / 1000.0:.0f}k"
               f" with the {FF_STUDY_FOLLOW_WINDOW:.2f} window, bed centre: the direct")
         print("   measure of the feedforward. Read it with the usable figures: a feedforward that"

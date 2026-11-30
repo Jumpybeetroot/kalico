@@ -234,3 +234,55 @@ def test_feedforward_suite_runs(sim, env):
         assert 0.0 <= r["usable_accel"] <= 60000.0 and math.isfinite(r["follow_um"])
     follow = {r["feedforward"]: r["follow_um"] for r in rows}
     assert follow[variants[1][0]] < follow[variants[0][0]]
+
+
+# ----------------------------------------------------------------------
+# Host-computed table through the real firmware queue (src/tmc4671_sync.c)
+# ----------------------------------------------------------------------
+
+LOOKAHEAD_BLOCK = {"div": 25, "lookahead": True, "two_mass": True, "quantize": True}
+
+
+@pytest.mark.parametrize("drive_mode", ["awd", "2wd"])
+def test_firmware_table_matches_the_lookahead_block(sim, env, drive_mode):
+    mach = _machine(sim, drive_mode)
+    kernel = sim.stretch_comp_kernel(env["sd"], 0.45)
+    firmware = _case(sim, env, mach, "foc", True, 40000.0, kernel=kernel)
+    block = _case(sim, env, mach, "foc", LOOKAHEAD_BLOCK, 40000.0, kernel=kernel)
+    table = _case(sim, env, mach, "foc", sim.FF_TABLE, 40000.0, kernel=kernel)
+    # The firmware played a value on nearly every tick of the 0.9 s run, refused nothing
+    # and never ran dry while the offsets were live (the clock wraps during the run)
+    assert table["table_applied"] > 800
+    assert table["table_rejected"] == 0 and table["table_underruns"] == 0
+    assert not table["shutdown"] and not table["nonfinite"]
+    assert table["follow_um"] == pytest.approx(block["follow_um"], rel=0.25, abs=5.0)
+    assert table["corner_um"] == pytest.approx(block["corner_um"], rel=0.25, abs=10.0)
+    if drive_mode == "2wd":
+        assert table["follow_um"] < 0.4 * firmware["follow_um"]
+    # Runs without the table report no table activity
+    assert block["table_applied"] == 0 and firmware["table_applied"] == 0
+
+
+def test_firmware_table_does_not_depend_on_the_entry_phase_or_spacing(sim, env):
+    mach = _machine(sim, "2wd")
+    kernel = sim.stretch_comp_kernel(env["sd"], 0.45)
+    base = _case(sim, env, mach, "foc", sim.FF_TABLE, 40000.0, kernel=kernel)
+    for phase in (0, 12, 24):
+        shifted = _case(sim, env, mach, "foc", {"table": True, "table_phase": phase},
+                        40000.0, kernel=kernel)
+        assert shifted["table_rejected"] == 0 and shifted["table_underruns"] == 0
+        assert shifted["follow_um"] == pytest.approx(base["follow_um"], rel=0.15, abs=3.0)
+    # Entries every second tick still interpolate to nearly the same thing
+    sparse = _case(sim, env, mach, "foc", {"table": True, "table_entry_ticks": 2},
+                   40000.0, kernel=kernel)
+    assert sparse["table_underruns"] == 0
+    assert sparse["follow_um"] < 2.0 * base["follow_um"] + 5.0
+
+
+def test_firmware_table_leaves_later_runs_alone(sim, env):
+    mach = _machine(sim, "awd")
+    before = _case(sim, env, mach, "foc", True, 30000.0)
+    _case(sim, env, mach, "foc", sim.FF_TABLE, 30000.0)
+    after = _case(sim, env, mach, "foc", True, 30000.0)
+    for key in ("corner_um", "ring_um", "follow_um", "peak_cur_ma"):
+        assert after[key] == before[key]
