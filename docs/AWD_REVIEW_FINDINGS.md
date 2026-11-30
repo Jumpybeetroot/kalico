@@ -455,6 +455,46 @@ FOCI's design assumes the chip adds the offset *after* the torque limit. `foci-f
 
 **Owner decision (2026-11-29):** add both: the `SYNC_START` read-back of `MOTOR_TYPE_N_POLE_PAIRS` and `CHIPINFO_SI_TYPE` (refuse to arm on a mismatch), and a STATUS-pin hardware interlock during sync, with the mask switched between homing and running.
 
+**Status (2026-11-29): (a) done; (b) host side done and stopped for owner review. Nothing run on hardware.**
+
+**(a) Chip-reset check, done and unit-tested.**
+- `cmd_SYNC_START` calls `_verify_driver_identity()` after `wait_moves()` and before any state change: no trapq unlink, no follower arming, no feedforward config.
+- It reads `CHIPINFO_SI_TYPE` and `MOTOR_TYPE_N_POLE_PAIRS` on both drivers. TIM6 is stopped at that point, so the multiplexed CHIPINFO read needs no pause.
+- It refuses with a `command_error` naming the driver and the values when:
+  - `CHIPINFO_SI_TYPE` ≠ `0x34363731`;
+  - `MOTOR_TYPE_N_POLE_PAIRS` ≠ the value the host configured (from the driver's `FieldHelper.registers`). The power-on value `0x00000001` (Rev 2.08 reset table: MOTOR_TYPE 0, N_POLE_PAIRS 1) is called out as a chip reset;
+  - the configured value is unknown;
+  - leader and follower report different values.
+- The error tells the user to `FIRMWARE_RESTART`, because a reset chip has also lost its encoder alignment.
+
+**(b) STATUS-pin interlock, host side.**
+- New `status_interlock` option, off by default. When on, it needs `diag_pin` in both `[tmc4671]` sections.
+- Running fault mask = bit 26 `ADC_I_CLIPPED` only. Rev 2.08 §5, pp. 67–69: limiter flags (bits 0–18) and `pwm_min`/`pwm_max` (24/25) "usual operation", `ref_sw_*` and `ENC_N` bits are position events, ADC clipping is "a good indicator of wrong or faulty behavior". `aenc_clipped` (27) is left out because the Ouroboros uses an ABN encoder. `not_PLL_locked` (19) is left out because the datasheet does not describe it beyond its name. Our existing 1 s `TMCErrorCheck` already treats `ADC_I_CLIPPED` as its only error bit.
+- `klippy/extras/tmc4671.py`: `TMCVirtualPinHelper` is now kept as `driver.virtual_pin_helper`, has `running_status_mask` and `set_running_status_mask()`, and restores the running mask after every homing move instead of writing 0. With the interlock off the running mask is 0, so homing behaves exactly as before.
+- `SYNC_START` arms after TIM6 starts: flags cleared, mask set, flags cleared, on both drivers. `SYNC_STOP`, motor-disable auto-stop and the start rollback restore mask 0.
+- The pin is watched with Klipper's standard `buttons` module on the same pin (`allow_multi_use_pin`), so no MCU firmware change is needed. An asserted edge while armed and not homing calls `printer.invoke_shutdown()`.
+- Edges during homing are ignored. Edges within 50 ms after a homing move are re-checked once the window ends rather than tripped at once.
+- `SYNC_START` refuses if a pin reads asserted right after arming: either a fault is present, or `diag_pin` has the wrong polarity and the interlock could never fire.
+- Tests in `test/test_tmc4671_sync_safety.py` cover:
+  - the mask switching around homing, using the real `TMCVirtualPinHelper` methods;
+  - arm and disarm, a trip on assertion, release edges, homing suppression and the grace re-check;
+  - a stuck pin or wrong polarity, an edge during arming, and rollback when arming fails midway;
+  - a missing `diag_pin`.
+
+**Untested, needs the bench:**
+1. Which MCU pins carry STATUS (FOCI says PE2 for channel 0 and PA2 for channel 1; not checked against the schematic), its polarity and drive type, and whether `diag_pin` needs a pull-up.
+2. Whether a `buttons` poller and the homing endstop sharing one STM32H723 GPIO work together on the real MCU. Both only configure it as an input, which should be harmless, but it has not been run.
+3. Reaction time. The estimate is about 5–20 ms: 2 ms polling with a two-sample debounce, plus USB, host scheduling and the emergency stop. Not measured.
+4. False trips: whether `ADC_I_CLIPPED` latches during normal aggressive moves at 3.5 A / 48 V. `TMCErrorCheck` only errors on clipping that persists after a clear; the interlock trips on any latched clip.
+5. Whether 50 ms is the right homing grace window.
+6. What the shutdown actually does to the power stage. The interlock relies on MCU shutdown dropping the enable pins, which depends on finding 12 (enable polarity) being right.
+7. 14a on a real chip after a real reset, i.e. that the register really reads `0x00000001` after a brownout on the Ouroboros.
+
+**Not implemented, for owner review:** a faster MCU-side reaction.
+- Option 1, about one sync period (1 ms at 1 kHz): read both STATUS GPIOs in `TIM6_DAC_IRQHandler` each tick and call `try_shutdown()` while an "armed" flag is set. The host would clear the flag around homing through a new `tmc4671_sync_config_status` command.
+- Option 2, microseconds: EXTI on PE2 plus TIM15 input capture on PA2, as FOCI does.
+- Both change `src/tmc4671_sync.c` and the MCU protocol. The logic could be tested in the host-compiled ISR harness, but pin behaviour and timing could not, so per the brief this stops at the host side.
+
 ---
 
 ## 15. Smaller items from the FOCI comparison

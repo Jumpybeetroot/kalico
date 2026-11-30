@@ -14,6 +14,22 @@ TMC4671_COUNTS_PER_REV = 65536
 # (3.5 A @ 1.272 mA/LSB).
 FF_TORQUE_HW_CEILING_LSB = 2750
 REG_PID_TORQUE_FLUX_LIMITS = 0x5E
+# CHIPINFO_SI_TYPE reads ASCII "4671" on a responding TMC4671.
+CHIPINFO_SI_TYPE_TMC4671 = 0x34363731
+# MOTOR_TYPE_N_POLE_PAIRS power-on value: MOTOR_TYPE 0 (no motor), 1 pole
+# pair (Datasheet Rev 2.08 register reset table). Seeing it means the chip
+# has reset since the host configured it.
+MOTOR_TYPE_N_POLE_PAIRS_RESET = 0x00000001
+# Running STATUS_MASK for the sync fault interlock: bit 26 ADC_I_CLIPPED.
+# Datasheet Rev 2.08 section 5 (pp. 67-69): the limiter flags (bits 0-18)
+# and pwm_min/pwm_max (24/25) are "usual operation", ref_sw / ENC_N bits
+# are position events, and "ADC clipping ... is a good indicator of wrong
+# or faulty behavior". aenc_clipped (27) is left out because the Ouroboros
+# uses an ABN encoder, so the analog encoder inputs are unused.
+STATUS_FAULT_MASK_ADC_I_CLIPPED = 1 << 26
+# Ignore STATUS-pin edges reported this soon after a homing move ends; they
+# may still be the homing mask. A pin that stays asserted is re-checked.
+STATUS_HOMING_GRACE_S = 0.050
 
 
 def wrap_signed_32(val):
@@ -271,6 +287,40 @@ def calc_ff_torque_headroom_lsb(burst_current_ma, drivers):
     return max(0, headroom)
 
 
+def describe_motor_type_n_pole_pairs(val):
+    val = int(val) & 0xFFFFFFFF
+    return "0x%08x (MOTOR_TYPE %d, N_POLE_PAIRS %d)" % (
+        val, (val >> 16) & 0xFF, val & 0xFFFF)
+
+
+def check_driver_identity(driver_name, si_type, live_mtnpp, expected_mtnpp):
+    """Return a list of human-readable problems for one driver (empty = OK).
+
+    ``expected_mtnpp`` is the MOTOR_TYPE_N_POLE_PAIRS value the host
+    configured, or None if it is not known (which is itself a problem).
+    """
+    problems = []
+    si_type = int(si_type) & 0xFFFFFFFF
+    if si_type != CHIPINFO_SI_TYPE_TMC4671:
+        problems.append(
+            "%s: CHIPINFO_SI_TYPE reads 0x%08x, expected 0x%08x ('4671'); "
+            "the chip is not responding or SPI reads are corrupted"
+            % (driver_name, si_type, CHIPINFO_SI_TYPE_TMC4671))
+    live = int(live_mtnpp) & 0xFFFFFFFF
+    if expected_mtnpp is None:
+        problems.append(
+            "%s: the configured MOTOR_TYPE_N_POLE_PAIRS is not known, so a "
+            "chip reset cannot be ruled out" % (driver_name,))
+    elif live != (int(expected_mtnpp) & 0xFFFFFFFF):
+        why = (" (the power-on reset value: the chip has reset since it was "
+               "configured)" if live == MOTOR_TYPE_N_POLE_PAIRS_RESET else "")
+        problems.append(
+            "%s: MOTOR_TYPE_N_POLE_PAIRS reads %s but %s was configured%s"
+            % (driver_name, describe_motor_type_n_pole_pairs(live),
+               describe_motor_type_n_pole_pairs(expected_mtnpp), why))
+    return problems
+
+
 def calc_divergence_guard_params(
     sync_rate,
     divergence_ma=0.0,
@@ -392,6 +442,17 @@ class TMC4671Sync:
             else 1.0
         )
         self.ff_pos_poles = 1.0
+        # Optional STATUS-pin hardware fault interlock during sync (finding
+        # 14). Uses each driver's existing diag_pin. Off by default until the
+        # pin polarity and latency have been checked on the bench.
+        self.status_interlock = config.getboolean("status_interlock", False)
+        self._status_pins = {}
+        self._status_interlock_armed = False
+        self._status_pin_state = {"leader": 0, "follower": 0}
+        self._status_pin_time = {"leader": 0., "follower": 0.}
+        self._status_recheck_timer = None
+        if self.status_interlock:
+            self._setup_status_interlock(config)
         # Optional zero-SPI persistent torque-divergence E-stop guard (0 = off)
         self.torque_divergence_ma = config.getfloat(
             "torque_divergence_ma", 0.0, minval=0.0, maxval=7000.0)
@@ -651,6 +712,180 @@ class TMC4671Sync:
             msg = self._ff_torque_blocked_msg()
             if msg is not None:
                 logging.warning(msg)
+
+    # ------------------------------------------------------------------
+    # Chip identity check (finding 14a)
+    # ------------------------------------------------------------------
+
+    def _configured_register(self, driver, reg_name):
+        get_fields = getattr(driver.mcu_tmc, "get_fields", None)
+        if get_fields is None:
+            return None
+        registers = getattr(get_fields(), "registers", None)
+        if registers is None:
+            return None
+        return registers.get(reg_name)
+
+    def _verify_driver_identity(self):
+        """Refuse to arm if either TMC4671 has reset or does not identify.
+
+        Runs at SYNC_START before anything is changed, while TIM6 is stopped,
+        so the multiplexed CHIPINFO read needs no pause.
+        """
+        problems = []
+        lives = []
+        for driver, dname in ((self.leader, self.leader_name),
+                              (self.follower, self.follower_name)):
+            mcu_tmc = driver.mcu_tmc
+            si_type = mcu_tmc.get_register("CHIPINFO_SI_TYPE")
+            live = mcu_tmc.get_register("MOTOR_TYPE_N_POLE_PAIRS")
+            expected = self._configured_register(
+                driver, "MOTOR_TYPE_N_POLE_PAIRS")
+            problems.extend(check_driver_identity(dname, si_type, live, expected))
+            lives.append(int(live) & 0xFFFFFFFF)
+        if not problems and lives[0] != lives[1]:
+            problems.append(
+                "leader %s and follower %s report different "
+                "MOTOR_TYPE_N_POLE_PAIRS (%s vs %s); a sync pair needs "
+                "matched motors" % (
+                    self.leader_name, self.follower_name,
+                    describe_motor_type_n_pole_pairs(lives[0]),
+                    describe_motor_type_n_pole_pairs(lives[1])))
+        if problems:
+            raise self.printer.command_error(
+                "TMC4671 Sync '%s' refused to start: %s. If a driver has "
+                "reset, run FIRMWARE_RESTART so it is re-initialized and "
+                "re-aligned before syncing." % (self.name, "; ".join(problems)))
+
+    # ------------------------------------------------------------------
+    # STATUS-pin fault interlock (finding 14b, host side)
+    # ------------------------------------------------------------------
+
+    def _setup_status_interlock(self, config):
+        ppins = self.printer.lookup_object("pins")
+        buttons = self.printer.load_object(config, "buttons")
+        for role, dname in (("leader", self.leader_name),
+                            ("follower", self.follower_name)):
+            section = "tmc4671 %s" % (dname,)
+            if not config.has_section(section):
+                raise config.error(
+                    "[tmc4671_sync %s]: status_interlock needs [%s]"
+                    % (self.name, section))
+            pin = config.getsection(section).get("diag_pin", None)
+            if pin is None:
+                raise config.error(
+                    "[tmc4671_sync %s]: status_interlock needs diag_pin in "
+                    "[%s] (the TMC4671 STATUS output)" % (self.name, section))
+            # The same pin may also back the homing virtual endstop.
+            ppins.allow_multi_use_pin(pin)
+            self._status_pins[role] = pin
+            buttons.register_buttons(
+                [pin], (lambda t, st, r=role: self._handle_status_pin(r, t, st)))
+
+    def _status_helper(self, role):
+        driver = self.leader if role == "leader" else self.follower
+        return getattr(driver, "virtual_pin_helper", None) if driver else None
+
+    def _set_running_status_masks(self, mask):
+        # Try both drivers even if one fails, then report the first error.
+        first_error = None
+        for role in ("leader", "follower"):
+            try:
+                helper = self._status_helper(role)
+                if helper is None:
+                    raise self.printer.command_error(
+                        "TMC4671 Sync '%s': %s driver has no STATUS_MASK "
+                        "helper" % (self.name, role))
+                helper.set_running_status_mask(mask)
+            except Exception as e:
+                if first_error is None:
+                    first_error = e
+        if first_error is not None:
+            raise first_error
+
+    def _arm_status_interlock(self):
+        if not self.status_interlock:
+            return
+        # Armed before the mask writes: with flags cleared and only
+        # ADC_I_CLIPPED in the mask, any edge reported from here on is a fault.
+        self._status_interlock_armed = True
+        try:
+            self._set_running_status_masks(STATUS_FAULT_MASK_ADC_I_CLIPPED)
+        except Exception:
+            self._status_interlock_armed = False
+            raise
+        # A pin already reading "asserted" produces no new edge, so the
+        # interlock would never fire. That means a fault is already present
+        # or diag_pin has the wrong polarity; refuse either way. An assertion
+        # left over from a homing stall gets the grace window to be released.
+        reactor = self.printer.get_reactor()
+        for role in ("leader", "follower"):
+            homing_end = getattr(self._status_helper(role), "homing_end_time", 0.)
+            settle = homing_end + STATUS_HOMING_GRACE_S
+            if (self._status_pin_state[role]
+                    and self._status_pin_time[role] < settle
+                    and reactor.monotonic() < settle + 0.010):
+                reactor.pause(settle + 0.010)
+        stuck = [
+            self.leader_name if role == "leader" else self.follower_name
+            for role in ("leader", "follower")
+            if self._status_pin_state[role]
+            and not getattr(self._status_helper(role), "homing_mask_active", False)
+        ]
+        if stuck:
+            self._status_interlock_armed = False
+            raise self.printer.command_error(
+                "TMC4671 Sync '%s': STATUS pin of %s reads asserted with only "
+                "ADC_I_CLIPPED in STATUS_MASK and STATUS_FLAGS cleared. Either "
+                "the driver is clipping its current ADC or diag_pin has the "
+                "wrong polarity; the interlock cannot work until this is "
+                "fixed." % (self.name, ", ".join(stuck)))
+
+    def _disarm_status_interlock(self):
+        if not self.status_interlock:
+            return
+        self._status_interlock_armed = False
+        self._set_running_status_masks(0)
+
+    def _handle_status_pin(self, role, eventtime, state):
+        self._status_pin_state[role] = state
+        self._status_pin_time[role] = eventtime
+        if not state or not self._status_interlock_armed:
+            return
+        helper = self._status_helper(role)
+        if helper is not None and helper.homing_mask_active:
+            return  # homing mask in place: STATUS is the virtual endstop
+        homing_end = getattr(helper, "homing_end_time", 0.) if helper else 0.
+        if eventtime < homing_end + STATUS_HOMING_GRACE_S:
+            # Possibly a late report of a homing-mask edge. Re-check once the
+            # grace window is over; a latched ADC_I_CLIPPED stays asserted.
+            reactor = self.printer.get_reactor()
+            waketime = homing_end + STATUS_HOMING_GRACE_S + 0.010
+            if self._status_recheck_timer is None:
+                self._status_recheck_timer = reactor.register_timer(
+                    self._recheck_status_pins, waketime)
+            else:
+                reactor.update_timer(self._status_recheck_timer, waketime)
+            return
+        self._trip_status_interlock(role)
+
+    def _recheck_status_pins(self, eventtime):
+        for role in ("leader", "follower"):
+            helper = self._status_helper(role)
+            if (self._status_interlock_armed and self._status_pin_state[role]
+                    and not (helper is not None and helper.homing_mask_active)):
+                self._trip_status_interlock(role)
+                break
+        return self.printer.get_reactor().NEVER
+
+    def _trip_status_interlock(self, role):
+        # Shut down first: reading STATUS_FLAGS for the message would add a
+        # host round trip before the MCUs stop.
+        dname = self.leader_name if role == "leader" else self.follower_name
+        self._status_interlock_armed = False
+        self.printer.invoke_shutdown(
+            "AWD STATUS interlock: TMC4671 '%s' asserted its STATUS pin "
+            "(running mask ADC_I_CLIPPED) during sync" % (dname,))
 
     def handle_mcu_identify(self):
         # Look up the TMC4671 driver objects
@@ -1034,6 +1269,7 @@ class TMC4671Sync:
 
     def handle_disconnect(self):
         self._is_sync_active = False
+        self._status_interlock_armed = False
         self._unwrap_tmc_methods()
         if hasattr(self, 'cmd_sync_stop'):
             try:
@@ -1273,6 +1509,11 @@ class TMC4671Sync:
         try:
             self.cmd_sync_stop.send([self.sync_oid])
         finally:
+            try:
+                self._disarm_status_interlock()
+            except Exception:
+                logging.exception("TMC4671 Sync '%s': could not restore "
+                                  "STATUS_MASK", self.name)
             self._is_sync_active = False
             self._unwrap_tmc_methods()
 
@@ -1310,6 +1551,10 @@ class TMC4671Sync:
         toolhead = self.printer.lookup_object('toolhead', None)
         if toolhead is not None:
             toolhead.wait_moves()
+
+        # Refuse to arm on a reset or unidentified TMC4671 before changing any
+        # state (finding 14a).
+        self._verify_driver_identity()
 
         follower_unlinked = False
         sync_started = False
@@ -1364,8 +1609,14 @@ class TMC4671Sync:
             # Install wrappers AFTER the sync task is running on the MCU.
             self._wrap_tmc_methods()
             self._is_sync_active = True
+            # STATUS_MASK is a direct register, so this needs no pause.
+            self._arm_status_interlock()
         except Exception:
             self._is_sync_active = False
+            try:
+                self._disarm_status_interlock()
+            except Exception:
+                pass
             self._unwrap_tmc_methods()
             if sync_started:
                 try:

@@ -54,6 +54,8 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
   - In `position_equalizer`: skip equalizer update, skip Follower `0xE8` write, reset `has_prev_leader_target`, and skip following-error E-stop if `valid_mode_ticks < 2` (Follower holds its last safe position).
 - On STM32H7 (`D2PPRE1 = /2`, `TIMPRE = 0`), `TIM6` kernel clock is **2× APB PCLK** when `CONFIG_CLOCK_FREQ / pclk > 1`. Latch `PSC`/`ARR` with `TIM6->EGR = TIM_EGR_UG`, clear `SR`, and zero `CNT` before enabling IRQ.
 - `DECL_SHUTDOWN(tmc4671_sync_shutdown)` stops `TIM6` on MCU shutdown; `on_restart=True` sends `tmc4671_sync_stop` on soft host `RESTART`; `command_tmc4671_sync_start` calls `stop_awd_hardware_engine()` before mutating state; `cmd_SYNC_START`/`cmd_SYNC_STOP` call `toolhead.wait_moves()` first; motor disable auto-stops active sync; only one `[tmc4671_sync]` instance is allowed per MCU.
+- `cmd_SYNC_START` reads `CHIPINFO_SI_TYPE` and `MOTOR_TYPE_N_POLE_PAIRS` on both drivers before changing any state and refuses on a mismatch with the configured value (reset value `0x00000001` = chip reset) or between leader and follower.
+- `STATUS_MASK` is shared between homing and the optional `status_interlock`. Homing code must restore `TMCVirtualPinHelper.running_status_mask`, never a hard-coded 0; set masks only through `set_running_status_mask()`. The running fault mask is bit 26 `ADC_I_CLIPPED` only (Datasheet Rev 2.08 §5, pp. 67–69).
 
 ### D. Wrap-Safe 32-Bit Modular Arithmetic & E-Stop Bounds
 - TMC4671 `PID_POSITION_TARGET` (`0x68`) and `PID_POSITION_ACTUAL` (`0x6B`) are 32-bit wrapping counters (65,536 counts/rev).

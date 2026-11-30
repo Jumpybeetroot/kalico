@@ -509,6 +509,8 @@ def test_host_sync_lifecycle_pause_scope_and_rollback():
             "PID_POSITION_TARGET": (0x68, None),
             "PID_POSITION_ACTUAL": (0x6B, None),
             "CONFIG_BIQUAD_T_A_1": (0x4D, 17),
+            "CHIPINFO_SI_TYPE": (0x00, 0),
+            "MOTOR_TYPE_N_POLE_PAIRS": (0x1B, None),
         }
 
         def __init__(self, mcu, pos_tgt=1000, pos_act=1050, fail_on_read=None):
@@ -518,6 +520,8 @@ def test_host_sync_lifecycle_pause_scope_and_rollback():
                 "PID_POSITION_TARGET": pos_tgt,
                 "PID_POSITION_ACTUAL": pos_act,
                 "CONFIG_BIQUAD_T_A_1": 0,
+                "CHIPINFO_SI_TYPE": 0x34363731,
+                "MOTOR_TYPE_N_POLE_PAIRS": 0x00020032,
             }
             self.fields = {"PID_POSITION_I": 42, "PID_VELOCITY_I": 99, "MODE_MOTION": 3}
             self.fail_on_read = fail_on_read
@@ -544,6 +548,10 @@ def test_host_sync_lifecycle_pause_scope_and_rollback():
 
         def _write_raw(self, reg, addr, val, *, verify=False):
             pass
+
+        def get_fields(self):
+            # Configured values the SYNC_START identity check compares against
+            return type("F", (), {"registers": {"MOTOR_TYPE_N_POLE_PAIRS": 0x00020032}})()
 
     class FakeDriver:
         def __init__(self, spi_oid, mcu_tmc):

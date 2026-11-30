@@ -122,7 +122,24 @@ The hardware implementation relies on Klipper's per-transaction SPI locking. The
 * **Hardware Requirement**: The TMC4671 Leader and Follower drivers **must** be on an isolated SPI bus with no bandwidth-heavy peripherals (e.g., SD cards, LCDs). The Ouroboros hardware natively guarantees this.
 * **Host Polling**: Host accesses to **multiplexed sub-registers** (e.g., `0x4E/0x4D` biquads, `0x01/0x00` chipinfo, `0x6E/0x6F` interim regs) are wrapped in `tmc4671_sync_pause` / `resume` MCU commands so the two-transaction address+data dance cannot be interleaved by `TIM6`. Each paused sub-register access spans a host USB round trip (~1 ms, bounded by a 50 ms MCU auto-resume timeout and reported in `Paused frames`). Single-frame direct registers (such as periodic `STATUS_FLAGS` checks) do **not** pause `TIM6` and are serialized by `kalico_spi_active` (dropping at most a single ISR frame). Avoid aggressive host `DUMP_TMC` polling during high-speed prints.
 
-### 5. Telemetry & Diagnostics
+### 5. Chip-Reset Check and STATUS-Pin Fault Interlock
+
+**Chip-reset check (always on).** Before `SYNC_START` changes anything, it reads `CHIPINFO_SI_TYPE` and `MOTOR_TYPE_N_POLE_PAIRS` on both drivers. It refuses to arm, with an error naming the driver, if:
+- a chip does not read `0x34363731` ("4671");
+- its `MOTOR_TYPE_N_POLE_PAIRS` differs from what the host configured (`0x00020032` for a 50-pole-pair stepper). The power-on value `0x00000001` is reported as a chip reset, for example after a brownout;
+- the leader and follower report different motor types or pole pairs.
+
+A reset chip has also lost its encoder alignment, so the fix is `FIRMWARE_RESTART`, not just `SYNC_START` again.
+
+**STATUS-pin fault interlock (`status_interlock: True`, off by default).** The TMC4671 STATUS output asserts when `STATUS_FLAGS & STATUS_MASK` is non-zero. It is the same pin as the homing `diag_pin`, so the interlock needs `diag_pin` set in both `[tmc4671]` sections.
+- While sync is active, `STATUS_MASK` holds only bit 26, `ADC_I_CLIPPED`. Datasheet Rev 2.08 §5 (pp. 67–69) calls the limiter and PWM flags "usual operation" and ADC clipping "a good indicator of wrong or faulty behavior". `aenc_clipped` is left out because the Ouroboros uses an ABN encoder.
+- Homing moves still switch to the homing mask. The homing helper now restores the running mask afterwards instead of writing 0. Pin edges during homing, and for 50 ms after, are not treated as faults, and a pin still asserted after that window trips.
+- `SYNC_STOP` restores `STATUS_MASK = 0`.
+- When the pin asserts during sync, the host shuts the printer down, which stops TIM6 and drops the enable pins. The pin is watched with Klipper's standard `buttons` polling. That polls every 2 ms with a two-sample debounce, so the expected reaction is roughly 5–20 ms including USB and host scheduling. This is an estimate, not a measurement, and much slower than FOCI's microsecond EXTI path.
+- `SYNC_START` refuses to arm if the pin already reads asserted once the fault mask is set, because that means either a fault is present or `diag_pin` has the wrong polarity, in which case the interlock could never fire.
+- Before enabling it, check on the bench that `diag_pin` polarity is right: homing with the virtual endstop must trigger correctly. Also check that a forced ADC clip trips it, and that normal fast moves do not.
+
+### 6. Telemetry & Diagnostics
 The synchronization loop exposes full diagnostic telemetry to the Kalico host without blocking the real-time C loop. Run `DUMP_SYNC_<NAME>` (or the `AWD_DUMP_STATS` macro) at any time. The example below is illustrative, not a measurement; its ISR figures sit just above the computed 4.0625 MHz bus time for this configuration (`position_equalizer` with both feedforward terms on).
 
 ```
