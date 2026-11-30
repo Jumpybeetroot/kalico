@@ -1176,8 +1176,11 @@ been enabled (also see the
 `SET_INPUT_SHAPER [SHAPER_FREQ_X=<shaper_freq_x>]
 [SHAPER_FREQ_Y=<shaper_freq_y>] [DAMPING_RATIO_X=<damping_ratio_x>]
 [DAMPING_RATIO_Y=<damping_ratio_y>] [SHAPER_TYPE=<shaper>]
-[SHAPER_TYPE_X=<shaper_type_x>] [SHAPER_TYPE_Y=<shaper_type_y>]`:
-Modify input shaper parameters. Note that SHAPER_TYPE parameter resets
+[SHAPER_TYPE_X=<shaper_type_x>] [SHAPER_TYPE_Y=<shaper_type_y>]
+[SMOOTHER_WINDOW_X=<window>] [SMOOTHER_WINDOW_Y=<window>]`:
+Modify input shaper parameters. `SMOOTHER_WINDOW_X/Y` set the smoothing
+window of the `smooth_flatness` smoother in belt periods (0.30 to 1.50,
+default 0.70); other shapers ignore it. Note that SHAPER_TYPE parameter resets
 input shaper for both X and Y axes even if different shaper types have
 been configured in [input_shaper] section. SHAPER_TYPE cannot be used
 together with either of SHAPER_TYPE_X and SHAPER_TYPE_Y parameters.
@@ -1826,7 +1829,9 @@ frequency response is calculated (across all probe points) and written into
 `SHAPER_CALIBRATE [AXIS=<axis>] [NAME=<name>] [FREQ_START=<min_freq>]
 [FREQ_END=<max_freq>] [ACCEL_PER_HZ=<accel_per_hz>] [HZ_PER_SEC=<hz_per_sec>]
 [CHIPS=<chip_name>] [MAX_SMOOTHING=<max_smoothing>] [INPUT_SHAPING=<0:1>]
-[SHAPERS=<shaper>[,<shaper>...]] [FREQ_SPREAD=<fraction>]`:
+[SHAPERS=<shaper>[,<shaper>...]] [FREQ_SPREAD=<fraction>]
+[USABLE_ACCEL=<0:1>] [MAPPED_SPREAD=<fraction>] [BED_SPREAD=<fraction>]
+[MAX_MOTOR_ACCEL=<factor>]`:
 Similarly to `TEST_RESONANCES`, runs the resonance test as configured, and tries
 to find the optimal parameters for the input shaper for the requested axis
 (or both X and Y axes if `AXIS` parameter is unset). If `MAX_SMOOTHING` is unset,
@@ -1847,7 +1852,28 @@ auto-tuned by default. `FREQ_SPREAD` is the `+/-` fraction by which the
 resonance frequency varies across the bed (for example `0.123`); when
 set, every candidate is scored on its worst case over that spread. If
 unset, it is `0.123` for the `smooth_flatness*` smoothers and `0` for
-all others.
+all others. `USABLE_ACCEL=1` additionally prints a toolhead-side
+acceleration recommendation: corner rounding and ringing as the toolhead
+sees them, anchored to `smooth_mzv` at its stock `max_accel` on an
+unmapped bed, with the best smoothing window for `smooth_flatness`. It
+does not change the stock results. `MAPPED_SPREAD` is the `+/-` belt
+frequency error a belt-frequency map leaves and `BED_SPREAD` the spread
+of an unmapped bed (defaults: taken from `[belt_frequency_map]` if
+there is one, otherwise no map and `0.123`); `MAX_MOTOR_ACCEL` is the
+largest motor acceleration, as a multiple of the commanded one, a
+window may ask for (default 2.0).
+
+### [belt_frequency_map]
+
+The following command is available when a
+[belt_frequency_map config section](Config_Reference.md#belt_frequency_map)
+is enabled.
+
+#### BELT_FREQUENCY_MAP
+`BELT_FREQUENCY_MAP [X=<x>] [Y=<y>]`: Reports the mapped belt frequency
+of both axes at the given bed position (default: the current toolhead
+position), the spread of the map, and the residual error it is assumed
+to leave.
 
 ### [belt_frequency_check]
 

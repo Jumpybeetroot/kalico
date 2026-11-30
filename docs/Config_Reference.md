@@ -2222,6 +2222,12 @@ the [command reference](G-Codes.md#input_shaper).
 #   to improve vibration suppression. Default value is 0.1 which is a
 #   good all-round value for most printers. In most circumstances this
 #   parameter requires no tuning and should not be changed.
+#smoother_window_x:
+#smoother_window_y:
+#   Smoothing window of the smooth_flatness smoother, in belt periods
+#   (0.30 to 1.50). A shorter window rounds corners less, lets more of
+#   a belt frequency error through as ringing and raises the motor
+#   acceleration. Other shapers ignore it. The default is 0.70.
 ```
 
 ### [adxl345]
@@ -2437,6 +2443,31 @@ section of the measuring resonances guide for more information on
 ```
 
 ## Config file helpers
+
+### [belt_frequency_map]
+
+Belt resonance frequency of the X and Y axes by bed position. When
+present, the smooth_flatness smoother scales its belt-stretch term to
+the local frequency, the tmc4671_sync host feedforward table follows
+it, and SHAPER_CALIBRATE USABLE_ACCEL=1 takes its frequency spreads
+from it. See the
+[command reference](G-Codes.md#belt_frequency_map).
+
+```
+[belt_frequency_map]
+x_points:
+y_points:
+#   Bed coordinates (in mm, ascending) of the measured grid, one to
+#   eight values each. These parameters must be provided.
+freq_x:
+freq_y:
+#   Belt resonance frequency (in Hz) of each axis at every grid point,
+#   row by row: all x_points for the first y_points value, then for
+#   the second, and so on. These parameters must be provided.
+#residual_spread: 0.03
+#   Belt frequency error the map is assumed to leave, as a +/-
+#   fraction. The default is 0.03.
+```
 
 ### [belt_frequency_check]
 

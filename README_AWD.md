@@ -392,8 +392,8 @@ ff_max_torque_ma: 1000.0             # clamp, trimmed against burst current as b
 ff_table_rotor_ma_per_m_s2: 5.9      # rotor inertia: mA per m/s^2 of motor (belt) acceleration
 ff_table_load_x_ma_per_m_s2: 2.7     # this motor's share of the X load: mA per m/s^2 of X
 ff_table_load_y_ma_per_m_s2: 6.9     # ... and of the Y load
-ff_table_belt_freq_x: 128.0          # belt frequency the input smoother is tuned to on X (Hz)
-ff_table_belt_freq_y: 98.0
+ff_table_belt_freq_x: 128.0          # belt frequency the input smoother is tuned to on X (Hz);
+ff_table_belt_freq_y: 98.0           # optional with a [belt_frequency_map], which is then followed
 #ff_table_damping_ratio_x: 0.05
 #ff_table_damping_ratio_y: 0.05
 #ff_table_polarity: auto             # auto | same | opposite, see below
@@ -426,7 +426,7 @@ Entries are sent on their own command queue, paced so at most about 20 are queue
 **Limits.**
 
 - CoreXY and Cartesian only; `SYNC_START` refuses anything else before it changes any state. The Leader must be a `stepper_x*` or `stepper_y*` driver.
-- One belt frequency per axis. The frequency changes across the bed (about ±12% corner to centre on an AWD CoreXY); a map by position is not implemented.
+- Without a `[belt_frequency_map]` the load models use one belt frequency per axis, although it changes across the bed (about ±12% corner to centre on an AWD CoreXY). With a map they follow it.
 - `[tmc4671_sync]` still needs a Leader/Follower pair, so a 2WD machine cannot use it yet.
 - About 1000 entries per second per board are sent from Python. That host load, the USB message rate and the alignment of entry clocks with the step stream are unmeasured. `ff_table_entry_ticks: 2` halves the rate.
 
@@ -447,6 +447,75 @@ SHAPER_CALIBRATE AXIS=X SHAPERS=smooth_mzv,smooth_ei,smooth_flatness_zvd,smooth_
 ```
 
 `FREQ_SPREAD` is the `±` fraction the belt frequency varies across the bed (from the 3×3 map). Left unset, it is `0.123` for the `smooth_flatness*` smoothers and `0` for all others, which keeps stock results unchanged.
+
+### Usable acceleration on the toolhead side (`SHAPER_CALIBRATE USABLE_ACCEL=1`)
+
+Stock calibration suggests `max_accel` from the kernel sent to the motor. That cannot reward a kernel that puts the belt stretch back: the stretch term adds `2/ω²` to the motor-side second moment although the belt takes exactly that away again before the toolhead. `USABLE_ACCEL=1` adds a second, toolhead-side recommendation (`klippy/extras/usable_accel.py`). Stock results are not changed by it.
+
+```
+SHAPER_CALIBRATE AXIS=Y USABLE_ACCEL=1 [MAPPED_SPREAD=0.03] [BED_SPREAD=0.123] [MAX_MOTOR_ACCEL=2.0]
+python3 scripts/calibrate_shaper.py resonances_y.csv --usable_accel --mapped_spread 0.03
+```
+
+**The anchor.** `smooth_mzv`, as stock calibration fits it, at its stock `max_accel`, on a bed whose belt frequency is not mapped (`BED_SPREAD`, default ±12.3%). It scores exactly its stock number; everything else is relative to it.
+
+**The rule.** The usable acceleration of a kernel is the highest one at which it
+
+- rounds a corner no more than the anchor does at its stock recommendation (toolhead-side second moment: the motor-side one minus `2/ω²`, worst case over the frequency error), and
+- rings no more, in microns, than the anchor does there (residual vibration × belt stretch, worst case over the frequency error and ±0.02 of damping ratio).
+
+A fixed kernel sees the whole bed spread. `smooth_flatness` sees `MAPPED_SPREAD`, the error a [belt-frequency map](#belt-frequency-map-belt_frequency_map) leaves, because its stretch term follows the map; without a map it sees the whole bed too. Its smoothing window is then chosen for the highest usable acceleration, within `MAX_MOTOR_ACCEL` (the motor acceleration a window may ask for as a multiple of the commanded one, default 2.0).
+
+**What it says on a clean 100 Hz resonance** (synthetic data, damping ratio 0.05; anchor 31,000 mm/s²):
+
+| Belt frequency known to | Best window (belt periods) | Usable accel | Limited by |
+|---|---|---|---|
+| ±12.3% (no map) | 0.85 | 35,000 (1.1×) | ringing |
+| ±5% | 0.65 | 65,700 (2.1×) | ringing |
+| ±3% | 0.60 | 90,500 (2.9×) | rounding |
+| ±2% | 0.60 | 97,800 (3.2×) | rounding (window held by `MAX_MOTOR_ACCEL`) |
+
+So the map is what buys acceleration: without it the stretch-compensating kernel is no better than `smooth_mzv`, and the double-zero `smooth_flatness_zvd` scores about half the anchor because it rounds more. Apply a recommendation with `smoother_window_x` / `smoother_window_y` (below).
+
+These figures assume one belt mode per axis, a linear belt, and a drive that follows its command (see the feedforward sections). They are not measured on a machine.
+
+### Belt-frequency map (`[belt_frequency_map]`)
+
+On a CoreXY the free belt lengths change with the toolhead position, so the belt frequency of an axis is not one number. `[belt_frequency_map]` holds a measured grid (up to 8×8; a 3×3 from `TEST_RESONANCES` at nine bed positions is the usual start, and `scripts/analyze_awd_resonances.py` reads such a set):
+
+```
+[belt_frequency_map]
+x_points: 30, 150, 270
+y_points: 30, 150, 270
+freq_x: 131.0, 128.0, 131.2,     # first row: y = 30, x ascending
+        126.1, 122.4, 126.0,
+        130.8, 127.9, 131.1
+freq_y: 101.5, 104.0, 101.3,
+         96.2,  98.7,  96.0,
+        101.4, 103.8, 101.6
+#residual_spread: 0.03           # belt frequency error the map leaves (+/- fraction)
+```
+
+Between grid points the map interpolates belt compliance (`1/f²`), which is what grows with free belt length. `BELT_FREQUENCY_MAP [X=] [Y=]` reports the mapped frequencies at a position (default: the toolhead). Three things use the map:
+
+- **The smoother.** With `shaper_type: smooth_flatness` the step generator scales the belt-stretch term by `(shaper_freq / f_local)²` at the toolhead position (`klippy/chelper/kin_shaper.c`). The smoothing window and the damping term keep their configured values; the bell the toolhead follows is unchanged, so extruder synchronisation is unaffected. Other smoothers, including `smooth_flatness_zvd` and `smooth_flatness_ei`, do not use the map. Without a map nothing changes and nothing extra is computed.
+- **The host feedforward table.** Its load models follow the local frequency, and `ff_table_belt_freq_x/y` become optional.
+- **`SHAPER_CALIBRATE USABLE_ACCEL=1`**, which takes `MAPPED_SPREAD` from `residual_spread` and `BED_SPREAD` from the spread of the grid unless they are given.
+
+`residual_spread` is your estimate of what the map leaves: measurement resolution, interpolation between points, and drift with temperature and belt tension. The [pre-print belt-frequency check](#pre-print-belt-frequency-check-belt_frequency_check) catches drift at one position.
+
+**Smoothing window.** `smooth_flatness` takes its window as an option, in belt periods (default 0.70, range 0.30 to 1.50):
+
+```
+[input_shaper]
+shaper_type_y: smooth_flatness
+shaper_freq_y: 98.7
+smoother_window_y: 0.60
+```
+
+`SET_INPUT_SHAPER SMOOTHER_WINDOW_Y=0.60` changes it at run time. A shorter window rounds corners less, lets more of a frequency error through as ringing, and raises the motor acceleration (kernel L1 norm: 1.17× at 0.70, 1.64× at 0.60, 2.0× at 0.55, 3.2× at 0.45).
+
+Not hardware-verified. The step generator code was compiled and tested as a small library built from the `klippy/chelper` sources; the full helper library does not build on the development machine, so it has not run inside a live Klipper.
 
 ### Feedforward acceleration coverage
 
