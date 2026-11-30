@@ -6,17 +6,20 @@ check that failed.
 """
 
 import ctypes
+import importlib.util
 import pathlib
 import subprocess
-import sys
 import tempfile
 
 import pytest
 
 REPO = pathlib.Path(__file__).parents[1]
-sys.path.insert(0, str(REPO / "klippy" / "extras"))
-
-import tmc4671_sync  # noqa: E402
+# Loaded by path under its own name: adding klippy/extras to sys.path would change how
+# the other test files resolve their imports
+_spec = importlib.util.spec_from_file_location(
+    "tmc4671_sync_ff_table_test", REPO / "klippy" / "extras" / "tmc4671_sync.py")
+tmc4671_sync = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(tmc4671_sync)
 
 REST = 480000  # clock ticks per sync tick: 1 kHz at 480 MHz
 
@@ -68,10 +71,14 @@ static void queue(uint32_t clock, int32_t vel, int16_t trq) {
   uint32_t a[4] = { 1, clock, (uint32_t)vel, (uint32_t)(int32_t)trq };
   command_tmc4671_sync_queue_ff(a);
 }
-static void table(int enable, int max_gap) {
-  uint32_t a[3] = { 1, (uint32_t)enable, (uint32_t)max_gap };
+// polarity: 0 = learn, 1 = same sign, 2 = opposite sign
+static void table_pol(int enable, int max_gap, int polarity, int guard_ticks) {
+  uint32_t a[6] = { 1, (uint32_t)enable, (uint32_t)max_gap, (uint32_t)polarity,
+                    (uint32_t)guard_ticks, 16 };
   command_tmc4671_sync_config_ff_table(a);
 }
+// Most scenarios fix the polarity so they test the queue alone
+static void table(int enable, int max_gap) { table_pol(enable, max_gap, 1, 8); }
 static int queued(void) { return (sync_global->ffq_tail - sync_global->ffq_head) & TMC_SYNC_FF_QUEUE_MASK; }
 // Fresh sync object in position_equalizer mode with the mode gate already open at clock t0
 static void setup(uint32_t t0, int32_t max_vel, uint16_t max_trq) {
@@ -238,6 +245,60 @@ int test_mode_gate_and_stop(void) {
   return 0;
 }
 
+// The ISR learns which way the table's sign maps to the drive's counts, plays nothing
+// until it knows, and gives up on a table that keeps disagreeing with the motion
+int test_polarity(int host_sign, int count_dir) {
+  uint32_t t0 = 120 * REST;
+  setup(t0, 100000, 2000);
+  table_pol(1, 16, 0, 8);
+  for (uint32_t i = 0; i < 24; i++) queue(t0 + i * REST, host_sign * 300, (int16_t)(host_sign * 30));
+  // Stationary drive: a table value alone teaches nothing and is not played
+  tick(t0);
+  if (sync_global->ff_table_polarity != 0 || ff_writes != 0) return -1;
+  // The drive moves: after TMC_SYNC_FF_LEARN_TICKS agreeing ticks the polarity is known
+  uint32_t k = 1;
+  for (; k <= TMC_SYNC_FF_LEARN_TICKS; k++) {
+    if (sync_global->ff_table_polarity != 0) return -2;
+    reg_l_pos += (uint32_t)(count_dir * 100); tick(t0 + k * REST);
+  }
+  if (sync_global->ff_table_polarity != host_sign * count_dir) return -3;
+  // Offsets follow the drive's own count direction whatever sign the host used
+  if (wr_vel_l != count_dir * 300 || wr_vel_f != count_dir * 300) return -4;
+  if (wr_trq_l != count_dir * 30 || wr_trq_f != count_dir * 30) return -5;
+  // A reversal seen one tick late is tolerated...
+  reg_l_pos -= (uint32_t)(count_dir * 100); tick(t0 + k * REST); k++;
+  if (sync_global->ff_table_fault) return -6;
+  reg_l_pos += (uint32_t)(count_dir * 100); tick(t0 + k * REST); k++;
+  if (sync_global->ff_table_mismatch_ticks != 0) return -7;
+  // ...slow motion is not judged...
+  for (int i = 0; i < 12; i++) { reg_l_pos -= (uint32_t)(count_dir * 5); tick(t0 + k * REST); k++; }
+  if (sync_global->ff_table_fault) return -8;
+  for (uint32_t i = 24; i < 40; i++) queue(t0 + i * REST, host_sign * 300, (int16_t)(host_sign * 30));
+  // ...but eight ticks of the drive moving against the table trip the guard
+  for (int i = 0; i < 8; i++) { reg_l_pos -= (uint32_t)(count_dir * 100); tick(t0 + k * REST); k++; }
+  if (!sync_global->ff_table_fault) return -9;
+  if (wr_vel_l != 0 || wr_vel_f != 0 || wr_trq_l != 0 || wr_trq_f != 0) return -10;
+  if (sync_global->ff_table_underruns != 0) return -11;  // a tripped guard is not an underrun
+  ff_writes = 0;
+  reg_l_pos += (uint32_t)(count_dir * 100); tick(t0 + k * REST); k++;
+  if (ff_writes != 0) return -12;                        // and the table stays ignored
+  // Reconfiguring (or SYNC_START) clears the fault and the learned polarity
+  table_pol(1, 16, 0, 8);
+  if (sync_global->ff_table_fault || sync_global->ff_table_polarity != 0) return -13;
+  // A fixed polarity is used from the first tick and still guarded
+  table_pol(1, 16, 2, 8);
+  if (sync_global->ff_table_polarity != -1) return -14;
+  queue(t0 + k * REST, 200, 20); queue(t0 + (k + 1) * REST, 200, 20);
+  tick(t0 + k * REST);
+  if (wr_vel_l != -200 || wr_trq_l != -20) return -15;
+  // guard_ticks = 0 turns the guard off
+  table_pol(1, 16, 1, 0);
+  for (uint32_t i = 0; i < 30; i++) queue(t0 + (k + 2 + i) * REST, 300, 30);
+  for (int i = 0; i < 20; i++) { reg_l_pos -= 100; tick(t0 + (k + 2 + (uint32_t)i) * REST); }
+  if (sync_global->ff_table_fault) return -16;
+  return 0;
+}
+
 // Switching the source back to the in-ISR differences zeroes what the table left live
 int test_disable_zeroes(void) {
   uint32_t t0 = 100 * REST;
@@ -326,6 +387,14 @@ def test_ff_table_isr_scenario(lib, scenario):
     assert func() == 0
 
 
+@pytest.mark.parametrize("host_sign", [1, -1])
+@pytest.mark.parametrize("count_dir", [1, -1])
+def test_ff_table_learns_its_polarity_and_guards_it(lib, host_sign, count_dir):
+    lib.test_polarity.argtypes = [ctypes.c_int, ctypes.c_int]
+    lib.test_polarity.restype = ctypes.c_int
+    assert lib.test_polarity(host_sign, count_dir) == 0
+
+
 @pytest.mark.parametrize("phase", [0, REST // 4, REST // 2 - 1])
 @pytest.mark.parametrize("t0", [10 * REST, 0xFFFFFFFF - 2 * REST + 12345])
 def test_ff_table_interpolates_at_mid_tick_across_clock_wrap(lib, t0, phase):
@@ -341,6 +410,12 @@ def test_host_table_helpers_clamp_to_the_protocol_ranges():
     assert tmc4671_sync.clamp_ff_table_entry(12.4, -7.6) == (12, -8)
     assert tmc4671_sync.clamp_ff_table_entry(5e9, 5e9) == (1000000, 2750)
     assert tmc4671_sync.clamp_ff_table_entry(-5e9, -5e9) == (-1000000, -2750)
+
+
+def test_host_polarity_names_match_the_firmware_codes():
+    assert tmc4671_sync.FF_TABLE_POLARITIES == {"auto": 0, "same": 1, "opposite": 2}
+    src = (REPO / "src" / "tmc4671_sync.c").read_text()
+    assert "// 0 = learn, 1 = same sign, 2 = opposite sign" in src
 
 
 def test_firmware_and_host_agree_on_the_table_constants():

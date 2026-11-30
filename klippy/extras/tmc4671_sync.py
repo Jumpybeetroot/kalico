@@ -189,6 +189,32 @@ def calc_equalizer_hardening_params(
 FF_TABLE_QUEUE_SIZE = 32            # src/tmc4671_sync.c TMC_SYNC_FF_QUEUE_SIZE
 FF_TABLE_MAX_GAP_TICKS = 64         # src/tmc4671_sync.c TMC_SYNC_FF_MAX_GAP_TICKS
 FF_TABLE_DEFAULT_MAX_GAP_TICKS = 16
+FF_TABLE_DEFAULT_GUARD_TICKS = 8    # disagreeing ticks before the MCU drops the table
+FF_TABLE_DEFAULT_MIN_DELTA_COUNTS = 16  # about 10 mm/s at 1 kHz and 40 mm per turn
+# How the sign of a table value maps to the drive's count direction
+FF_TABLE_POLARITIES = {"auto": 0, "same": 1, "opposite": 2}
+FF_SOURCES = ("internal", "host_table")
+FF_TABLE_QUEUE_MSG = "tmc4671_sync_queue_ff oid=%c clock=%u vel=%i torque=%hi"
+
+
+def load_ff_table_module():
+    """The host table generator (klippy/extras/tmc4671_ff_table.py).
+
+    Imported on first use, and by path when this file was itself loaded by path
+    (the tests and the simulator do that), so it stays a plain sibling module.
+    """
+    try:
+        from . import tmc4671_ff_table
+        return tmc4671_ff_table
+    except ImportError:
+        import importlib.util
+        import os
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "tmc4671_ff_table.py")
+        spec = importlib.util.spec_from_file_location("tmc4671_ff_table", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
 FF_TABLE_MAX_VEL = 1000000          # same ceiling as ff_max_velocity_rpm
 FF_TABLE_MAX_TORQUE_LSB = 2750      # 3.5 A at 1.272 mA/LSB, the MCU hard ceiling
 
@@ -486,6 +512,46 @@ class TMC4671Sync:
         self._ff_accel_gain_q16_requested = 0
         self.ff_torque_headroom_lsb = 0
         self.ff_table_enabled = False
+        # Host-computed feedforward table (off unless ff_source: host_table)
+        self.ff_source = config.getchoice(
+            "ff_source", {k: k for k in FF_SOURCES}, "internal")
+        self.ff_table_rotor_ma_per_m_s2 = config.getfloat(
+            "ff_table_rotor_ma_per_m_s2", 0.0, minval=0.0, maxval=200.0)
+        self.ff_table_load_x_ma_per_m_s2 = config.getfloat(
+            "ff_table_load_x_ma_per_m_s2", 0.0, minval=0.0, maxval=200.0)
+        self.ff_table_load_y_ma_per_m_s2 = config.getfloat(
+            "ff_table_load_y_ma_per_m_s2", 0.0, minval=0.0, maxval=200.0)
+        self.ff_table_belt_freq_x = config.getfloat(
+            "ff_table_belt_freq_x", None, above=0.0)
+        self.ff_table_belt_freq_y = config.getfloat(
+            "ff_table_belt_freq_y", None, above=0.0)
+        self.ff_table_damping_ratio_x = config.getfloat(
+            "ff_table_damping_ratio_x", 0.05, minval=0.0, maxval=1.0)
+        self.ff_table_damping_ratio_y = config.getfloat(
+            "ff_table_damping_ratio_y", 0.05, minval=0.0, maxval=1.0)
+        self.ff_table_polarity = config.getchoice(
+            "ff_table_polarity", {k: k for k in FF_TABLE_POLARITIES}, "auto")
+        self.ff_table_entry_ticks = config.getint(
+            "ff_table_entry_ticks", 1, minval=1, maxval=8)
+        self.ff_table_time_offset = config.getfloat(
+            "ff_table_time_offset", 0.0, minval=-0.005, maxval=0.005)
+        if self.ff_source == "host_table":
+            if self.sync_mode != SYNC_MODE_POSITION_EQUALIZER:
+                raise config.error(
+                    f"[tmc4671_sync {self.name}]: ff_source: host_table needs "
+                    f"sync_mode: position_equalizer")
+            for axis in ("x", "y"):
+                load = getattr(self, f"ff_table_load_{axis}_ma_per_m_s2")
+                if load > 0.0 and getattr(self, f"ff_table_belt_freq_{axis}") is None:
+                    raise config.error(
+                        f"[tmc4671_sync {self.name}]: ff_table_load_{axis}_ma_per_m_s2 "
+                        f"needs ff_table_belt_freq_{axis} (the belt frequency the "
+                        f"input smoother is tuned to on that axis)")
+        self._ff_table_gen = None
+        self._ff_table_sender = None
+        self._ff_table_samplers = None
+        self._ff_table_sampler_factory = None   # tests replace the C sampler here
+        self._ff_table_error = None
         self._isr_max_carry = 0
         self._ff_vel_pole_ratio_cfg = config.getfloat(
             "ff_vel_pole_ratio", None, above=0.0)
@@ -721,9 +787,18 @@ class TMC4671Sync:
                 f"servo following error it removes returns. Lower max_accel, "
                 f"or raise FF_MAX_MA if the burst headroom allows.")
 
+    def _ff_table_torque_requested(self):
+        """True when the host table is the source and has a torque gain set."""
+        return (self.ff_source == "host_table"
+                and (self.ff_table_rotor_ma_per_m_s2 > 0.0
+                     or self.ff_table_load_x_ma_per_m_s2 > 0.0
+                     or self.ff_table_load_y_ma_per_m_s2 > 0.0))
+
     def _ff_torque_requested(self):
-        """True when ACCEL_FF and FF_MAX_MA both ask for torque feedforward."""
-        return (self._ff_accel_gain_q16_requested > 0
+        """True when torque feedforward is asked for: ACCEL_FF (or a host-table
+        torque gain) together with FF_MAX_MA."""
+        return ((self._ff_accel_gain_q16_requested > 0
+                 or self._ff_table_torque_requested())
                 and self._ff_max_torque_lsb_requested > 0)
 
     def _ff_torque_blocked_reason(self):
@@ -804,17 +879,24 @@ class TMC4671Sync:
             "follower": self._driver_torque_limit(self.follower, read_live),
         }
 
-    def set_ff_table(self, enable, max_gap_ticks=FF_TABLE_DEFAULT_MAX_GAP_TICKS):
+    def set_ff_table(self, enable, max_gap_ticks=FF_TABLE_DEFAULT_MAX_GAP_TICKS,
+                     polarity="auto", guard_ticks=FF_TABLE_DEFAULT_GUARD_TICKS,
+                     min_delta_counts=FF_TABLE_DEFAULT_MIN_DELTA_COUNTS):
         """Select the MCU feedforward source: host table (True) or in-ISR differences.
 
-        The MCU empties its table queue on every call. The torque clamp sent by
-        tmc4671_sync_config_ff keeps applying to table values, so the burst-current
-        trim stays in force whichever source is active.
+        The MCU empties its table queue and forgets the learned polarity on every
+        call. The torque clamp sent by tmc4671_sync_config_ff keeps applying to
+        table values, so the burst-current trim stays in force whichever source
+        is active.
         """
         max_gap_ticks = clamp_ff_table_max_gap_ticks(max_gap_ticks)
         self.ff_table_enabled = bool(enable)
-        self.cmd_sync_config_ff_table.send(
-            [self.sync_oid, 1 if self.ff_table_enabled else 0, max_gap_ticks])
+        self.cmd_sync_config_ff_table.send([
+            self.sync_oid, 1 if self.ff_table_enabled else 0, max_gap_ticks,
+            FF_TABLE_POLARITIES[polarity],
+            max(0, min(255, int(guard_ticks))),
+            max(1, min(65535, int(min_delta_counts))),
+        ])
 
     def queue_ff_entry(self, clock, vel_rpm, torque_lsb, minclock=0):
         """Queue one host-computed feedforward entry for MCU clock ``clock``.
@@ -837,9 +919,170 @@ class TMC4671Sync:
         params = self.get_ff_table_status()
         if not isinstance(params, dict):
             return "Feedforward table: on (no status from MCU)\n"
-        return ("Feedforward table: on, queued=%d applied=%d underruns=%d rejected=%d\n"
+        polarity = {1: "same", 2: "opposite"}.get(params.get('polarity', 0), "not learned yet")
+        fault = (" GUARD TRIPPED (table ignored: its sign kept disagreeing with the"
+                 " drive's motion)" if params.get('fault', 0) else "")
+        host = ""
+        if self._ff_table_error is not None:
+            host = " HOST GENERATOR STOPPED (%s)" % (self._ff_table_error,)
+        elif self._ff_table_sender is not None:
+            host = " sent=%d" % (self._ff_table_sender.sent,)
+            if self._ff_table_gen is not None and self._ff_table_gen.jumps:
+                host += " position_jumps=%d" % (self._ff_table_gen.jumps,)
+        return ("Feedforward table: on, queued=%d applied=%d underruns=%d rejected=%d "
+                "polarity=%s%s%s\n"
                 % (params.get('queued', 0), params.get('applied', 0),
-                   params.get('underruns', 0), params.get('rejected', 0)))
+                   params.get('underruns', 0), params.get('rejected', 0), polarity,
+                   fault, host))
+
+    # ------------------------------------------------------------------
+    # Host-computed feedforward table (ff_source: host_table)
+    # ------------------------------------------------------------------
+
+    def _resolve_ff_table_setup(self):
+        """Steppers, kinematics and belt model for the table generator.
+
+        Raises printer.command_error when the machine is not one the generator
+        can model, so SYNC_START can refuse before it changes anything.
+        """
+        def fail(msg):
+            return self.printer.command_error(
+                f"TMC4671 Sync '{self.name}': ff_source: host_table {msg}")
+        toolhead = self._lookup_optional('toolhead')
+        get_kin = getattr(toolhead, 'get_kinematics', None)
+        if get_kin is None:
+            raise fail("needs a toolhead")
+        kin = get_kin()
+        kin_module = type(kin).__module__.rsplit('.', 1)[-1]
+        supported = load_ff_table_module().SUPPORTED_KINEMATICS
+        if kin_module not in supported:
+            raise fail(f"supports {' and '.join(supported)} kinematics, "
+                       f"not {kin_module}")
+        steppers = {s.get_name(): s for s in kin.get_steppers()}
+        for name in ("stepper_x", "stepper_y"):
+            if name not in steppers:
+                raise fail(f"could not find {name}")
+        if self.leader_name.startswith("stepper_x"):
+            own, own_axis = steppers["stepper_x"], 0
+        elif self.leader_name.startswith("stepper_y"):
+            own, own_axis = steppers["stepper_y"], 1
+        else:
+            raise fail(f"cannot tell which belt Leader '{self.leader_name}' "
+                       f"drives (expected a stepper_x* or stepper_y* name)")
+        if kin_module == "corexy":
+            # stepper_x runs the x+y belt, stepper_y the x-y belt
+            load_signs = (1.0, 1.0) if own_axis == 0 else (1.0, -1.0)
+        else:
+            load_signs = (1.0, 0.0) if own_axis == 0 else (0.0, 1.0)
+        return {
+            "toolhead": toolhead, "kinematics": kin_module,
+            "own": own, "a": steppers["stepper_x"], "b": steppers["stepper_y"],
+            "load_signs": load_signs,
+            # A load gain of 0 makes the frequency irrelevant; 100 Hz is a placeholder
+            "belt": ((self.ff_table_belt_freq_x or 100.0, self.ff_table_damping_ratio_x),
+                     (self.ff_table_belt_freq_y or 100.0, self.ff_table_damping_ratio_y)),
+        }
+
+    def _make_ff_table_samplers(self, setup):
+        """sample(start_time, step_time, count) callables for own, A and B."""
+        if self._ff_table_sampler_factory is not None:
+            return tuple(self._ff_table_sampler_factory(setup[k]) for k in ("own", "a", "b"))
+        import chelper
+        ffi_main, ffi_lib = chelper.get_ffi()
+        scratch = {"size": 0, "buf": None}
+
+        def make(stepper):
+            sk = stepper.get_stepper_kinematics()
+
+            def sample(start_time, step_time, count):
+                if scratch["size"] < count:
+                    scratch["buf"] = ffi_main.new("double[]", count)
+                    scratch["size"] = count
+                n = ffi_lib.itersolve_sample_positions(
+                    sk, start_time, step_time, count, scratch["buf"])
+                return list(scratch["buf"][0:n])
+            return sample
+        return tuple(make(setup[k]) for k in ("own", "a", "b"))
+
+    @staticmethod
+    def _ff_table_max_speed(toolhead, mod):
+        """Fastest planned stepper speed the generator still treats as motion."""
+        try:
+            max_velocity = float(getattr(toolhead, 'max_velocity'))
+        except (AttributeError, TypeError, ValueError):
+            return mod.MAX_SPEED_MM_S
+        # A CoreXY belt moves up to sqrt(2) faster than the toolhead; leave margin
+        # for the input smoother's pre-lead on top.
+        return max(100.0, 3.0 * max_velocity)
+
+    def _start_ff_table(self, setup):
+        """Turn the MCU table on and start streaming entries (sync is running)."""
+        mod = load_ff_table_module()
+        mcu = self.leader.mcu_tmc.tmc_spi.spi.get_mcu()
+        tick = 1.0 / float(self.sync_rate)
+        vel_per_mm_s = (60.0 / self.equalizer_rotation_distance
+                        * self.ff_vel_pole_ratio * self.ff_pos_poles)
+        loads = tuple(mod.PlannedLoad(freq, zeta) for freq, zeta in setup["belt"])
+        gen = mod.FFTableGenerator(
+            tick, vel_per_mm_s, self.ff_velocity_gain,
+            self.ff_table_rotor_ma_per_m_s2,
+            (self.ff_table_load_x_ma_per_m_s2, self.ff_table_load_y_ma_per_m_s2),
+            setup["load_signs"], loads, self.equalizer_current_scale_ma_lsb,
+            lambda: self.ff_max_torque_lsb, kinematics=setup["kinematics"],
+            entry_ticks=self.ff_table_entry_ticks,
+            time_offset=self.ff_table_time_offset,
+            max_speed=self._ff_table_max_speed(setup["toolhead"], mod))
+        max_gap_ticks = clamp_ff_table_max_gap_ticks(
+            max(FF_TABLE_DEFAULT_MAX_GAP_TICKS, 4 * self.ff_table_entry_ticks))
+        sender = mod.FFTableSender(
+            lambda clock, vel, torque, minclock: self.queue_ff_entry(
+                clock, vel, torque, minclock=minclock),
+            mcu.print_time_to_clock,
+            mcu.seconds_to_clock(max_gap_ticks * tick))
+        self._ff_table_samplers = self._make_ff_table_samplers(setup)
+        start_time = setup["toolhead"].get_last_move_time()
+        gen.start(start_time, setup["own"].get_commanded_position(),
+                  setup["a"].get_commanded_position(),
+                  setup["b"].get_commanded_position())
+        self._ff_table_gen, self._ff_table_sender = gen, sender
+        self._ff_table_error = None
+        self.set_ff_table(True, max_gap_ticks=max_gap_ticks,
+                          polarity=self.ff_table_polarity)
+        self.printer.lookup_object('motion_queuing').register_flush_callback(
+            self._ff_table_flush)
+
+    def _stop_ff_table(self):
+        """Stop streaming entries (host side only; the MCU is told separately)."""
+        if self._ff_table_gen is None:
+            return
+        self._ff_table_gen.stop()
+        self._ff_table_gen = None
+        self._ff_table_sender = None
+        self._ff_table_samplers = None
+        try:
+            self.printer.lookup_object('motion_queuing').unregister_flush_callback(
+                self._ff_table_flush)
+        except Exception:
+            logging.exception("TMC4671 Sync '%s': could not unregister the "
+                              "feedforward table flush callback", self.name)
+
+    def _ff_table_flush(self, flush_time, step_gen_time):
+        """Motion flush callback: queue the entries up to the step generation time.
+
+        Never raises: a failure here must not break motion. The generator is
+        stopped instead, the MCU table then runs dry and zeroes the offsets.
+        """
+        gen = self._ff_table_gen
+        if gen is None or not self._is_sync_active:
+            return
+        try:
+            s_own, s_a, s_b = self._ff_table_samplers
+            self._ff_table_sender.push(gen.generate(s_own, s_a, s_b, step_gen_time))
+        except Exception as e:
+            self._ff_table_error = str(e) or type(e).__name__
+            logging.exception("TMC4671 Sync '%s': feedforward table generation "
+                              "failed; table stopped", self.name)
+            gen.stop()
 
     def _send_ff_config(self):
         self.cmd_sync_config_ff.send([
@@ -1221,14 +1464,19 @@ class TMC4671Sync:
         # Host-computed feedforward table (off by default; nothing sends entries yet)
         self.cmd_sync_config_ff_table = mcu.lookup_command(
             "tmc4671_sync_config_ff_table oid=%c enable=%c max_gap_ticks=%c"
+            " polarity=%c guard_ticks=%c min_delta=%hu"
         )
-        self.cmd_sync_queue_ff = mcu.lookup_command(
-            "tmc4671_sync_queue_ff oid=%c clock=%u vel=%i torque=%hi"
-        )
+        if self.ff_source == "host_table":
+            # Entries are paced with minclock, which stalls everything behind them
+            # on the same command queue: give them a queue of their own.
+            self.cmd_sync_queue_ff = mcu.lookup_command(
+                FF_TABLE_QUEUE_MSG, cq=mcu.alloc_command_queue())
+        else:
+            self.cmd_sync_queue_ff = mcu.lookup_command(FF_TABLE_QUEUE_MSG)
         self.cmd_sync_ff_table_status = mcu.lookup_query_command(
             "tmc4671_sync_ff_table_status oid=%c",
             "tmc4671_sync_ff_table_status_response oid=%c enable=%c queued=%c"
-            " applied=%u underruns=%u rejected=%u",
+            " polarity=%c fault=%c applied=%u underruns=%u rejected=%u",
             oid=self.sync_oid
         )
         self.cmd_sync_stop = mcu.lookup_command("tmc4671_sync_stop oid=%c")
@@ -1768,8 +2016,14 @@ class TMC4671Sync:
             toolhead = self.printer.lookup_object('toolhead', None)
             if toolhead is not None:
                 toolhead.wait_moves()
+        table_was_on = self._ff_table_gen is not None
+        self._stop_ff_table()
         try:
             self.cmd_sync_stop.send([self.sync_oid])
+            if table_was_on:
+                # tmc4671_sync_stop zeroed the offsets and emptied the queue;
+                # leave the source on the built-in default as well.
+                self.set_ff_table(False)
         finally:
             try:
                 self._disarm_status_interlock()
@@ -1833,6 +2087,12 @@ class TMC4671Sync:
             raise gcmd.error(f"TMC4671 Sync '{self.name}' not started: "
                              f"{self._ff_torque_refused_msg(reason)}")
 
+        # Refuse a machine the host feedforward table cannot model, also before
+        # anything is changed.
+        ff_table_setup = None
+        if self.ff_source == "host_table":
+            ff_table_setup = self._resolve_ff_table_setup()
+
         follower_unlinked = False
         sync_started = False
         try:
@@ -1883,8 +2143,11 @@ class TMC4671Sync:
             self._is_sync_active = True
             # STATUS_MASK is a direct register, so this needs no pause.
             self._arm_status_interlock()
+            if ff_table_setup is not None:
+                self._start_ff_table(ff_table_setup)
         except Exception:
             self._is_sync_active = False
+            self._stop_ff_table()
             try:
                 self._disarm_status_interlock()
             except Exception:

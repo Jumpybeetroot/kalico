@@ -407,6 +407,8 @@ typedef struct {
     int ff_table;           // host-computed feedforward played through the firmware table queue
     int ff_table_phase;     // ff_table: PWM steps between a sync tick and the entry clocks (0-24)
     int ff_table_entry_ticks; // ff_table: sync ticks between entries (1 = one entry per tick)
+    int ff_table_invert;    // ff_table: the host signs its values against the drive's counts
+    int ff_table_polarity;  // ff_table: 0 = firmware learns it, 1 = same sign, 2 = opposite
 } MachineCfg;
 
 typedef struct {
@@ -418,6 +420,8 @@ typedef struct {
     int table_applied;      // ff_table: sync ticks on which the firmware applied a table value
     int table_underruns;    // ff_table: firmware underrun counter at the end of the run
     int table_rejected;     // ff_table: entries the firmware refused
+    int table_polarity;     // ff_table: polarity the firmware ended with (+1 / -1, 0 = none)
+    int table_fault;        // ff_table: the firmware's sign guard tripped
 } MachineOut;
 
 static const MachineCfg *g_mach_cfg = NULL;
@@ -687,7 +691,8 @@ void run_sim_1d(
         uint32_t cgd[3] = { 1, div_thresh_lsb, div_ticks };
         command_tmc4671_sync_config_guard(cgd);
         if (g_mach_cfg && g_mach_cfg->ff_table) {
-            uint32_t ctb[3] = { 1, 1, 16 };
+            // max gap 16 ticks, guard 8 ticks, sign judged above 16 counts per tick
+            uint32_t ctb[6] = { 1, 1, 16, (uint32_t)g_mach_cfg->ff_table_polarity, 8, 16 };
             command_tmc4671_sync_config_ff_table(ctb);
         }
         uint32_t st[4] = { 1, 0, 480000, (uint32_t)latched_pos_off };
@@ -729,10 +734,18 @@ void run_sim_1d(
     const int ff_table = mc && mc->ff_table && !open_loop;
     const uint32_t tb_clock_base = ff_table ? 0xF8000000u : 0u;
     double tb_prev_x = 0.0, tb_prev_v = 0.0, tb_xh = 0.0, tb_vh = 0.0;
+    uint32_t tb_prev_tgt = 0;
+    int tb_has_prev_tgt = 0;
+    // A host whose sign convention is the opposite of the drive's count direction
+    const double tb_sign = (mc && mc->ff_table_invert) ? -1.0 : 1.0;
     if (ff_table && !enable_sync) {
         ffs.rest_time = 480000;
         ffs.ff_table_enable = 1;
         ffs.ff_table_max_gap_ticks = 16;
+        ffs.ff_table_polarity_cfg = (uint8_t)mc->ff_table_polarity;
+        ffs.ff_table_guard_ticks = 8;
+        ffs.ff_table_min_delta = 16;
+        tmc4671_ff_table_reset_polarity(&ffs);
         oid_slots[TB_SINGLE_OID] = &ffs;
     }
 
@@ -849,17 +862,26 @@ void run_sim_1d(
                 uint32_t qa[4] = {
                     enable_sync ? 1u : (uint32_t)TB_SINGLE_OID,
                     tb_clock_base + (uint32_t)(step + TB_LEAD_STEPS) * TB_CLOCK_PER_STEP,
-                    (uint32_t)(int32_t)llround(vel), (uint32_t)(int32_t)llround(trq) };
+                    (uint32_t)(int32_t)llround(tb_sign * vel),
+                    (uint32_t)(int32_t)llround(tb_sign * trq) };
                 command_tmc4671_sync_queue_ff(qa);
             }
             if (!enable_sync && (step % 25 == 0)) {
                 // Single motor: no sync ISR, so run the same table step at the same tick
                 int32_t v_ff = 0;
                 int16_t t_ff = 0;
-                if (tmc4671_ff_table_step(&ffs, sim_clock + ffs.rest_time / 2, &v_ff, &t_ff)) {
+                uint32_t tgt = (uint32_t)vtmc[0].pos_target;
+                int32_t delta_tgt = (int32_t)(tgt - tb_prev_tgt);
+                uint8_t hit = tmc4671_ff_table_step(&ffs, sim_clock + ffs.rest_time / 2,
+                                                    &v_ff, &t_ff);
+                int8_t pol = hit ? tmc4671_ff_table_polarity_step(
+                    &ffs, v_ff, delta_tgt, (uint8_t)tb_has_prev_tgt) : 0;
+                tb_prev_tgt = tgt; tb_has_prev_tgt = 1;
+                if (hit && pol) {
+                    if (pol < 0) { v_ff = -v_ff; t_ff = (int16_t)-t_ff; }
                     ffs.ff_table_applied++;
                 } else {
-                    if (vtmc[0].vel_offset != 0 || vtmc[0].torque_offset != 0)
+                    if (!hit && (vtmc[0].vel_offset != 0 || vtmc[0].torque_offset != 0))
                         ffs.ff_table_underruns++;
                     v_ff = 0; t_ff = 0;
                 }
@@ -1155,6 +1177,8 @@ void run_sim_1d(
             mout->table_applied = (int)tb->ff_table_applied;
             mout->table_underruns = (int)tb->ff_table_underruns;
             mout->table_rejected = (int)tb->ff_table_rejected;
+            mout->table_polarity = (int)tb->ff_table_polarity;
+            mout->table_fault = (int)tb->ff_table_fault;
         }
     }
     out->rms_fight_ma = fight_samples > 0 ? sqrt(sum_sq_fight / fight_samples) : 0.0;
@@ -2525,8 +2549,12 @@ MACHINE_REF_ACCEL = 25000.0        # fixed acceleration reported next to the usa
 # code (tmc4671_sync_queue_ff, interpolated by the ISR at mid-tick); "table_phase" is the
 # offset in PWM steps between the sync tick and the entry clocks, "table_entry_ticks"
 # the spacing of the entries in sync ticks.
+# "table_invert": the host signs its values against the drive's count direction.
+# "table_polarity": "same" / "opposite" tells the firmware the mapping, "auto" makes it
+# learn the mapping from the first motion (no table output for those few ticks).
 FF_EXACT = {"div": 1, "lookahead": False, "two_mass": True, "quantize": False, "lpf_hz": 0.0,
-            "table": False, "table_phase": 7, "table_entry_ticks": 1}
+            "table": False, "table_phase": 7, "table_entry_ticks": 1, "table_invert": False,
+            "table_polarity": "same"}
 FF_TABLE = {"table": True}
 DEFAULT_PRINTSIM_SPEC = "examples/voron_monolith_awd.yaml"
 DEFAULT_MACHINES = (
@@ -2568,6 +2596,8 @@ class MachineCfg(ctypes.Structure):
         ("ff_table", ctypes.c_int),
         ("ff_table_phase", ctypes.c_int),
         ("ff_table_entry_ticks", ctypes.c_int),
+        ("ff_table_invert", ctypes.c_int),
+        ("ff_table_polarity", ctypes.c_int),
     ]
 
 
@@ -2581,6 +2611,8 @@ class MachineOut(ctypes.Structure):
         ("table_applied", ctypes.c_int),
         ("table_underruns", ctypes.c_int),
         ("table_rejected", ctypes.c_int),
+        ("table_polarity", ctypes.c_int),
+        ("table_fault", ctypes.c_int),
     ]
 
 
@@ -2866,6 +2898,8 @@ def run_machine_case(lib, sd, bq, ts, mach, axis, drive, feedforward, smoother_n
     if table_ff:
         cfg.ff_table_phase = int(ff_model["table_phase"]) % 25
         cfg.ff_table_entry_ticks = max(1, int(ff_model["table_entry_ticks"]))
+        cfg.ff_table_invert = 1 if ff_model["table_invert"] else 0
+        cfg.ff_table_polarity = ts.FF_TABLE_POLARITIES[ff_model["table_polarity"]]
     cfg.ff_model_hz = f_tuned
     cfg.ff_model_zeta = ax["zeta"]
     cfg.ff_clamp_lsb = clamp_ma / 1.272
@@ -2916,6 +2950,8 @@ def run_machine_case(lib, sd, bq, ts, mach, axis, drive, feedforward, smoother_n
         "table_applied": out.table_applied,
         "table_underruns": out.table_underruns,
         "table_rejected": out.table_rejected,
+        "table_polarity": out.table_polarity,
+        "table_fault": bool(out.table_fault),
     }
 
 

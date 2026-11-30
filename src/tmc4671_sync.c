@@ -30,6 +30,7 @@ enum {
 #define TMC_SYNC_FF_QUEUE_SIZE 32 // power of two; one slot is kept free
 #define TMC_SYNC_FF_QUEUE_MASK (TMC_SYNC_FF_QUEUE_SIZE - 1)
 #define TMC_SYNC_FF_MAX_GAP_TICKS 64
+#define TMC_SYNC_FF_LEARN_TICKS 4 // agreeing ticks needed to learn the table polarity
 
 struct tmc4671_ff_entry {
     uint32_t clock;  // MCU clock at which the offsets below are the planned values
@@ -95,6 +96,18 @@ struct tmc4671_sync_s {
     // ff_max_vel / ff_max_torque_lsb clamps above still apply.
     uint8_t ff_table_enable;
     uint8_t ff_table_max_gap_ticks;  // longest span two entries may be interpolated over
+    // Table values are signed along the planned direction of motion; the drive counts
+    // in its own direction. The ISR compares the sign of the table velocity with the
+    // sign of the measured target delta: it learns the polarity from that when asked
+    // to (ff_table_polarity_cfg == 0), and drops the table when they keep disagreeing.
+    uint8_t ff_table_polarity_cfg;   // 0 = learn, 1 = same sign, 2 = opposite sign
+    uint8_t ff_table_guard_ticks;    // consecutive disagreeing ticks that trip the guard (0 = off)
+    uint16_t ff_table_min_delta;     // |target delta| per tick below which the sign is not judged
+    int8_t ff_table_polarity;        // +1 / -1 once known, 0 while still learning
+    uint8_t ff_table_learn_ticks;    // consecutive ticks agreeing on a polarity while learning
+    int8_t ff_table_learn_sign;
+    uint8_t ff_table_mismatch_ticks;
+    uint8_t ff_table_fault;          // 1 = guard tripped: table ignored until reconfigured
     volatile uint8_t ffq_head;       // oldest queued entry (advanced by the ISR only)
     volatile uint8_t ffq_tail;       // next free slot (advanced by the queue command only)
     uint32_t ff_table_applied;       // ticks on which a table value was applied
@@ -105,6 +118,18 @@ struct tmc4671_sync_s {
 
 // Global pointer for ISR access
 static struct tmc4671_sync_s *sync_global = NULL;
+
+// Forget what the ISR learned about the table polarity and clear the guard
+static void
+tmc4671_ff_table_reset_polarity(struct tmc4671_sync_s *sync)
+{
+    sync->ff_table_polarity = sync->ff_table_polarity_cfg == 1 ? 1
+                              : sync->ff_table_polarity_cfg == 2 ? -1 : 0;
+    sync->ff_table_learn_ticks = 0;
+    sync->ff_table_learn_sign = 0;
+    sync->ff_table_mismatch_ticks = 0;
+    sync->ff_table_fault = 0;
+}
 
 void command_config_tmc4671_sync(uint32_t *args) {
     struct tmc4671_sync_s *sync = oid_alloc(args[0], command_config_tmc4671_sync, sizeof(*sync));
@@ -157,6 +182,10 @@ void command_config_tmc4671_sync(uint32_t *args) {
     sync->max_pause_ticks = 50;
     sync->ff_table_enable = 0;
     sync->ff_table_max_gap_ticks = 16;
+    sync->ff_table_polarity_cfg = 0;
+    sync->ff_table_guard_ticks = 8;
+    sync->ff_table_min_delta = 16;
+    tmc4671_ff_table_reset_polarity(sync);
     sync->ffq_head = sync->ffq_tail = 0;
     sync->ff_table_applied = 0;
     sync->ff_table_underruns = 0;
@@ -239,14 +268,21 @@ void command_tmc4671_sync_config_ff_table(uint32_t *args) {
     else if (max_gap > TMC_SYNC_FF_MAX_GAP_TICKS)
         max_gap = TMC_SYNC_FF_MAX_GAP_TICKS;
     sync->ff_table_max_gap_ticks = max_gap;
-    // Single-byte stores: the ISR runs to completion between them, so it always
-    // sees a consistent (possibly empty) queue.
+    // Turn the table off first: the ISR runs to completion between these stores and
+    // must not play the table while its polarity settings are being replaced.
+    sync->ff_table_enable = 0;
+    // Single-byte store: the ISR always sees a consistent (possibly empty) queue.
     sync->ffq_head = sync->ffq_tail;
-    sync->ff_table_enable = args[1] ? 1 : 0;
+    sync->ff_table_polarity_cfg = args[3] > 2 ? 0 : (uint8_t)args[3];
+    sync->ff_table_guard_ticks = (uint8_t)args[4];
+    sync->ff_table_min_delta = (uint16_t)args[5] < 1 ? 1 : (uint16_t)args[5];
+    tmc4671_ff_table_reset_polarity(sync);
     sync->ff_accel_lpf_q16 = 0;
+    sync->ff_table_enable = args[1] ? 1 : 0;
 }
 DECL_COMMAND(command_tmc4671_sync_config_ff_table,
-             "tmc4671_sync_config_ff_table oid=%c enable=%c max_gap_ticks=%c");
+             "tmc4671_sync_config_ff_table oid=%c enable=%c max_gap_ticks=%c"
+             " polarity=%c guard_ticks=%c min_delta=%hu");
 
 // Queue one table entry. Entries must arrive in increasing clock order; one that
 // is not after the newest queued entry, or that finds the queue full, is dropped
@@ -313,6 +349,7 @@ void command_tmc4671_sync_start(uint32_t *args) {
     sync->ff_table_applied = 0;
     sync->ff_table_underruns = 0;
     sync->ff_table_rejected = 0;
+    tmc4671_ff_table_reset_polarity(sync);
 
     // args[1] (clock) is unused; the hardware engine is driven by TIM6, not by
     // Klipper's software scheduler. Kept in the protocol for backward
@@ -506,12 +543,15 @@ tmc4671_ff_table_step(struct tmc4671_sync_s *sync, uint32_t t_eval,
                     &sync->ffq[(head + 1) & TMC_SYNC_FF_QUEUE_MASK];
                 uint32_t span = e1->clock - e0->clock;
                 if (span <= max_gap) {
-                    // off < span here (e1 is still ahead of t_eval): Q16 fraction, one division
+                    // off < span here (e1 is still ahead of t_eval): Q16 fraction, one division.
+                    // Round to nearest: a floor would bias the offsets by half an LSB, and
+                    // half a velocity LSB is a few microns of standing position error.
                     int64_t frac_q16 = (int64_t)((((uint64_t)(uint32_t)off) << 16) / span);
                     v = (int64_t)e0->vel
-                        + ((((int64_t)e1->vel - (int64_t)e0->vel) * frac_q16) >> 16);
+                        + ((((int64_t)e1->vel - (int64_t)e0->vel) * frac_q16 + 32768) >> 16);
                     t = (int64_t)e0->torque
-                        + ((((int64_t)e1->torque - (int64_t)e0->torque) * frac_q16) >> 16);
+                        + ((((int64_t)e1->torque - (int64_t)e0->torque) * frac_q16 + 32768)
+                           >> 16);
                     hit = 1;
                 }
             }
@@ -543,6 +583,40 @@ tmc4671_ff_table_step(struct tmc4671_sync_s *sync, uint32_t t_eval,
     *vel_out = (int32_t)v;
     *torque_out = (int16_t)t;
     return 1;
+}
+
+// Judge the sign of a table velocity against the measured target delta of this
+// tick. Returns the polarity to apply (+1 / -1), or 0 when the table must not be
+// played: polarity still being learned, or the guard has tripped.
+static inline __attribute__((unused)) int8_t
+tmc4671_ff_table_polarity_step(struct tmc4671_sync_s *sync, int32_t table_vel,
+                               int32_t delta_tgt, uint8_t has_delta)
+{
+    if (sync->ff_table_fault)
+        return 0;
+    uint32_t abs_delta = delta_tgt < 0 ? (uint32_t)(-(int64_t)delta_tgt)
+                                       : (uint32_t)delta_tgt;
+    if (has_delta && table_vel != 0 && abs_delta >= sync->ff_table_min_delta) {
+        int8_t seen = ((delta_tgt > 0) == (table_vel > 0)) ? 1 : -1;
+        if (!sync->ff_table_polarity) {
+            if (seen == sync->ff_table_learn_sign) {
+                if (++sync->ff_table_learn_ticks >= TMC_SYNC_FF_LEARN_TICKS)
+                    sync->ff_table_polarity = seen;
+            } else {
+                sync->ff_table_learn_sign = seen;
+                sync->ff_table_learn_ticks = 1;
+            }
+        } else if (seen != sync->ff_table_polarity) {
+            if (sync->ff_table_guard_ticks > 0
+                && ++sync->ff_table_mismatch_ticks >= sync->ff_table_guard_ticks) {
+                sync->ff_table_fault = 1;
+                return 0;
+            }
+        } else {
+            sync->ff_table_mismatch_ticks = 0;
+        }
+    }
+    return sync->ff_table_polarity;
 }
 
 static inline __attribute__((unused)) void
@@ -732,9 +806,17 @@ void TIM6_DAC_IRQHandler(void) {
                     // tick. Zero extra SPI while nothing is queued and nothing is live.
                     int32_t v_ff = 0;
                     int16_t t_ff = 0;
-                    if (tmc4671_ff_table_step(sync_global,
-                                              isr_start_t + sync_global->rest_time / 2,
-                                              &v_ff, &t_ff)) {
+                    int8_t pol = 0;
+                    uint8_t hit = tmc4671_ff_table_step(
+                        sync_global, isr_start_t + sync_global->rest_time / 2, &v_ff, &t_ff);
+                    if (hit)
+                        pol = tmc4671_ff_table_polarity_step(
+                            sync_global, v_ff, cur_delta_tgt, cur_has_vel);
+                    if (hit && pol) {
+                        if (pol < 0) {
+                            v_ff = -v_ff;
+                            t_ff = (int16_t)-t_ff;
+                        }
                         sync_global->ff_table_applied++;
                         if (!sync_global->ff_vel_active || v_ff != sync_global->last_vel_ff) {
                             tmc4671_write_reg_both(sync_global, 0xE7, (uint32_t)v_ff);
@@ -749,8 +831,9 @@ void TIM6_DAC_IRQHandler(void) {
                             sync_global->ff_torque_active = 1;
                         }
                     } else if (sync_global->ff_vel_active || sync_global->ff_torque_active) {
-                        // Ran dry: never hold a stale offset
-                        if (sync_global->last_vel_ff != 0 || sync_global->last_torque_ff != 0)
+                        // Ran dry (or the polarity guard tripped): never hold a stale offset
+                        if (!hit && (sync_global->last_vel_ff != 0
+                                     || sync_global->last_torque_ff != 0))
                             sync_global->ff_table_underruns++;
                         if (sync_global->ff_vel_active && sync_global->last_vel_ff != 0)
                             tmc4671_write_reg_both(sync_global, 0xE7, 0);
@@ -993,8 +1076,10 @@ void command_tmc4671_sync_ff_table_status(uint32_t *args) {
     struct tmc4671_sync_s *sync = oid_lookup(oid, command_config_tmc4671_sync);
     uint8_t queued = (sync->ffq_tail - sync->ffq_head) & TMC_SYNC_FF_QUEUE_MASK;
     sendf("tmc4671_sync_ff_table_status_response oid=%c enable=%c queued=%c"
-          " applied=%u underruns=%u rejected=%u",
-          oid, sync->ff_table_enable, queued, sync->ff_table_applied,
+          " polarity=%c fault=%c applied=%u underruns=%u rejected=%u",
+          oid, sync->ff_table_enable, queued,
+          sync->ff_table_polarity > 0 ? 1 : sync->ff_table_polarity < 0 ? 2 : 0,
+          sync->ff_table_fault, sync->ff_table_applied,
           sync->ff_table_underruns, sync->ff_table_rejected);
     (void)queued; // sendf() is compiled out in the host test harnesses
 }

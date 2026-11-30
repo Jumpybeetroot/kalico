@@ -252,6 +252,7 @@ def test_firmware_table_matches_the_lookahead_block(sim, env, drive_mode):
     table = _case(sim, env, mach, "foc", sim.FF_TABLE, 40000.0, kernel=kernel)
     # The firmware played a value on nearly every tick of the 0.9 s run, refused nothing
     # and never ran dry while the offsets were live (the clock wraps during the run)
+    assert table["table_polarity"] == 1 and not table["table_fault"]
     assert table["table_applied"] > 800
     assert table["table_rejected"] == 0 and table["table_underruns"] == 0
     assert not table["shutdown"] and not table["nonfinite"]
@@ -277,6 +278,38 @@ def test_firmware_table_does_not_depend_on_the_entry_phase_or_spacing(sim, env):
                    40000.0, kernel=kernel)
     assert sparse["table_underruns"] == 0
     assert sparse["follow_um"] < 2.0 * base["follow_um"] + 5.0
+
+
+@pytest.mark.parametrize("drive_mode", ["awd", "2wd"])
+@pytest.mark.parametrize("invert", [False, True])
+def test_firmware_table_learns_the_host_sign_from_the_motion(sim, env, drive_mode, invert):
+    mach = _machine(sim, drive_mode)
+    kernel = sim.stretch_comp_kernel(env["sd"], 0.45)
+    told = _case(sim, env, mach, "foc", sim.FF_TABLE, 40000.0, kernel=kernel)
+    learned = _case(sim, env, mach, "foc",
+                    {"table": True, "table_invert": invert, "table_polarity": "auto"},
+                    40000.0, kernel=kernel)
+    assert learned["table_polarity"] == (-1 if invert else 1) and not learned["table_fault"]
+    assert learned["table_rejected"] == 0 and learned["table_underruns"] == 0
+    # Nothing is played until the polarity is known: the stationary lead-in and the
+    # first few ticks of the first acceleration, so the first move follows worse
+    assert 400 < learned["table_applied"] < told["table_applied"]
+    assert learned["follow_um"] > told["follow_um"]
+    # By the corner the table is in use and the result is the same
+    assert learned["corner_um"] == pytest.approx(told["corner_um"], rel=0.05, abs=3.0)
+    assert learned["ring_um"] == pytest.approx(told["ring_um"], rel=0.05, abs=3.0)
+
+
+def test_firmware_table_with_the_wrong_fixed_polarity_trips_the_guard(sim, env):
+    mach = _machine(sim, "2wd")
+    kernel = sim.stretch_comp_kernel(env["sd"], 0.45)
+    wrong = _case(sim, env, mach, "foc",
+                  {"table": True, "table_invert": True, "table_polarity": "same"},
+                  40000.0, kernel=kernel)
+    assert wrong["table_fault"]
+    # Eight ticks of inverted feedforward, then none: the run still completes
+    assert not wrong["shutdown"] and not wrong["nonfinite"]
+    assert wrong["table_applied"] < 400
 
 
 def test_firmware_table_leaves_later_runs_alone(sim, env):
