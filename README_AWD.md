@@ -295,6 +295,7 @@ python3 scripts/sim_awd_corexy.py                           # Full 5-suite run (
 python3 scripts/sim_awd_corexy.py --faults                  # 5 mandatory C-ISR fault-injection & wraparound checks
 python3 scripts/sim_awd_corexy.py --damping                 # Belt-mode ringdown of the cascade, observer damping injection, rotor recoil cancellation (~9 s, not in the default run)
 python3 scripts/sim_awd_corexy.py --machines                # Usable accel per machine and drive configuration, machines read from PrintSim specs (not in the default run)
+python3 scripts/sim_awd_corexy.py --stretch                 # Belt-stretch compensation with a shortened smoothing window, swept over belt-frequency error (not in the default run)
 python3 scripts/sim_awd_corexy.py --recommend --pulley 24 --freq-x 128 --freq-y 98
 python3 scripts/analyze_awd_resonances.py --x resonances_x_*.csv --y resonances_y_*.csv
 ```
@@ -335,10 +336,31 @@ python3 scripts/sim_awd_corexy.py --machines \
 
 How to read it:
 
-- Corner error is a net figure. Kernel rounding makes the toolhead fall short of a corner; belt (and stepper magnetic-spring) stretch throws it long; the two partly cancel for a conventional smoother. An inverse-model smoother removes the stretch and so keeps its full kernel rounding. With a motor that tracks well, `smooth_mzv` therefore misses a reversal by less than `smooth_flatness_zvd` (about 30 µm against 91 µm at 25,000 mm/s² and 100 Hz with an ideal motor), while `smooth_flatness_zvd` leaves about half the ringing across the bed.
+- Corner error is a net figure. Kernel rounding makes the toolhead fall short of a corner; belt (and stepper magnetic-spring) stretch throws it long; the two partly cancel for a conventional smoother. An inverse-model smoother removes the stretch and so keeps its full kernel rounding. With a motor that tracks well, `smooth_mzv` therefore misses a reversal by less than `smooth_flatness_zvd` (about 44 µm against 96 µm at 25,000 mm/s² and 100 Hz with an ideal motor, worst over 150-450 mm/s corners), while `smooth_flatness_zvd` leaves about a quarter of the ringing across the bed.
 - The open-loop stepper is ideal (no mid-band resonance, detent torque or microstep error), so its rows are optimistic.
 - 2WD FOC feedforward is simulated only: the firmware feedforward step is run per motor inside the simulator, which the firmware cannot do yet.
 - One axis at a time; diagonal moves, racking and the second axis are not simulated.
+- A single-motor loop is run with no pulley runout. A motor pair keeps the 50 µm opposite-phase runout of the other suites, where it mostly cancels at the toolhead; on one motor it would add a fixed position error unrelated to acceleration.
+
+### Belt-stretch compensation with a short window (`--stretch`)
+
+`smooth_flatness` sends the motor "smoothed path + K × acceleration" with `K = 1 / (2π f)²`, which puts the belt stretch back. With that term present the smoothing window no longer has to be about one belt period long. `--stretch` shortens the window (0.70, 0.55, 0.45, 0.35 belt periods; 0.70 is `smooth_flatness` itself) and reports usable acceleration against `smooth_mzv` on the same machines as `--machines`, for three drives: open-loop steppers, FOC with the firmware feedforward, and FOC with an exact feedforward that exists in the simulator only.
+
+```
+python3 scripts/sim_awd_corexy.py --stretch --machine "My 2WD=examples/my_build.yaml" \
+    --corner-limit 100 --ring-limit 50 --speed 300 --pos-bw 25
+```
+
+- Usable acceleration is the highest one with corner error within `--corner-limit` and ring within `--ring-limit` on X and Y, with the belt frequency off by the column's error in both directions. The error columns stand for how well K is known where the toolhead is: 12.3% is one K for the whole bed of an AWD CoreXY, the smaller ones need K mapped by position.
+- The "motor accel" column is the kernel's L1 norm: worst-case motor acceleration as a multiple of the toolhead's, reached on back-to-back short moves.
+- "Exact feedforward" is a two-mass feedforward at the PWM rate with no tick delay. The firmware feedforward runs at the 1 kHz sync tick from position differences and treats motor and toolhead as one mass.
+
+What it shows on the two default machines (simulator only, not hardware-verified):
+
+- With open-loop steppers or with the exact feedforward, shortening the window raises usable acceleration by several times while the belt frequency is known to a few percent, and by roughly 1.2-1.9× with one frequency for the whole bed. The limit moves from corner rounding to the ringing left by the frequency error.
+- With the firmware feedforward as it is, the compensating kernels are worse than `smooth_mzv` (about 0.7-0.9×) at both 25 Hz and 100 Hz position-loop bandwidth: the servo does not follow the sharper motor command. The feedforward, not the kernel, is the gate on FOC.
+- Above roughly 100,000 mm/s² a 300 mm/s reversal has acceleration phases shorter than the smoothing window, so the top of the table is not a sustained acceleration; `--speed 500` lowers those figures.
+- One belt mode per axis, an ideal open-loop stepper, a linear belt. None of that is settled until it is measured on a machine.
 
 ### Scoring the inverse-model smoothers (`SHAPER_CALIBRATE`)
 
