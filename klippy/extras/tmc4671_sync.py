@@ -10,9 +10,26 @@ SYNC_MODES = {
     "position_equalizer": SYNC_MODE_POSITION_EQUALIZER,
 }
 TMC4671_COUNTS_PER_REV = 65536
-TMC4671_CHIP_ID = 0x34363731  # CHIPINFO_SI_TYPE, ASCII "4671"
-# MOTOR_TYPE_N_POLE_PAIRS (0x1B): N_POLE_PAIRS [15:0], MOTOR_TYPE [23:16]
-TMC4671_MOTOR_CONFIG_MASK = 0x00FFFFFF
+# Hard ceiling on |PID_TORQUE_OFFSET| also enforced in src/tmc4671_sync.c
+# (3.5 A @ 1.272 mA/LSB).
+FF_TORQUE_HW_CEILING_LSB = 2750
+REG_PID_TORQUE_FLUX_LIMITS = 0x5E
+# CHIPINFO_SI_TYPE reads ASCII "4671" on a responding TMC4671.
+CHIPINFO_SI_TYPE_TMC4671 = 0x34363731
+# MOTOR_TYPE_N_POLE_PAIRS power-on value: MOTOR_TYPE 0 (no motor), 1 pole
+# pair (Datasheet Rev 2.08 register reset table). Seeing it means the chip
+# has reset since the host configured it.
+MOTOR_TYPE_N_POLE_PAIRS_RESET = 0x00000001
+# Running STATUS_MASK for the sync fault interlock: bit 26 ADC_I_CLIPPED.
+# Datasheet Rev 2.08 section 5 (pp. 67-69): the limiter flags (bits 0-18)
+# and pwm_min/pwm_max (24/25) are "usual operation", ref_sw / ENC_N bits
+# are position events, and "ADC clipping ... is a good indicator of wrong
+# or faulty behavior". aenc_clipped (27) is left out because the Ouroboros
+# uses an ABN encoder, so the analog encoder inputs are unused.
+STATUS_FAULT_MASK_ADC_I_CLIPPED = 1 << 26
+# Ignore STATUS-pin edges reported this soon after a homing move ends; they
+# may still be the homing mask. A pin that stays asserted is re-checked.
+STATUS_HOMING_GRACE_S = 0.050
 
 
 def wrap_signed_32(val):
@@ -238,6 +255,72 @@ def calc_feedforward_params(
     return vel_gain_q16, accel_gain_q16, accel_lpf_alpha_q16, max_vel, max_torque_lsb
 
 
+def calc_ff_torque_headroom_lsb(burst_current_ma, drivers):
+    """Return the largest |PID_TORQUE_OFFSET| (LSB) that keeps every driver
+    at or under the motor burst rating.
+
+    The TMC4671 adds PID_TORQUE_FLUX_OFFSET (0x65) *after* clipping the
+    torque target to PID_TORQUE_FLUX_LIMITS (0x5E) (Datasheet Rev 2.08
+    Fig. 31, p. 57), so the worst-case torque-current target is
+    ``limit + |offset|``. Clamping the offset to ``burst - limit`` keeps the
+    total under the burst rating whichever side of the limiter the offset
+    is applied.
+
+    ``drivers`` is an iterable of ``(limit_lsb, current_scale_ma_lsb)``, one
+    per driver that receives the feedforward. An unknown limit (``None``),
+    an empty list, or a limit at or above the burst rating gives 0
+    headroom. The result is also capped at ``FF_TORQUE_HW_CEILING_LSB``.
+    """
+    if burst_current_ma < 0.0:
+        raise ValueError("motor_burst_current_ma must be non-negative")
+    headroom = FF_TORQUE_HW_CEILING_LSB
+    seen = False
+    for limit_lsb, scale_ma_lsb in drivers:
+        seen = True
+        if limit_lsb is None or scale_ma_lsb is None or scale_ma_lsb <= 0.0:
+            return 0
+        # floor() so that limit + headroom never rounds above the burst rating
+        burst_lsb = int(math.floor(float(burst_current_ma) / float(scale_ma_lsb)))
+        headroom = min(headroom, burst_lsb - int(limit_lsb))
+    if not seen:
+        return 0
+    return max(0, headroom)
+
+
+def describe_motor_type_n_pole_pairs(val):
+    val = int(val) & 0xFFFFFFFF
+    return "0x%08x (MOTOR_TYPE %d, N_POLE_PAIRS %d)" % (
+        val, (val >> 16) & 0xFF, val & 0xFFFF)
+
+
+def check_driver_identity(driver_name, si_type, live_mtnpp, expected_mtnpp):
+    """Return a list of human-readable problems for one driver (empty = OK).
+
+    ``expected_mtnpp`` is the MOTOR_TYPE_N_POLE_PAIRS value the host
+    configured, or None if it is not known (which is itself a problem).
+    """
+    problems = []
+    si_type = int(si_type) & 0xFFFFFFFF
+    if si_type != CHIPINFO_SI_TYPE_TMC4671:
+        problems.append(
+            "%s: CHIPINFO_SI_TYPE reads 0x%08x, expected 0x%08x ('4671'); "
+            "the chip is not responding or SPI reads are corrupted"
+            % (driver_name, si_type, CHIPINFO_SI_TYPE_TMC4671))
+    live = int(live_mtnpp) & 0xFFFFFFFF
+    if expected_mtnpp is None:
+        problems.append(
+            "%s: the configured MOTOR_TYPE_N_POLE_PAIRS is not known, so a "
+            "chip reset cannot be ruled out" % (driver_name,))
+    elif live != (int(expected_mtnpp) & 0xFFFFFFFF):
+        why = (" (the power-on reset value: the chip has reset since it was "
+               "configured)" if live == MOTOR_TYPE_N_POLE_PAIRS_RESET else "")
+        problems.append(
+            "%s: MOTOR_TYPE_N_POLE_PAIRS reads %s but %s was configured%s"
+            % (driver_name, describe_motor_type_n_pole_pairs(live),
+               describe_motor_type_n_pole_pairs(expected_mtnpp), why))
+    return problems
+
+
 def calc_divergence_guard_params(
     sync_rate,
     divergence_ma=0.0,
@@ -339,13 +422,18 @@ class TMC4671Sync:
             "ff_max_velocity_rpm", 200000, minval=0, maxval=1000000)
         self.ff_max_torque_ma = config.getfloat(
             "ff_max_torque_ma", 1500.0, minval=0.0, maxval=3500.0)
-        # The TMC4671 adds PID_TORQUE_FLUX_OFFSET (0x65) AFTER the
-        # PID_TORQUE_FLUX_LIMITS input limiter (datasheet Figure 32), so the
-        # worst-case commanded current is that limit plus the feedforward
-        # clamp. Torque feedforward is refused when the sum exceeds this
-        # ceiling (default: the 3.5 A burst rating of the target motors).
-        self.ff_current_ceiling_ma = config.getfloat(
-            "ff_current_ceiling_ma", 3500.0, above=0.0, maxval=7000.0)
+        # Motor burst current rating. The torque feedforward is clamped to
+        # (burst - PID_TORQUE_FLUX_LIMITS) on each driver because the chip
+        # adds the 0x65 offset after its torque limiter.
+        self.motor_burst_current_ma = config.getfloat(
+            "motor_burst_current_ma", 3500.0, minval=0.0, maxval=3500.0)
+        # (limit_lsb, current_scale_ma_lsb) per role; None = not known yet,
+        # which gives zero torque-feedforward headroom.
+        self._torque_limits = {"leader": (None, None), "follower": (None, None)}
+        self._ff_max_torque_lsb_requested = 0
+        self._ff_accel_gain_q16_requested = 0
+        self.ff_torque_headroom_lsb = 0
+        self._isr_max_carry = 0
         self._ff_vel_pole_ratio_cfg = config.getfloat(
             "ff_vel_pole_ratio", None, above=0.0)
         self.ff_vel_pole_ratio = (
@@ -354,6 +442,17 @@ class TMC4671Sync:
             else 1.0
         )
         self.ff_pos_poles = 1.0
+        # Optional STATUS-pin hardware fault interlock during sync (finding
+        # 14). Uses each driver's existing diag_pin. Off by default until the
+        # pin polarity and latency have been checked on the bench.
+        self.status_interlock = config.getboolean("status_interlock", False)
+        self._status_pins = {}
+        self._status_interlock_armed = False
+        self._status_pin_state = {"leader": 0, "follower": 0}
+        self._status_pin_time = {"leader": 0., "follower": 0.}
+        self._status_recheck_timer = None
+        if self.status_interlock:
+            self._setup_status_interlock(config)
         # Optional zero-SPI persistent torque-divergence E-stop guard (0 = off)
         self.torque_divergence_ma = config.getfloat(
             "torque_divergence_ma", 0.0, minval=0.0, maxval=7000.0)
@@ -447,10 +546,10 @@ class TMC4671Sync:
         self.eq_freeze_accel_counts = freeze_accel
         (
             self.ff_vel_gain_q16,
-            self.ff_accel_gain_q16,
+            self._ff_accel_gain_q16_requested,
             self.ff_accel_lpf_alpha_q16,
             self.ff_max_vel,
-            self.ff_max_torque_lsb,
+            self._ff_max_torque_lsb_requested,
         ) = calc_feedforward_params(
             self.sync_rate,
             vel_gain=self.ff_velocity_gain,
@@ -463,12 +562,330 @@ class TMC4671Sync:
             vel_pole_ratio=self.ff_vel_pole_ratio,
             pos_poles=self.ff_pos_poles,
         )
+        self._apply_ff_torque_headroom()
         self.div_thresh_lsb, self.div_ticks = calc_divergence_guard_params(
             self.sync_rate,
             divergence_ma=self.torque_divergence_ma,
             divergence_ms=self.torque_divergence_ms,
             current_scale_ma_lsb=self.equalizer_current_scale_ma_lsb,
         )
+
+    # ------------------------------------------------------------------
+    # Torque feedforward headroom (review finding 13)
+    # ------------------------------------------------------------------
+
+    def _ff_torque_values(self, limits):
+        """Return (headroom_lsb, max_torque_lsb, accel_gain_q16) for limits."""
+        headroom = calc_ff_torque_headroom_lsb(
+            self.motor_burst_current_ma,
+            [limits.get(role, (None, None)) for role in ("leader", "follower")],
+        )
+        max_torque = min(int(self._ff_max_torque_lsb_requested), headroom)
+        # No headroom -> turn the torque term off entirely (no 0xE5 writes).
+        accel_gain = self._ff_accel_gain_q16_requested if max_torque > 0 else 0
+        return headroom, max_torque, accel_gain
+
+    def _apply_ff_torque_headroom(self, limits=None):
+        if limits is not None:
+            self._torque_limits = limits
+        (
+            self.ff_torque_headroom_lsb,
+            self.ff_max_torque_lsb,
+            self.ff_accel_gain_q16,
+        ) = self._ff_torque_values(self._torque_limits)
+
+    def _ff_clamp_ma(self):
+        return self.ff_max_torque_lsb * self.equalizer_current_scale_ma_lsb
+
+    def _ff_torque_blocked_msg(self):
+        """Describe why a requested torque feedforward is off, or None."""
+        if self._ff_accel_gain_q16_requested == 0 or self.ff_max_torque_lsb > 0:
+            return None
+        known = [lim for lim, _ in self._torque_limits.values() if lim is not None]
+        if len(known) < 2:
+            why = "the PID_TORQUE_FLUX_LIMITS of both drivers is not known"
+        else:
+            why = (f"PID_TORQUE_FLUX_LIMITS ({max(known)} LSB) leaves no "
+                   f"headroom under motor_burst_current_ma "
+                   f"({self.motor_burst_current_ma:.0f} mA)")
+        return (f"TMC4671 Sync '{self.name}': torque feedforward disabled "
+                f"because {why}. Lower run_current or raise "
+                f"motor_burst_current_ma to use it.")
+
+    def _driver_torque_limit(self, driver, read_live):
+        """Return (limit_lsb, current_scale_ma_lsb) for one driver.
+
+        Uses the larger of the configured run/homing current limits and, when
+        ``read_live`` is set, the live PID_TORQUE_FLUX_LIMITS register. Returns
+        ``(None, scale)`` when nothing is known (zero headroom).
+        """
+        ch = getattr(driver, "current_helper", None)
+        scale = getattr(ch, "current_scale", None) if ch is not None else None
+        if not scale or scale <= 0.0:
+            scale = self.equalizer_current_scale_ma_lsb
+        limits = []
+        if ch is not None:
+            for attr in ("run_current", "homing_current"):
+                cur = getattr(ch, attr, None)
+                if cur is not None:
+                    limits.append(int(round(float(cur) * 1e3 / scale)))
+        if read_live:
+            mcu_tmc = driver.mcu_tmc
+            name_to_reg = getattr(mcu_tmc, "name_to_reg", None)
+            if name_to_reg is None or "PID_TORQUE_FLUX_LIMITS" in name_to_reg:
+                limits.append(
+                    int(mcu_tmc.get_register("PID_TORQUE_FLUX_LIMITS")) & 0xFFFF)
+        if not limits:
+            return None, scale
+        return max(limits), scale
+
+    def _read_torque_limits(self, read_live):
+        return {
+            "leader": self._driver_torque_limit(self.leader, read_live),
+            "follower": self._driver_torque_limit(self.follower, read_live),
+        }
+
+    def _send_ff_config(self):
+        self.cmd_sync_config_ff.send([
+            self.sync_oid,
+            self.ff_vel_gain_q16,
+            self.ff_accel_gain_q16,
+            self.ff_accel_lpf_alpha_q16,
+            self.ff_max_vel,
+            self.ff_max_torque_lsb,
+        ])
+
+    def _settle_reduced_ff_clamp(self):
+        """Wait until the MCU has applied a reduced torque-FF clamp.
+
+        The status query is a barrier on the default command queue, so its
+        reply means tmc4671_sync_config_ff has been processed. Waiting a few
+        sync periods more lets the ISR overwrite 0x65 with a clamped value.
+        """
+        params = self.cmd_sync_status.send([self.sync_oid])
+        if isinstance(params, dict) and "max_isr_cycles" in params:
+            # The MCU resets max_isr_cycles on every status read; keep it.
+            self._isr_max_carry = max(self._isr_max_carry,
+                                      int(params["max_isr_cycles"]))
+        reactor = self.printer.get_reactor()
+        pause = getattr(reactor, "pause", None)
+        if pause is not None:
+            pause(reactor.monotonic() + 3.0 / float(self.sync_rate))
+
+    def _guarded_torque_limit_write(self, role, new_val, do_write, read_back):
+        """Write PID_TORQUE_FLUX_LIMITS during sync without ever letting
+        limit + torque feedforward exceed the burst rating.
+
+        Before the write, the clamp is recomputed with the larger of the old
+        and new limit and, if it shrinks, applied on the MCU first. After the
+        write, the register is read back and the clamp follows the real value.
+        """
+        limits = dict(self._torque_limits)
+        old_limit, scale = limits.get(role, (None, None))
+        if not scale:
+            scale = self.equalizer_current_scale_ma_lsb
+        pending = int(new_val) & 0xFFFF
+        worst = pending if old_limit is None else max(int(old_limit), pending)
+        limits[role] = (worst, scale)
+        _, max_torque, accel_gain = self._ff_torque_values(limits)
+        if (max_torque, accel_gain) != (self.ff_max_torque_lsb,
+                                        self.ff_accel_gain_q16):
+            lowered = max_torque < self.ff_max_torque_lsb
+            self._apply_ff_torque_headroom(limits)
+            self._send_ff_config()
+            if lowered and self._ff_accel_gain_q16_requested:
+                self._settle_reduced_ff_clamp()
+        else:
+            self._torque_limits = limits
+        try:
+            return do_write()
+        finally:
+            live = int(read_back()) & 0xFFFF
+            limits = dict(self._torque_limits)
+            limits[role] = (live, scale)
+            _, max_torque, accel_gain = self._ff_torque_values(limits)
+            changed = (max_torque, accel_gain) != (self.ff_max_torque_lsb,
+                                                   self.ff_accel_gain_q16)
+            self._apply_ff_torque_headroom(limits)
+            if changed:
+                self._send_ff_config()
+            msg = self._ff_torque_blocked_msg()
+            if msg is not None:
+                logging.warning(msg)
+
+    # ------------------------------------------------------------------
+    # Chip identity check (finding 14a)
+    # ------------------------------------------------------------------
+
+    def _configured_register(self, driver, reg_name):
+        get_fields = getattr(driver.mcu_tmc, "get_fields", None)
+        if get_fields is None:
+            return None
+        registers = getattr(get_fields(), "registers", None)
+        if registers is None:
+            return None
+        return registers.get(reg_name)
+
+    def _verify_driver_identity(self):
+        """Refuse to arm if either TMC4671 has reset or does not identify.
+
+        Runs at SYNC_START before anything is changed, while TIM6 is stopped,
+        so the multiplexed CHIPINFO read needs no pause.
+        """
+        problems = []
+        lives = []
+        for driver, dname in ((self.leader, self.leader_name),
+                              (self.follower, self.follower_name)):
+            mcu_tmc = driver.mcu_tmc
+            si_type = mcu_tmc.get_register("CHIPINFO_SI_TYPE")
+            live = mcu_tmc.get_register("MOTOR_TYPE_N_POLE_PAIRS")
+            expected = self._configured_register(
+                driver, "MOTOR_TYPE_N_POLE_PAIRS")
+            problems.extend(check_driver_identity(dname, si_type, live, expected))
+            lives.append(int(live) & 0xFFFFFFFF)
+        if not problems and lives[0] != lives[1]:
+            problems.append(
+                "leader %s and follower %s report different "
+                "MOTOR_TYPE_N_POLE_PAIRS (%s vs %s); a sync pair needs "
+                "matched motors" % (
+                    self.leader_name, self.follower_name,
+                    describe_motor_type_n_pole_pairs(lives[0]),
+                    describe_motor_type_n_pole_pairs(lives[1])))
+        if problems:
+            raise self.printer.command_error(
+                "TMC4671 Sync '%s' refused to start: %s. If a driver has "
+                "reset, run FIRMWARE_RESTART so it is re-initialized and "
+                "re-aligned before syncing." % (self.name, "; ".join(problems)))
+
+    # ------------------------------------------------------------------
+    # STATUS-pin fault interlock (finding 14b, host side)
+    # ------------------------------------------------------------------
+
+    def _setup_status_interlock(self, config):
+        ppins = self.printer.lookup_object("pins")
+        buttons = self.printer.load_object(config, "buttons")
+        for role, dname in (("leader", self.leader_name),
+                            ("follower", self.follower_name)):
+            section = "tmc4671 %s" % (dname,)
+            if not config.has_section(section):
+                raise config.error(
+                    "[tmc4671_sync %s]: status_interlock needs [%s]"
+                    % (self.name, section))
+            pin = config.getsection(section).get("diag_pin", None)
+            if pin is None:
+                raise config.error(
+                    "[tmc4671_sync %s]: status_interlock needs diag_pin in "
+                    "[%s] (the TMC4671 STATUS output)" % (self.name, section))
+            # The same pin may also back the homing virtual endstop.
+            ppins.allow_multi_use_pin(pin)
+            self._status_pins[role] = pin
+            buttons.register_buttons(
+                [pin], (lambda t, st, r=role: self._handle_status_pin(r, t, st)))
+
+    def _status_helper(self, role):
+        driver = self.leader if role == "leader" else self.follower
+        return getattr(driver, "virtual_pin_helper", None) if driver else None
+
+    def _set_running_status_masks(self, mask):
+        # Try both drivers even if one fails, then report the first error.
+        first_error = None
+        for role in ("leader", "follower"):
+            try:
+                helper = self._status_helper(role)
+                if helper is None:
+                    raise self.printer.command_error(
+                        "TMC4671 Sync '%s': %s driver has no STATUS_MASK "
+                        "helper" % (self.name, role))
+                helper.set_running_status_mask(mask)
+            except Exception as e:
+                if first_error is None:
+                    first_error = e
+        if first_error is not None:
+            raise first_error
+
+    def _arm_status_interlock(self):
+        if not self.status_interlock:
+            return
+        # Armed before the mask writes: with flags cleared and only
+        # ADC_I_CLIPPED in the mask, any edge reported from here on is a fault.
+        self._status_interlock_armed = True
+        try:
+            self._set_running_status_masks(STATUS_FAULT_MASK_ADC_I_CLIPPED)
+        except Exception:
+            self._status_interlock_armed = False
+            raise
+        # A pin already reading "asserted" produces no new edge, so the
+        # interlock would never fire. That means a fault is already present
+        # or diag_pin has the wrong polarity; refuse either way. An assertion
+        # left over from a homing stall gets the grace window to be released.
+        reactor = self.printer.get_reactor()
+        for role in ("leader", "follower"):
+            homing_end = getattr(self._status_helper(role), "homing_end_time", 0.)
+            settle = homing_end + STATUS_HOMING_GRACE_S
+            if (self._status_pin_state[role]
+                    and self._status_pin_time[role] < settle
+                    and reactor.monotonic() < settle + 0.010):
+                reactor.pause(settle + 0.010)
+        stuck = [
+            self.leader_name if role == "leader" else self.follower_name
+            for role in ("leader", "follower")
+            if self._status_pin_state[role]
+            and not getattr(self._status_helper(role), "homing_mask_active", False)
+        ]
+        if stuck:
+            self._status_interlock_armed = False
+            raise self.printer.command_error(
+                "TMC4671 Sync '%s': STATUS pin of %s reads asserted with only "
+                "ADC_I_CLIPPED in STATUS_MASK and STATUS_FLAGS cleared. Either "
+                "the driver is clipping its current ADC or diag_pin has the "
+                "wrong polarity; the interlock cannot work until this is "
+                "fixed." % (self.name, ", ".join(stuck)))
+
+    def _disarm_status_interlock(self):
+        if not self.status_interlock:
+            return
+        self._status_interlock_armed = False
+        self._set_running_status_masks(0)
+
+    def _handle_status_pin(self, role, eventtime, state):
+        self._status_pin_state[role] = state
+        self._status_pin_time[role] = eventtime
+        if not state or not self._status_interlock_armed:
+            return
+        helper = self._status_helper(role)
+        if helper is not None and helper.homing_mask_active:
+            return  # homing mask in place: STATUS is the virtual endstop
+        homing_end = getattr(helper, "homing_end_time", 0.) if helper else 0.
+        if eventtime < homing_end + STATUS_HOMING_GRACE_S:
+            # Possibly a late report of a homing-mask edge. Re-check once the
+            # grace window is over; a latched ADC_I_CLIPPED stays asserted.
+            reactor = self.printer.get_reactor()
+            waketime = homing_end + STATUS_HOMING_GRACE_S + 0.010
+            if self._status_recheck_timer is None:
+                self._status_recheck_timer = reactor.register_timer(
+                    self._recheck_status_pins, waketime)
+            else:
+                reactor.update_timer(self._status_recheck_timer, waketime)
+            return
+        self._trip_status_interlock(role)
+
+    def _recheck_status_pins(self, eventtime):
+        for role in ("leader", "follower"):
+            helper = self._status_helper(role)
+            if (self._status_interlock_armed and self._status_pin_state[role]
+                    and not (helper is not None and helper.homing_mask_active)):
+                self._trip_status_interlock(role)
+                break
+        return self.printer.get_reactor().NEVER
+
+    def _trip_status_interlock(self, role):
+        # Shut down first: reading STATUS_FLAGS for the message would add a
+        # host round trip before the MCUs stop.
+        dname = self.leader_name if role == "leader" else self.follower_name
+        self._status_interlock_armed = False
+        self.printer.invoke_shutdown(
+            "AWD STATUS interlock: TMC4671 '%s' asserted its STATUS pin "
+            "(running mask ADC_I_CLIPPED) during sync" % (dname,))
 
     def handle_mcu_identify(self):
         # Look up the TMC4671 driver objects
@@ -504,6 +921,13 @@ class TMC4671Sync:
              raise self.printer.command_error(
                  "TMC4671 Leader/Follower sync requires distinct leader and follower drivers"
              )
+
+        # Configured torque limits bound the torque-feedforward headroom from
+        # the first config command on (no SPI yet; SYNC_START re-reads live).
+        self._apply_ff_torque_headroom(self._read_torque_limits(read_live=False))
+        msg = self._ff_torque_blocked_msg()
+        if msg is not None:
+            logging.warning(msg)
 
         if self.follower_stepper_name is not None:
             self.follower_stepper = self.printer.lookup_object(
@@ -693,6 +1117,11 @@ class TMC4671Sync:
             self.cmd_sync_resume.send([self.sync_oid])
 
     def _leader_set_reg(self, reg_name, val, print_time=None):
+        if self._is_sync_active and reg_name == "PID_TORQUE_FLUX_LIMITS":
+            return self._guarded_torque_limit_write(
+                "leader", val,
+                lambda: self.old_leader_set_reg(reg_name, val, print_time),
+                lambda: self.old_leader_get_reg(reg_name))
         if not self._is_sync_active or not self._needs_sync_pause(self.leader, reg_name):
             return self.old_leader_set_reg(reg_name, val, print_time)
         self.cmd_sync_pause.send([self.sync_oid])
@@ -702,6 +1131,11 @@ class TMC4671Sync:
             self.cmd_sync_resume.send([self.sync_oid])
             
     def _leader_set_reg_m(self, reg_name, val, print_time=None):
+        if self._is_sync_active and reg_name == "PID_TORQUE_FLUX_LIMITS":
+            return self._guarded_torque_limit_write(
+                "leader", val,
+                lambda: self.old_leader_set_reg_m(reg_name, val, print_time),
+                lambda: self.old_leader_get_reg(reg_name))
         if not self._is_sync_active or not self._needs_sync_pause(self.leader, reg_name):
             return self.old_leader_set_reg_m(reg_name, val, print_time)
         self.cmd_sync_pause.send([self.sync_oid])
@@ -720,6 +1154,11 @@ class TMC4671Sync:
             self.cmd_sync_resume.send([self.sync_oid])
 
     def _follower_set_reg(self, reg_name, val, print_time=None):
+        if self._is_sync_active and reg_name == "PID_TORQUE_FLUX_LIMITS":
+            return self._guarded_torque_limit_write(
+                "follower", val,
+                lambda: self.old_follower_set_reg(reg_name, val, print_time),
+                lambda: self.old_follower_get_reg(reg_name))
         if not self._is_sync_active or not self._needs_sync_pause(self.follower, reg_name):
             return self.old_follower_set_reg(reg_name, val, print_time)
         self.cmd_sync_pause.send([self.sync_oid])
@@ -729,6 +1168,11 @@ class TMC4671Sync:
             self.cmd_sync_resume.send([self.sync_oid])
             
     def _follower_set_reg_m(self, reg_name, val, print_time=None):
+        if self._is_sync_active and reg_name == "PID_TORQUE_FLUX_LIMITS":
+            return self._guarded_torque_limit_write(
+                "follower", val,
+                lambda: self.old_follower_set_reg_m(reg_name, val, print_time),
+                lambda: self.old_follower_get_reg(reg_name))
         if not self._is_sync_active or not self._needs_sync_pause(self.follower, reg_name):
             return self.old_follower_set_reg_m(reg_name, val, print_time)
         self.cmd_sync_pause.send([self.sync_oid])
@@ -747,6 +1191,12 @@ class TMC4671Sync:
             self.cmd_sync_resume.send([self.sync_oid])
 
     def _leader_write_raw(self, reg, addr, val, *, verify=False):
+        if (self._is_sync_active and addr is None
+                and reg == REG_PID_TORQUE_FLUX_LIMITS):
+            return self._guarded_torque_limit_write(
+                "leader", val,
+                lambda: self.old_leader_write_raw(reg, addr, val, verify=verify),
+                lambda: self.old_leader_get_reg("PID_TORQUE_FLUX_LIMITS"))
         if not self._is_sync_active or addr is None:
             return self.old_leader_write_raw(reg, addr, val, verify=verify)
         self.cmd_sync_pause.send([self.sync_oid])
@@ -765,6 +1215,12 @@ class TMC4671Sync:
             self.cmd_sync_resume.send([self.sync_oid])
 
     def _follower_write_raw(self, reg, addr, val, *, verify=False):
+        if (self._is_sync_active and addr is None
+                and reg == REG_PID_TORQUE_FLUX_LIMITS):
+            return self._guarded_torque_limit_write(
+                "follower", val,
+                lambda: self.old_follower_write_raw(reg, addr, val, verify=verify),
+                lambda: self.old_follower_get_reg("PID_TORQUE_FLUX_LIMITS"))
         if not self._is_sync_active or addr is None:
             return self.old_follower_write_raw(reg, addr, val, verify=verify)
         self.cmd_sync_pause.send([self.sync_oid])
@@ -813,6 +1269,7 @@ class TMC4671Sync:
 
     def handle_disconnect(self):
         self._is_sync_active = False
+        self._status_interlock_armed = False
         self._unwrap_tmc_methods()
         if hasattr(self, 'cmd_sync_stop'):
             try:
@@ -843,7 +1300,8 @@ class TMC4671Sync:
         last_leader_value = params['last_leader_value']
         last_follower_value = params['last_follower_value']
         trim_counts = params['trim_counts']
-        max_isr_cycles = params['max_isr_cycles']
+        max_isr_cycles = max(params['max_isr_cycles'], self._isr_max_carry)
+        self._isr_max_carry = 0
         last_isr_cycles = params['last_isr_cycles']
         last_vel_ff = params.get('last_vel_ff', 0)
         last_torque_ff = params.get('last_torque_ff', 0)
@@ -881,7 +1339,9 @@ class TMC4671Sync:
                            f"Feedforward: vel_gain={self.ff_velocity_gain:.2f} (last={last_vel_ff} RPM) "
                            f"accel={self.ff_accel_ma_per_m_s2:.1f}mA/(m/s^2) "
                            f"(last={last_torque_ff} LSB / {ff_torque_ma:.0f} mA, "
-                           f"lpf={self.ff_accel_lpf_hz:.0f}Hz, clamp=+/-{self.ff_max_torque_ma:.0f}mA)\n"
+                           f"lpf={self.ff_accel_lpf_hz:.0f}Hz, clamp=+/-{self._ff_clamp_ma():.0f}mA "
+                           f"of {self.ff_max_torque_ma:.0f}mA requested, "
+                           f"burst headroom {self.ff_torque_headroom_lsb * self.equalizer_current_scale_ma_lsb:.0f}mA)\n"
                            f"Torque Guard: {'off' if self.div_thresh_lsb == 0 else f'{self.torque_divergence_ma:.0f}mA ({self.div_thresh_lsb} LSB) for {self.torque_divergence_ms:.0f}ms ({self.div_ticks} ticks)'}\n"
                            f"Rates: sync={self.sync_rate} Hz "
                            f"trajectory={traj_rate} Hz (decim={self.trajectory_decimation})\n"
@@ -1008,10 +1468,6 @@ class TMC4671Sync:
                 self._recompute_equalizer_params()
             except ValueError as e:
                 raise gcmd.error(str(e))
-            # While sync is running the new feedforward clamp takes effect
-            # immediately; SYNC_START repeats this check otherwise.
-            if self._is_sync_active:
-                self._check_ff_current_headroom(gcmd)
         except Exception:
             for k, v in saved_tunables.items():
                 setattr(self, k, v)
@@ -1035,14 +1491,7 @@ class TMC4671Sync:
                 self.eq_freeze_accel_counts,
                 1 if self.equalizer_zoh_lead else 0,
             ])
-            self.cmd_sync_config_ff.send([
-                self.sync_oid,
-                self.ff_vel_gain_q16,
-                self.ff_accel_gain_q16,
-                self.ff_accel_lpf_alpha_q16,
-                self.ff_max_vel,
-                self.ff_max_torque_lsb,
-            ])
+            self._send_ff_config()
             if div_ma is not None or div_ms is not None or (preset is not None and preset.strip().lower() == "config"):
                 self.cmd_sync_config_guard.send([
                     self.sync_oid,
@@ -1064,8 +1513,12 @@ class TMC4671Sync:
             f"zoh_lead={'on' if self.equalizer_zoh_lead else 'off'}, "
             f"ff_vel={self.ff_velocity_gain:.2f} (q16={self.ff_vel_gain_q16}), "
             f"ff_accel={self.ff_accel_ma_per_m_s2:.1f}mA/(m/s^2) (q16={self.ff_accel_gain_q16}, "
-            f"lpf={self.ff_accel_lpf_hz:.0f}Hz, max={self.ff_max_torque_ma:.0f}mA)"
+            f"lpf={self.ff_accel_lpf_hz:.0f}Hz, max={self.ff_max_torque_ma:.0f}mA "
+            f"requested, {self._ff_clamp_ma():.0f}mA applied)"
         )
+        msg = self._ff_torque_blocked_msg()
+        if msg is not None:
+            gcmd.respond_info(msg)
 
     def _stop_sync_internal(self, wait_for_moves=True):
         if wait_for_moves:
@@ -1075,6 +1528,11 @@ class TMC4671Sync:
         try:
             self.cmd_sync_stop.send([self.sync_oid])
         finally:
+            try:
+                self._disarm_status_interlock()
+            except Exception:
+                logging.exception("TMC4671 Sync '%s': could not restore "
+                                  "STATUS_MASK", self.name)
             self._is_sync_active = False
             self._unwrap_tmc_methods()
 
@@ -1099,81 +1557,6 @@ class TMC4671Sync:
         self._stop_sync_internal(wait_for_moves=True)
         gcmd.respond_info(f"TMC4671 Sync '{self.name}' stopped.")
 
-    def _check_chip_identity(self, gcmd):
-        """Refuse to start sync on a TMC4671 that is absent or has reset.
-
-        A TMC4671 that resets (for example on a supply brownout) loses every
-        register the host configured. CHIPINFO_SI_TYPE shows whether the chip
-        answers at all; MOTOR_TYPE_N_POLE_PAIRS is the sentinel that shows
-        whether it still holds the configuration written at init. Must be
-        called before the follower trapq is unlinked or the follower is armed,
-        so a refusal leaves nothing to roll back.
-        """
-        for role, name, driver in (
-            ("Leader", self.leader_name, self.leader),
-            ("Follower", self.follower_name, self.follower),
-        ):
-            mcu_tmc = driver.mcu_tmc
-            chip_id = mcu_tmc.get_register("CHIPINFO_SI_TYPE")
-            if chip_id != TMC4671_CHIP_ID:
-                raise gcmd.error(
-                    f"TMC4671 Sync '{self.name}' not started: {role} "
-                    f"'{name}' returned CHIPINFO_SI_TYPE 0x{chip_id:08x} "
-                    f"(expected 0x{TMC4671_CHIP_ID:08x}). The driver is "
-                    f"unpowered, held in reset, or SPI is not working.")
-            expected = mcu_tmc.get_fields().registers.get(
-                "MOTOR_TYPE_N_POLE_PAIRS")
-            if expected is None:
-                raise gcmd.error(
-                    f"TMC4671 Sync '{self.name}' not started: {role} "
-                    f"'{name}' has no configured MOTOR_TYPE_N_POLE_PAIRS "
-                    f"value to check the chip against.")
-            actual = mcu_tmc.get_register("MOTOR_TYPE_N_POLE_PAIRS")
-            if ((actual ^ expected) & TMC4671_MOTOR_CONFIG_MASK) != 0:
-                raise gcmd.error(
-                    f"TMC4671 Sync '{self.name}' not started: {role} "
-                    f"'{name}' reads MOTOR_TYPE_N_POLE_PAIRS "
-                    f"0x{actual & TMC4671_MOTOR_CONFIG_MASK:06x}, but the "
-                    f"host configured "
-                    f"0x{expected & TMC4671_MOTOR_CONFIG_MASK:06x}. The chip "
-                    f"has probably reset and lost its configuration; "
-                    f"re-initialize it (INIT_TMC or FIRMWARE_RESTART) and "
-                    f"re-align before starting sync.")
-
-    def _check_ff_current_headroom(self, gcmd):
-        """Refuse torque feedforward that could exceed the current ceiling.
-
-        The torque offset written to 0x65 bypasses PID_TORQUE_FLUX_LIMITS
-        (datasheet Figure 32: the offset joins after the target input
-        limiter), so each motor can be asked for its torque limit plus the
-        feedforward clamp. Reads the live limit from both drivers; 0x5E is a
-        direct register, so this is safe while sync is active.
-        """
-        if self.ff_accel_gain_q16 == 0 or self.ff_max_torque_lsb == 0:
-            return
-        scale = self.equalizer_current_scale_ma_lsb
-        ff_ma = self.ff_max_torque_lsb * scale
-        for role, name, driver in (
-            ("Leader", self.leader_name, self.leader),
-            ("Follower", self.follower_name, self.follower),
-        ):
-            limit_lsb = driver.mcu_tmc.get_register(
-                "PID_TORQUE_FLUX_LIMITS") & 0xFFFF
-            limit_ma = limit_lsb * scale
-            # One LSB of slack so mA -> LSB rounding cannot cause a refusal.
-            if limit_ma + ff_ma > self.ff_current_ceiling_ma + scale:
-                raise gcmd.error(
-                    f"TMC4671 Sync '{self.name}': torque feedforward "
-                    f"refused. {role} '{name}' has a torque limit of "
-                    f"{limit_ma:.0f} mA (PID_TORQUE_FLUX_LIMITS) and the "
-                    f"feedforward clamp is {ff_ma:.0f} mA. The TMC4671 adds "
-                    f"the feedforward offset after that limit, so the motor "
-                    f"could be asked for {limit_ma + ff_ma:.0f} mA, above "
-                    f"ff_current_ceiling_ma "
-                    f"({self.ff_current_ceiling_ma:.0f} mA). Lower the "
-                    f"driver's run_current or ff_max_torque_ma (FF_MAX_MA), "
-                    f"or turn torque feedforward off (ACCEL_FF=0).")
-
     def cmd_SYNC_START(self, gcmd):
         if not hasattr(self, 'cmd_sync_start'):
             gcmd.respond_info("TMC4671 Sync not fully initialized yet.")
@@ -1188,16 +1571,9 @@ class TMC4671Sync:
         if toolhead is not None:
             toolhead.wait_moves()
 
-        # Chip-reset sentinel: both drivers must answer and still hold their
-        # configuration. CHIP_CHECK=0 skips this for a bench or simulator with
-        # no TMC4671 attached; never use it with motors powered.
-        if gcmd.get_int("CHIP_CHECK", 1, minval=0, maxval=1):
-            self._check_chip_identity(gcmd)
-        else:
-            gcmd.respond_info(
-                f"TMC4671 Sync '{self.name}': CHIP_CHECK=0, skipping the "
-                f"chip identity and reset check.")
-        self._check_ff_current_headroom(gcmd)
+        # Refuse to arm on a reset or unidentified TMC4671 before changing any
+        # state (finding 14a).
+        self._verify_driver_identity()
 
         follower_unlinked = False
         sync_started = False
@@ -1227,16 +1603,17 @@ class TMC4671Sync:
                             self.ff_vel_pole_ratio = new_ratio
                             self.ff_pos_poles = pp
                             self._recompute_equalizer_params()
-                            self.cmd_sync_config_ff.send([
-                                self.sync_oid,
-                                self.ff_vel_gain_q16,
-                                self.ff_accel_gain_q16,
-                                self.ff_accel_lpf_alpha_q16,
-                                self.ff_max_vel,
-                                self.ff_max_torque_lsb,
-                            ])
                 except Exception:
                     pass
+
+            # Re-read the live PID_TORQUE_FLUX_LIMITS on both drivers (TIM6 is
+            # stopped, so no pause is needed) and send the torque-feedforward
+            # clamp before the ISR can write 0x65.
+            self._apply_ff_torque_headroom(self._read_torque_limits(read_live=True))
+            self._send_ff_config()
+            ff_blocked_msg = self._ff_torque_blocked_msg()
+            if ff_blocked_msg is not None:
+                logging.warning(ff_blocked_msg)
 
             # For position_equalizer mode, latch the exact encoder/target offset
             # while stationary so engaging sync at any bed position has zero jump.
@@ -1251,8 +1628,14 @@ class TMC4671Sync:
             # Install wrappers AFTER the sync task is running on the MCU.
             self._wrap_tmc_methods()
             self._is_sync_active = True
+            # STATUS_MASK is a direct register, so this needs no pause.
+            self._arm_status_interlock()
         except Exception:
             self._is_sync_active = False
+            try:
+                self._disarm_status_interlock()
+            except Exception:
+                pass
             self._unwrap_tmc_methods()
             if sync_started:
                 try:
@@ -1270,10 +1653,12 @@ class TMC4671Sync:
                     pass
             raise
         gcmd.respond_info(f"TMC4671 Sync '{self.name}' started at {self.sync_rate}Hz.")
+        if ff_blocked_msg is not None:
+            gcmd.respond_info(ff_blocked_msg)
 
     def cmd_SPI_TEST(self, gcmd):
         count = gcmd.get_int("COUNT", 1000, minval=1, maxval=100000)
-        expected = TMC4671_CHIP_ID
+        expected = CHIPINFO_SI_TYPE_TMC4671
 
         leader_errors = 0
         follower_errors = 0

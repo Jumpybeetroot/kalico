@@ -908,6 +908,11 @@ class TMCVirtualPinHelper:
                                                    "REF_SW_R",
                                                    "REF_SW_L"])
         self.status_mask = 0
+        # STATUS_MASK to hold outside homing moves. 0 unless a module such as
+        # tmc4671_sync arms a running fault mask; homing restores it.
+        self.running_status_mask = 0
+        self.homing_mask_active = False
+        self.homing_end_time = 0.
         for f in self.status_mask_entries:
             self.status_mask = self.fields.set_field(f, 1,
                                                      self.status_mask,
@@ -932,6 +937,19 @@ class TMCVirtualPinHelper:
             raise ppins.error("tmc virtual endstop requires diag pin config")
         self.mcu_endstop = ppins.setup_pin('endstop', self.diag_pin)
         return self.mcu_endstop
+    def set_running_status_mask(self, mask: int) -> None:
+        """Set the STATUS_MASK held outside homing moves.
+
+        Written immediately unless a homing move is in progress, in which case
+        handle_homing_move_end applies it. STATUS_FLAGS is cleared around the
+        write so a stale latched flag cannot assert STATUS.
+        """
+        self.running_status_mask = int(mask) & 0xffffffff
+        if self.homing_mask_active:
+            return
+        self.mcu_tmc.set_register_once("STATUS_FLAGS", 0)
+        self.fields.STATUS_MASK.write(self.running_status_mask)
+        self.mcu_tmc.set_register_once("STATUS_FLAGS", 0)
     def handle_homing_move_begin(self, hmove: Any) -> None:
         """Handle the beginning of a homing move.
 
@@ -941,6 +959,7 @@ class TMCVirtualPinHelper:
         """
         # Always observe: set STATUS_MASK and log flags for any homing move on this axis.
         # Homing current change is only applied when this is the active (virtual) endstop.
+        self.homing_mask_active = True
         self.mcu_tmc.set_register_once("STATUS_FLAGS", 0)
         self.printer.lookup_object('toolhead').dwell(0.005)
         self.fields.STATUS_MASK.write(self.status_mask)
@@ -962,10 +981,15 @@ class TMCVirtualPinHelper:
         status = self.mcu_tmc.get_register("STATUS_FLAGS")
         fmt = self.fields.pretty_format("STATUS_FLAGS", status)
         logging.info("TMC 4671 '%s' status at homing end %s", self.name, fmt)
-        # Always: clear STATUS_MASK after any homing move on this axis.
-        self.mcu_tmc.set_register_once("STATUS_FLAGS", 0)
-        self.fields.STATUS_MASK.write(0)
-        self.mcu_tmc.set_register_once("STATUS_FLAGS", 0)
+        # Always: restore the running STATUS_MASK (0 unless a fault mask is
+        # armed) after any homing move on this axis.
+        try:
+            self.mcu_tmc.set_register_once("STATUS_FLAGS", 0)
+            self.fields.STATUS_MASK.write(self.running_status_mask)
+            self.mcu_tmc.set_register_once("STATUS_FLAGS", 0)
+        finally:
+            self.homing_mask_active = False
+            self.homing_end_time = self.printer.get_reactor().monotonic()
         if self.mcu_endstop not in hmove.get_mcu_endstops():
             return
         self.fields.PID_VELOCITY_LIMIT.write(self._saved_velocity_limit)
@@ -1281,7 +1305,8 @@ class TMC4671:
         self.current_helper = CurrentHelper(config, self.mcu_tmc)
         self.error_helper = TMCErrorCheck(config, self.mcu_tmc,
                                           self.current_helper)
-        TMCVirtualPinHelper(config, self.mcu_tmc, self.current_helper)
+        self.virtual_pin_helper = TMCVirtualPinHelper(
+            config, self.mcu_tmc, self.current_helper)
         gcode.register_mux_command("SET_TMC_FIELD", "STEPPER", self.name,
                                    self.cmd_SET_TMC_FIELD,
                                    desc=self.cmd_SET_TMC_FIELD_help)
