@@ -296,6 +296,7 @@ python3 scripts/sim_awd_corexy.py --faults                  # 5 mandatory C-ISR 
 python3 scripts/sim_awd_corexy.py --damping                 # Belt-mode ringdown of the cascade, observer damping injection, rotor recoil cancellation (~9 s, not in the default run)
 python3 scripts/sim_awd_corexy.py --machines                # Usable accel per machine and drive configuration, machines read from PrintSim specs (not in the default run)
 python3 scripts/sim_awd_corexy.py --stretch                 # Belt-stretch compensation with a shortened smoothing window, swept over belt-frequency error (not in the default run)
+python3 scripts/sim_awd_corexy.py --feedforward             # What the FOC feedforward needs for stretch compensation: tick rate, look-ahead, two-mass model (not in the default run)
 python3 scripts/sim_awd_corexy.py --recommend --pulley 24 --freq-x 128 --freq-y 98
 python3 scripts/analyze_awd_resonances.py --x resonances_x_*.csv --y resonances_y_*.csv
 ```
@@ -361,6 +362,21 @@ What it shows on the two default machines (simulator only, not hardware-verified
 - With the firmware feedforward as it is, the compensating kernels are worse than `smooth_mzv` (about 0.7-0.9×) at both 25 Hz and 100 Hz position-loop bandwidth: the servo does not follow the sharper motor command. The feedforward, not the kernel, is the gate on FOC.
 - Above roughly 100,000 mm/s² a 300 mm/s reversal has acceleration phases shorter than the smoothing window, so the top of the table is not a sustained acceleration; `--speed 500` lowers those figures.
 - One belt mode per axis, an ideal open-loop stepper, a linear belt. None of that is settled until it is measured on a machine.
+
+### What the FOC feedforward needs (`--feedforward`)
+
+`--feedforward` takes the "exact feedforward" of `--stretch` apart on the same machines. Each row is one kind of feedforward; the columns are usable acceleration for `smooth_mzv` and for the stretch-compensating kernel at two windows, with the belt frequency 2% and 5% off, plus the peak motor-to-command follow error at 50,000 mm/s².
+
+- **Past targets / one tick ahead.** The firmware differences the sampled position target, so its speed is half a tick old and its acceleration a full tick old before the offset is held for another tick. "One tick ahead" takes speed and acceleration at the middle of the coming tick from planned targets up to one tick ahead.
+- **One mass / two-mass.** The firmware sends `(rotor + load) × motor acceleration`. With a pre-lead kernel the motor accelerates much harder than the load, so the right torque is the rotor's own inertia torque plus the belt force of a planned load, which a two-state model at the tuned belt frequency supplies.
+- All rows except the first (the real firmware step) and the last (exact) are a simulator-side block with the offsets rounded to the register LSBs. None is in firmware.
+
+What it shows (simulator only, not hardware-verified):
+
+- The 1 kHz tick is not the limit. One tick of look-ahead cuts the follow error on the 2WD stand-in from about 250 µm to about 40 µm, and adding the two-mass model brings it to about 20 µm against 14 µm for the exact feedforward. Usable acceleration with look-ahead and the two-mass model at 1 kHz is within about 10-20% of exact.
+- The two-mass model without look-ahead changes nothing, and look-ahead with one mass gets only part of the way (the compensating kernels are then stopped by ringing).
+- Read the follow-error column with the usable figures. A feedforward that lags throws the toolhead long, which cancels kernel rounding in the corner metric, so the "past targets" rows at 2-4 kHz can read higher than exact without being better.
+- Look-ahead needs planned targets one tick in the future on the MCU. The sync ISR reads the position target back from the TMC4671 and has no such thing today; where it would come from (the step queue, or a second time-advanced step stream) is an open firmware design question.
 
 ### Scoring the inverse-model smoothers (`SHAPER_CALIBRATE`)
 
