@@ -24,12 +24,16 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 | `klippy/extras/kalico_follower_stepper.py` | Optional `[kalico_follower_stepper <name>]` wrapper allowing `tmc4671_sync.py` to unlink/relink the Follower trapq around active sync. |
 | `klippy/extras/tmc4671.py` (+ `tmc4671_{regs,biquad,profiles,board,temperature_sensor}.py`, `foc_motor.py`) | Modular TMC4671 FOC driver synced from `andrewmcgr/tmc-4671` (`8f2953e7`), with AWD `get_spi_oid()`, `kalico_follower_stepper` fallback, `allow_no_motor_current`, zero-SPI `get_status()`, named-register `set_register` biquad writes, and `wait_moves()`. |
 | `klippy/extras/shaper_defs.py` | `get_flatness_smoother()`, `get_flatness_zvd_smoother()`, `get_flatness_ei_smoother()`, `get_flatness_dual_smoother()`, and `INPUT_SMOOTHERS` registration. |
+| `klippy/extras/shaper_calibrate.py` | Shaper auto-tuning; scores `smooth_flatness*` on the toolhead-side kernel and on the worst case over a belt-frequency spread (`freq_spread`, `SHAPER_CALIBRATE SHAPERS=... FREQ_SPREAD=...`). |
+| `klippy/extras/belt_frequency_check.py` | `[belt_frequency_check]` / `BELT_FREQUENCY_CHECK`: pre-print drift check of the measured belt peak against a stored reference and the active smoother's robust band. |
 | `klippy/extras/extruder_smoother.py` | `EXTURDER_SMOOTHERS` entries and exact physical-nozzle kernels for `smooth_flatness`, `smooth_flatness_zvd`, and `smooth_flatness_ei`. |
 | `config/example-awd-ouroboros.cfg` | Ready-to-adapt dual-Ouroboros AWD CoreXY config template with `AWD_STAGE_*` A/B toggle macros. |
-| `scripts/sim_awd_corexy.py` | 25 kHz coupled 3-DOF/4-motor 2D AWD CoreXY physics + compiled C (`integrate.c` + `tmc4671_sync.c`) A/B & fault-injection simulator. |
+| `scripts/sim_awd_corexy.py` | 25 kHz coupled 3-DOF/4-motor 2D AWD CoreXY physics + compiled C (`integrate.c` + `tmc4671_sync.c`) A/B & fault-injection simulator. `--damping` adds the belt-mode ringdown, observer damping-injection and rotor recoil-cancellation study (1D only). |
 | `scripts/analyze_awd_resonances.py` | Pure-stdlib `TEST_RESONANCES` CSV auto-analyzer (3×3 grid shift, `-3 dB` damping, racking peak detection, Q3.29 notch validation). |
 | `test/test_tmc4671_sync_config.py` | Unit tests + host-compiled C tests for equalizer/slosh math and STM32H7-stubbed `TIM6_DAC_IRQHandler` (`-Wall -Wextra -Werror`). |
 | `test/test_tmc4671_sync_safety.py` | Host-only tests with fake drivers for the torque-feedforward trim and refusal (finding 13), the `SYNC_START` chip-reset check, and the opt-in STATUS-pin interlock with the real `TMCVirtualPinHelper` mask switching (finding 14). |
+| `test/test_sim_belt_damping.py` | Sanity tests for the simulator's `--damping` suite (gain 0 reproduces the baseline, ring-fit helper, suite completes). |
+| `test/test_belt_stretch_tools.py` | Tests for toolhead-side calibrator scoring, the frequency-spread sweep, feedforward acceleration coverage, and `BELT_FREQUENCY_CHECK`. |
 | `test/test_smooth_flatness.py` | Frequency-domain pole-zero cancellation tests + host-compiled `klippy/chelper/integrate.c` parabola pre-lead verification. |
 | `docs/AWD_ARCHITECTURE_HANDOFF.md` | Full architecture handoff, research findings, caveats, and review checklist. |
 | `docs/AWD_UPGRADE_ROADMAP.md` | Hardware-agnostic staged upgrade roadmap (Stages 0–5) and prerequisites for each software feature. |
@@ -82,6 +86,7 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
   - Never live-schedule `BIQUAD_T` mid-move; call `toolhead.wait_moves()` before modifying biquad registers.
   - Validate post-quantization integers before any SPI write (S32 bounds, integer Jury stability, `r_max <= 0.999`, DC error `<= 0.1%`, and `|1/A|_inf <= 10,000`).
   - Use depth-limited (`-10` to `-15 dB`), moderate-Q (`1.5–2.5`) pre-warped bilinear notches in `BIQUAD_T`—never infinite-depth notches on position-varying CoreXY belts.
+- **Simulator findings on belt-mode damping (`scripts/sim_awd_corexy.py --damping`, single axis, not hardware-verified):** the `BIQUAD_T` notch roughly halves belt-mode damping (zeta about 0.13 to 0.07) and lowers the ringing mode about 7%, so the coupled mode sits about 11% below the locked-rotor frequency the smoothers are tuned to. A torque offset proportional to the estimated belt-deflection *rate* removes damping at 1, 2 and 4 kHz and must not be implemented. A torque offset proportional to the estimated belt *force deviation from plan* about doubles damping at 2-4 kHz but barely changes post-move error. The suite's `ring` metric is mostly servo settling, not belt ringing.
 - **Do NOT use TMC4671 Q2.30 hardware feedforward registers** (Datasheet §4.8.3, p. 65: software feedforward through the offset registers is recommended because the hardware path has no amplification). Use MCU software feedforward via `0x67` (`PID_VELOCITY_OFFSET`) and `0x65` (`PID_TORQUE_FLUX_OFFSET`), implemented symmetrically for Leader+Follower in `src/tmc4671_sync.c` (`tmc4671_sync_config_ff`, default OFF / zero extra SPI, auto-zeroed on `valid_mode_ticks < 2` and `SYNC_STOP`).
 
 ### H. `smooth_flatness`, `smooth_flatness_zvd`, & `smooth_flatness_ei` Smoother Rules
@@ -90,6 +95,9 @@ Engineering rules, silicon invariants, and verification commands for the AWD clo
 - `smooth_flatness_ei` splits the two zero pairs to `f_b / 1.16` and `f_b * 1.16` (via `get_flatness_dual_smoother`) over the same `1.18/f_b` window (`L1 = 1.09`), holding PRV `< 4.5%` across a full `±20%` span (ideal for wide bed shifts or Y-axis + gantry racking split peaks).
 - All three must be tuned to the **locked-rotor** belt frequency $f_b$ (not the lower coupled servo+belt ringdown peak).
 - `TypedInputSmootherParams.get_smoother()` in `klippy/extras/input_shaper.py` forwards `damping_ratio_x/y` (and `SET_INPUT_SHAPER DAMPING_RATIO_X/Y=...`) into smoothers.
+- `shaper_defs.INVERSE_MODEL_SMOOTHERS` is the single map from each inverse-model smoother to its toolhead-side kernel; `extruder_smoother.py` and `shaper_calibrate.py` both use it. Keep `SMOOTHER_ROBUST_BAND` keyed identically.
+- `shaper_calibrate.py` scores these smoothers' smoothing / `max_accel` on the toolhead-side kernel and their vibrations on the worst case over `freq_spread` (default `DEFAULT_INVERSE_MODEL_FREQ_SPREAD = 0.123` for them, `0` for every other shaper so stock results are unchanged). Never score them at the measured peak alone: the single-zero kernel then looks several times better than it is.
+- Motor acceleration exceeds the commanded toolhead acceleration by the kernel's L1 norm (`get_smoother_l1_norm`, `AxisInputSmoother.get_motor_accel_factor()`), and by `sqrt(2)` on CoreXY diagonals. `tmc4671_sync.py` (`calc_ff_accel_coverage_mm_s2`, `_ff_accel_coverage_msg()`) warns at `SYNC_START` / `SYNC_TUNE` when `max_accel` exceeds what the torque-feedforward clamp covers.
 - `extruder_smoother.get_extruder_smoother(..., pure_bell=True)` returns the exact physical nozzle kernel without motor-side belt-stretch pre-lead: pure sextic $W_0$ (`get_flatness_bell_smoother`) for `smooth_flatness`, and strictly non-negative $L(D) w_{0,10}$ (`get_flatness_zvd_nozzle_smoother`) for `smooth_flatness_zvd` / `smooth_flatness_ei`.
 
 ---
@@ -101,11 +109,13 @@ Run these before committing any change to AWD sync, TMC4671, or smoothers:
 ```bash
 # 1. Host unit + C-compiled ISR & chelper/integrate.c verification tests (via .venv with PrintDB installed)
 .venv/bin/pytest --noconftest test/test_tmc4671_sync_config.py test/test_smooth_flatness.py test/test_awd_host_boot.py \
-    test/test_tmc4671_sync_safety.py -v
+    test/test_tmc4671_sync_safety.py test/test_belt_stretch_tools.py test/test_sim_belt_damping.py -v
 
 # 2. Python syntax & whitespace sanity
 .venv/bin/python -m py_compile klippy/extras/tmc4671_sync.py klippy/extras/tmc4671.py \
     klippy/extras/tmc4671_profiles.py klippy/extras/shaper_defs.py klippy/extras/extruder_smoother.py \
+    klippy/extras/shaper_calibrate.py klippy/extras/belt_frequency_check.py test/test_belt_stretch_tools.py \
+    test/test_sim_belt_damping.py \
     scripts/sim_awd_corexy.py test/test_tmc4671_sync_config.py test/test_smooth_flatness.py \
     test/test_tmc4671_sync_safety.py
 git diff --check

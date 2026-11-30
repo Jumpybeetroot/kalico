@@ -2438,6 +2438,46 @@ section of the measuring resonances guide for more information on
 
 ## Config file helpers
 
+### [belt_frequency_check]
+
+Pre-print belt frequency drift check (requires a
+[resonance_tester](#resonance_tester) section). See the
+[command reference](G-Codes.md#belt_frequency_check).
+
+```
+[belt_frequency_check]
+#reference_freq_x:
+#reference_freq_y:
+#   Resonance peak (in Hz) measured by BELT_FREQUENCY_CHECK SAVE=1 on the
+#   tuned machine. Normally written by SAVE_CONFIG.
+#bed_frequency_spread: 0.0
+#   How much the belt frequency varies across the bed, as a +/- fraction
+#   (0.123 means +/-12.3%). The shaper's robust band has to cover this
+#   first; what is left is the allowed drift.
+#allowed_drift_x:
+#allowed_drift_y:
+#   Allowed drift as a +/- fraction, overriding the value derived from
+#   the active shaper (5% for smooth_flatness, 12.3% for
+#   smooth_flatness_zvd, 20% for smooth_flatness_ei, 5% otherwise, minus
+#   bed_frequency_spread).
+#min_allowed_drift: 0.02
+#   Lower bound on the derived allowed drift.
+#warn_fraction: 0.5
+#   Warn when the drift exceeds this fraction of the allowed drift.
+#sweep_span: 0.25
+#   Half-width of the sweep around the reference, as a fraction.
+#hz_per_sec: 4.0
+#   Sweep rate. The default takes about 12 seconds per axis.
+#accel_per_hz:
+#   Defaults to the [resonance_tester] value.
+#test_point:
+#   X, Y, Z of the measurement position. Defaults to the first
+#   [resonance_tester] probe point.
+#on_fail: error
+#   "error" aborts the running macro when the drift is out of range;
+#   "warn" only reports it.
+```
+
 ### [board_pins]
 
 Board pin aliases (one may define any number of sections with a

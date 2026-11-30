@@ -293,6 +293,7 @@ See [config/example-awd-ouroboros.cfg](config/example-awd-ouroboros.cfg) for a r
 ```bash
 python3 scripts/sim_awd_corexy.py                           # Full 5-suite run (1D, 4-motor 2D CoreXY, 48V bus, faults, advisor)
 python3 scripts/sim_awd_corexy.py --faults                  # 5 mandatory C-ISR fault-injection & wraparound checks
+python3 scripts/sim_awd_corexy.py --damping                 # Belt-mode ringdown of the cascade, observer damping injection, rotor recoil cancellation (~9 s, not in the default run)
 python3 scripts/sim_awd_corexy.py --recommend --pulley 24 --freq-x 128 --freq-y 98
 python3 scripts/analyze_awd_resonances.py --x resonances_x_*.csv --y resonances_y_*.csv
 ```
@@ -316,7 +317,46 @@ smoother_freq_y: 105.0
 damping_ratio_y: 0.05
 ```
 
+### Scoring the inverse-model smoothers (`SHAPER_CALIBRATE`)
+
+The three `smooth_flatness*` smoothers send the motor a kernel with a belt-stretch pre-lead, but the toolhead follows a narrower kernel. `SHAPER_CALIBRATE` and `scripts/calibrate_shaper.py` account for that:
+
+- **Smoothing and suggested `max_accel` use the toolhead-side kernel** (`shaper_defs.INVERSE_MODEL_SMOOTHERS`). This assumes the belt model holds; it is a prediction, not a measurement.
+- **Their vibration score is the worst case over a belt-frequency spread**, `±12.3%` by default (`DEFAULT_INVERSE_MODEL_FREQ_SPREAD`). An exact zero is only as good as the frequency it sits at, so single-zero `smooth_flatness` is rejected once the spread is included.
+- **The log reports the motor acceleration overhead** (the kernel's L1 norm, `1.09–1.17×`).
+
+These smoothers are not auto-tuned by default. Name them, and optionally set the spread for every candidate so the comparison is at equal robustness:
+
+```
+SHAPER_CALIBRATE AXIS=X SHAPERS=smooth_mzv,smooth_ei,smooth_flatness_zvd,smooth_flatness_ei FREQ_SPREAD=0.123
+```
+
+`FREQ_SPREAD` is the `±` fraction the belt frequency varies across the bed (from the 3×3 map). Left unset, it is `0.123` for the `smooth_flatness*` smoothers and `0` for all others, which keeps stock results unchanged.
+
+### Feedforward acceleration coverage
+
+Torque feedforward is clamped (`ff_max_torque_ma`), so it only covers accelerations up to `clamp / ff_accel_ma_per_m_s2`, divided by two factors: the input smoother's motor acceleration overhead, and `√2` on CoreXY, where a diagonal move puts the whole acceleration on one motor pair. `SYNC_START` and `SYNC_TUNE` warn when `max_accel` is above that figure, and `DUMP_SYNC` prints it as `Feedforward accel coverage`. Above it the feedforward is clipped and the servo following error returns. It is a warning only; `max_accel` is not changed for you.
+
+### Pre-print belt-frequency check (`[belt_frequency_check]`)
+
+Belt tension and temperature move the belt frequency between prints. `BELT_FREQUENCY_CHECK` runs a short sweep (about 12 s per axis) around a stored reference peak and compares the drift with what the active smoother can absorb. It needs `[resonance_tester]` and a toolhead accelerometer.
+
+```ini
+[belt_frequency_check]
+bed_frequency_spread: 0.123   # +/- fraction the frequency varies across the bed (3x3 map)
+#on_fail: error               # or warn
+#reference_freq_x / reference_freq_y are written by SAVE=1 + SAVE_CONFIG
+```
+
+1. On the tuned machine, at printing temperature: `BELT_FREQUENCY_CHECK SAVE=1`, then `SAVE_CONFIG`.
+2. In the print-start macro: `BELT_FREQUENCY_CHECK`.
+
+The allowed drift is the smoother's robust band (`±5%` single-zero, `±12.3%` double-zero, `±20%` split-zero; `±5%` for other shapers) minus `bed_frequency_spread`, never less than `min_allowed_drift` (`2%`). With a `±12.3%` bed spread, `smooth_flatness_zvd` has no margin left for drift and `smooth_flatness_ei` has `±7.7%`. A drift beyond the allowed value aborts with an error (or only reports with `ON_FAIL=WARN`); beyond half of it, it warns.
+
+The reference is the peak this sweep measured, not the configured smoother frequency: on a closed-loop drive the measured peak is the coupled servo+belt mode, which reads lower than the locked-rotor frequency the smoothers are tuned to. Re-run `SAVE=1` after changing servo gains, belts or tension.
+
 ## Project Structure
+* **`klippy/extras/belt_frequency_check.py`** — `BELT_FREQUENCY_CHECK`: pre-print belt-frequency drift check against the active smoother's robust band.
 * **`klippy/extras/tmc4671_sync.py`** — Klipper Python module. Parses the `[tmc4671_sync ...]` config, validates OIDs, computes the trajectory decimation, and dispatches the C-level sync configuration / start / stop / pause / resume commands.
 * **`klippy/extras/kalico_follower_stepper.py`** — Optional follower stepper wrapper. Registers the follower MCU stepper under its normal name while allowing `tmc4671_sync.py` to unlink its trapq during active sync.
 * **`src/tmc4671_sync.c`** — MCU C-module. Owns `TIM6_DAC_IRQHandler` (the hardware-timer ISR), the torque mirror, the decimated trajectory loop, the mode-second safety clamp, the following-error E-stop, and the per-fire `timer_read_time()` instrumentation used by `DUMP_SYNC`.

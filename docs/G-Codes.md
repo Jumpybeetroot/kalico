@@ -1825,7 +1825,8 @@ frequency response is calculated (across all probe points) and written into
 #### SHAPER_CALIBRATE
 `SHAPER_CALIBRATE [AXIS=<axis>] [NAME=<name>] [FREQ_START=<min_freq>]
 [FREQ_END=<max_freq>] [ACCEL_PER_HZ=<accel_per_hz>] [HZ_PER_SEC=<hz_per_sec>]
-[CHIPS=<chip_name>] [MAX_SMOOTHING=<max_smoothing>] [INPUT_SHAPING=<0:1>]`:
+[CHIPS=<chip_name>] [MAX_SMOOTHING=<max_smoothing>] [INPUT_SHAPING=<0:1>]
+[SHAPERS=<shaper>[,<shaper>...]] [FREQ_SPREAD=<fraction>]`:
 Similarly to `TEST_RESONANCES`, runs the resonance test as configured, and tries
 to find the optimal parameters for the input shaper for the requested axis
 (or both X and Y axes if `AXIS` parameter is unset). If `MAX_SMOOTHING` is unset,
@@ -1839,7 +1840,32 @@ specified, NAME defaults to the current time in "YYYYMMDD_HHMMSS"
 format. Note that the suggested input shaper parameters can be
 persisted in the config by issuing `SAVE_CONFIG` command, and if
 `[input_shaper]` was already enabled previously, these parameters
-take effect immediately.
+take effect immediately. `SHAPERS` limits the candidates to the listed
+shapers and smoothers; it is the way to include the `smooth_flatness`,
+`smooth_flatness_zvd` and `smooth_flatness_ei` smoothers, which are not
+auto-tuned by default. `FREQ_SPREAD` is the `+/-` fraction by which the
+resonance frequency varies across the bed (for example `0.123`); when
+set, every candidate is scored on its worst case over that spread. If
+unset, it is `0.123` for the `smooth_flatness*` smoothers and `0` for
+all others. For the `smooth_flatness*` smoothers the reported smoothing
+and suggested max_accel are those of the toolhead-side kernel.
+
+### [belt_frequency_check]
+
+The following command is available when a
+[belt_frequency_check config section](Config_Reference.md#belt_frequency_check)
+is enabled.
+
+#### BELT_FREQUENCY_CHECK
+`BELT_FREQUENCY_CHECK [AXIS=<axis>] [SAVE=<0:1>] [ON_FAIL=<ERROR|WARN>]
+[FREQ=<frequency>] [INPUT_SHAPING=<0:1>]`: Runs a short resonance sweep
+around the stored reference frequency of the requested axis (or both X
+and Y if `AXIS` is unset), and compares the drift of the measured peak
+with what the active input shaper can absorb. A drift beyond the allowed
+value raises an error, which aborts a print-start macro, unless
+`ON_FAIL=WARN`. With `SAVE=1` the measured peak is stored as the new
+reference instead (searching around `FREQ`, the previous reference, or
+the configured shaper frequency); use `SAVE_CONFIG` to persist it.
 
 ### [respond]
 
