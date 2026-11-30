@@ -30,6 +30,13 @@ whose stretch term follows the map. The reference therefore scores exactly its
 stock ``max_accel``; everything else is relative to it.
 
 Nothing here is measured on a machine. One belt mode per axis is assumed.
+
+The rule scores corners and reversals. Fine detail is a harder test: short
+segments repeat at a rate that rises with acceleration and approaches the belt
+frequency, where a kernel has to remove motion in proportion to the frequency
+error it tolerates. ``scripts/sim_awd_corexy.py --paths`` runs whole paths and
+finds the figures here high by about a quarter with a map good to +/-5%, about
+right at +/-2 to 3%, and not reachable at all without a map.
 """
 
 import math
@@ -268,5 +275,7 @@ def format_report(result, axis=None):
                best["gain"], best["limit"], best["motor_accel_factor"]))
     lines.append(
         "  These figures assume one belt mode per axis and are not measured on "
-        "the machine. Confirm with a print before relying on them.")
+        "the machine. They score corners and reversals: fine detail (short "
+        "segments) holds less, and nothing without a map (README_AWD.md, "
+        "--paths). Confirm with a print before relying on them.")
     return lines
