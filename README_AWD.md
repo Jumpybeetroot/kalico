@@ -369,14 +369,30 @@ What it shows on the two default machines (simulator only, not hardware-verified
 
 - **Past targets / one tick ahead.** The firmware differences the sampled position target, so its speed is half a tick old and its acceleration a full tick old before the offset is held for another tick. "One tick ahead" takes speed and acceleration at the middle of the coming tick from planned targets up to one tick ahead.
 - **One mass / two-mass.** The firmware sends `(rotor + load) × motor acceleration`. With a pre-lead kernel the motor accelerates much harder than the load, so the right torque is the rotor's own inertia torque plus the belt force of a planned load, which a two-state model at the tuned belt frequency supplies.
-- All rows except the first (the real firmware step) and the last (exact) are a simulator-side block with the offsets rounded to the register LSBs. None is in firmware.
+- The rows between the first (the real firmware step) and the host table are a simulator-side block with the offsets rounded to the register LSBs.
+- **Host table.** A simulated host computes the two-mass feedforward ahead of time and queues it through the firmware's real table code (next section), which the sync tick interpolates at mid-tick. It lands on the "1 kHz, one tick ahead, two-mass" row: about 22 µm follow error on the 2WD stand-in against about 250 µm today.
 
 What it shows (simulator only, not hardware-verified):
 
 - The 1 kHz tick is not the limit. One tick of look-ahead cuts the follow error on the 2WD stand-in from about 250 µm to about 40 µm, and adding the two-mass model brings it to about 20 µm against 14 µm for the exact feedforward. Usable acceleration with look-ahead and the two-mass model at 1 kHz is within about 10-20% of exact.
 - The two-mass model without look-ahead changes nothing, and look-ahead with one mass gets only part of the way (the compensating kernels are then stopped by ringing).
 - Read the follow-error column with the usable figures. A feedforward that lags throws the toolhead long, which cancels kernel rounding in the corner metric, so the "past targets" rows at 2-4 kHz can read higher than exact without being better.
-- Look-ahead needs planned targets one tick in the future on the MCU. The sync ISR reads the position target back from the TMC4671 and has no such thing today; where it would come from (the step queue, or a second time-advanced step stream) is an open firmware design question.
+- Look-ahead inside the MCU would need planned targets one tick in the future, which the sync ISR does not have: it reads the position target back from the TMC4671. The host does have them, so the feedforward is computed on the host and played back by the MCU (next section).
+
+### Host-computed feedforward table (firmware side only, off by default)
+
+`src/tmc4671_sync.c` can take the two offsets from a table the host sends instead of from its own target differences. This is the MCU half of the look-ahead, two-mass feedforward above. **Nothing sends entries yet**: the host generator is not written, no config option turns the table on, and none of it has run on a board.
+
+- `tmc4671_sync_queue_ff oid clock vel torque` queues one entry: the planned `0x67` and `0x65` values at MCU clock `clock`. The queue holds 31 entries. An entry that is not after the newest queued one, or that finds the queue full, is dropped and counted; it never stops the print.
+- `tmc4671_sync_config_ff_table oid enable max_gap_ticks` selects the source (0 = in-ISR differences, the default) and empties the queue.
+- Each sync tick in `position_equalizer` mode interpolates linearly between the two entries around the **middle of the tick** (the offset is held for a tick, so mid-tick is the value with no average delay) and writes both motors only when the value changed. The result does not depend on the phase between the entry clocks and the tick, and entries may be up to `max_gap_ticks` (default 16, at most 64) ticks apart.
+- The existing clamps still apply to table values: `ff_max_velocity_rpm`, and the torque clamp that the host trims against burst current before every `tmc4671_sync_config_ff` send.
+- When the table has nothing for a tick (empty, not started, or a gap longer than `max_gap_ticks`), live offsets are written to zero once and no further SPI is used. If the offsets were non-zero at that moment it counts as an underrun. A last entry is held for one tick.
+- Offsets are also zeroed and the queue discarded when the mode gate closes (`valid_mode_ticks < 2`) and on `SYNC_STOP`; `SYNC_START` clears the queue and its counters. With the table off, nothing is queued, read or written: zero extra SPI.
+- `tmc4671_sync_ff_table_status` reports queued, applied, underrun and rejected counts; `DUMP_SYNC` prints them as `Feedforward table:` when the table is on.
+- Bus cost when playing is the same four writes per tick as the built-in feedforward (39.4 µs computed), or fewer when a value repeats. The interpolation adds one 64-bit division per tick, not yet measured on a board.
+
+Still to do before this can be used: the host generator (planned motor speed and acceleration per tick, X and Y load models at the mapped belt frequency, mapped onto the A/B motors, queued in clock order), single-motor support for 2WD, and a first run on hardware to measure message rate, clock alignment and motor follow error.
 
 ### Scoring the inverse-model smoothers (`SHAPER_CALIBRATE`)
 
