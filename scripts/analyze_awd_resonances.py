@@ -42,6 +42,31 @@ def _load_biquad_module():
     return importlib.import_module("extras.tmc4671_biquad")
 
 
+def _load_ring_module():
+    extras_dir = str(REPO_ROOT / "klippy" / "extras")
+    if "extras" not in sys.modules:
+        extras_pkg = types.ModuleType("extras")
+        extras_pkg.__path__ = [extras_dir]
+        sys.modules["extras"] = extras_pkg
+    return importlib.import_module("extras.ring_analysis")
+
+
+def csv_psd_power(path):
+    """Exponent n of a resonance CSV whose PSD goes as f^n * |response|^2.
+
+    SHAPER_CALIBRATE and calibrate_shaper.py divide the PSD by frequency before
+    saving it and add one column per fitted shaper, named like ``mzv(52.4)``:
+    n = 1. TEST_RESONANCES OUTPUT=resonances and raw accelerometer data are not
+    divided: n = 2.
+    """
+    with pathlib.Path(path).open("r", encoding="utf-8", errors="ignore") as f:
+        for row in csv.reader(f):
+            if not row or not row[0].strip() or row[0].strip().startswith("#"):
+                continue
+            return 1.0 if any("(" in c for c in row) else 2.0
+    return 2.0
+
+
 def _radix2_fft(buf):
     """Iterative Cooley-Tukey radix-2 FFT on a power-of-2 list of complex numbers."""
     n = len(buf)
@@ -119,10 +144,12 @@ def _welch_psd_from_timeseries(times, samples, f_min=15.0, f_max=220.0):
     return freqs, psds
 
 
-def load_resonance_csv(path, f_min=15.0, f_max=220.0):
+def load_resonance_csv(path, f_min=15.0, f_max=220.0, column=None):
     """Load either a Klipper processed PSD CSV or raw accelerometer time-series CSV.
 
-    Returns ``(freqs, psd_total)`` restricted to ``[f_min, f_max]``.
+    Returns ``(freqs, psd_total)`` restricted to ``[f_min, f_max]``. ``column``
+    (``psd_x``, ``psd_y`` or ``psd_z``) picks one axis of a processed PSD CSV
+    that has it, in place of the total.
     """
     path = pathlib.Path(path)
     rows = []
@@ -168,6 +195,8 @@ def load_resonance_csv(path, f_min=15.0, f_max=220.0):
                     freq_idx = i
                 if h in ("psd_xyz", "psd_sum", "psd"):
                     psd_idx = i
+            if column and column in header:
+                psd_idx = header.index(column)
         freqs = []
         psds = []
         for r in rows:
@@ -261,6 +290,148 @@ def analyze_single_psd(freqs, psds):
     }
 
 
+SECOND_MODE_ZETAS = (0.015, 0.02, 0.027, 0.036, 0.048, 0.064, 0.085, 0.113, 0.15, 0.2)
+
+
+def _second_peak(freqs, psds, f1, z1, psd_power):
+    """Index of the highest separate peak above the main one, or None.
+
+    A peak counts when it lies between 1.12 and 2.2 times the main frequency
+    and stands clear of the tail the main mode alone would leave there.
+    """
+    ra = _load_ring_module()
+    p1 = max(psds)
+    g_main = ra.two_mode_gain(f1, f1, z1, f1, z1, 0.0)
+    best = None
+    for i in range(2, len(psds) - 2):
+        f = freqs[i]
+        if not 1.12 * f1 <= f <= 2.2 * f1:
+            continue
+        if psds[i] > psds[i - 1] and psds[i] >= psds[i + 1]:
+            g = ra.two_mode_gain(f, f1, z1, f1, z1, 0.0) / g_main
+            tail = p1 * (f / f1) ** psd_power * g * g
+            if psds[i] >= 1.5 * tail and psds[i] >= 0.01 * p1:
+                if best is None or psds[i] > psds[best]:
+                    best = i
+    return best
+
+
+def analyze_second_mode(freqs, psds, psd_power=1.0, accel_arm=None, nozzle_arm=None):
+    """Read a second mode's share of the motion off one resonance PSD.
+
+    Looks for the highest separate peak between 1.12 and 2.2 times the main
+    one that stands clear of the main mode's own tail. For each trial damping
+    ratio of the second mode, ring_analysis.second_mode_share() gives the
+    share that reproduces the peak's height; the damping whose model PSD
+    follows the data best over the top of the peak (in the logarithm, down to
+    half its height on either side) is kept. ``accel_arm`` and ``nozzle_arm`` are the signed
+    distances of the accelerometer and the nozzle from the axis the toolhead
+    rocks about (same units, opposite signs on opposite sides); with both, the
+    share at the nozzle is returned too.
+
+    Returns a dict with ``found``; when no separate peak is found it carries
+    ``hidden_below``, the smallest share that would show as one at this damping
+    for a mode at 1.4 times the main frequency.
+    """
+    ra = _load_ring_module()
+    base = analyze_single_psd(freqs, psds)
+    f1, z1, p1 = base["f_peak"], base["zeta"], base["p_max"]
+    out = {"found": False, "f1": f1, "zeta1": z1, "psd_power": psd_power}
+    best = _second_peak(freqs, psds, f1, z1, psd_power)
+    if best is None:
+        hidden = None
+        for step in range(1, 301):
+            if ra.second_mode_peak_ratio(f1, z1, 1.4 * f1, z1, step / 100.0, psd_power)[0]:
+                hidden = step / 100.0
+                break
+        out["hidden_below"] = hidden
+        return out
+    f2 = freqs[best]
+    ratio = psds[best] / p1
+    opposite = (accel_arm is not None and nozzle_arm is not None
+                and accel_arm * nozzle_arm < 0.0)
+    # Only the top of the peak, where the second mode dominates: real graphs
+    # carry other content between and beyond the peaks that this model has not
+    lo_i = hi_i = best
+    while lo_i > 1 and psds[lo_i] >= 0.5 * psds[best] and psds[lo_i - 1] <= psds[lo_i]:
+        lo_i -= 1
+    while hi_i < len(psds) - 2 and psds[hi_i] >= 0.5 * psds[best] and psds[hi_i + 1] <= psds[hi_i]:
+        hi_i += 1
+    band = [i for i in range(lo_i, hi_i + 1) if psds[i] > 0.0]
+    main_model = max(f ** psd_power * ra.two_mode_gain(f, f1, z1, f1, z1, 0.0) ** 2
+                     for f in (f1 * (0.9 + 0.002 * k) for k in range(101)))
+
+    def misfit(z2):
+        res = ra.second_mode_share(ratio, f1, z1, f2, z2, psd_power, opposite=opposite)
+        # Heights relative to the main peak, as the ratio is
+        scale = None
+        total = 0.0
+        for i in band:
+            f = freqs[i]
+            model = f ** psd_power * ra.two_mode_gain(f, f1, z1, res["freq"], z2,
+                                                      res["share"]) ** 2
+            if scale is None:
+                r_model, _ = ra.second_mode_peak_ratio(f1, z1, res["freq"], z2, res["share"],
+                                                       psd_power)
+                scale = main_model if r_model is None else None
+                if scale is None:
+                    # Height of the model's own main peak, from its second-peak ratio
+                    peak_model = max(
+                        g ** psd_power * ra.two_mode_gain(g, f1, z1, res["freq"], z2,
+                                                          res["share"]) ** 2
+                        for g in (f2 * (0.94 + 0.004 * k) for k in range(31)))
+                    scale = peak_model / r_model
+            d = math.log(max(model / scale, 1e-12)) - math.log(psds[i] / p1)
+            total += d * d
+        return total, res
+
+    scored = [(misfit(z2), z2) for z2 in SECOND_MODE_ZETAS]
+    k = min(range(len(scored)), key=lambda i: scored[i][0][0])
+    lo = SECOND_MODE_ZETAS[max(k - 1, 0)]
+    hi = SECOND_MODE_ZETAS[min(k + 1, len(SECOND_MODE_ZETAS) - 1)]
+    (best_fit, res), z2 = scored[k]
+    for _ in range(10):                            # golden-section refinement
+        a = lo + 0.382 * (hi - lo)
+        b = lo + 0.618 * (hi - lo)
+        (fa, ra_res), (fb, rb_res) = misfit(a), misfit(b)
+        if fa < fb:
+            hi = b
+            if fa < best_fit:
+                best_fit, res, z2 = fa, ra_res, a
+        else:
+            lo = a
+            if fb < best_fit:
+                best_fit, res, z2 = fb, rb_res, b
+    out.update({"found": True, "f2_peak": f2, "zeta2": z2, "ratio": ratio,
+                "share": res["share"], "f2": res["freq"], "dip": res["dip"],
+                "clipped": res["clipped"], "share_nozzle": None})
+    if accel_arm is not None and nozzle_arm is not None:
+        out["share_nozzle"] = ra.share_at(res["share"], accel_arm, nozzle_arm)
+    return out
+
+
+def format_second_mode(res):
+    """One line describing an analyze_second_mode() result."""
+    kind = "divided by frequency" if res["psd_power"] == 1.0 else "not divided by frequency"
+    if not res["found"]:
+        hidden = res.get("hidden_below")
+        tail_txt = ("" if hidden is None else
+                    f"; a share below about {hidden:.2f} would not show as one even if the "
+                    f"second mode were as lightly damped as the main one, and a better damped "
+                    f"one hides more")
+        return f"second mode: no separate peak above the main one (PSD {kind}){tail_txt}"
+    txt = (f"second mode: peak at {res['f2_peak']:.1f} Hz, {res['ratio'] * 100:.0f}% of the main "
+           f"peak (PSD {kind}), damping {res['zeta2']:.3f} against {res['zeta1']:.3f} for the "
+           f"main peak -> share at the accelerometer {res['share']:.2f}")
+    if res["clipped"]:
+        txt += " (at the end of the model's range: check the two damping figures)"
+    if res["share_nozzle"] is not None:
+        txt += f", at the nozzle {res['share_nozzle']:.2f}"
+    if res["dip"] is not None:
+        txt += f"; the model expects a dip near {res['dip']:.0f} Hz"
+    return txt
+
+
 def analyze_axis_files(paths):
     """Aggregate one or more CSV sweeps (e.g., 3x3 bed grid) for a single axis."""
     per_file = []
@@ -290,7 +461,9 @@ def analyze_axis_files(paths):
             rec_freq = math.sqrt(f_geo * strong_secondary[0])
             reason = (
                 f"secondary peak at {strong_secondary[0]:.1f} Hz "
-                f"({strong_secondary[1]*100:.0f}% of primary) -> EI split-zero covers both modes"
+                f"({strong_secondary[1]*100:.0f}% of primary) -> EI split-zero puts a zero pair on "
+                f"each mode; this is not a fix when the second mode carries only part of the "
+                f"toolhead's motion (see the second-mode line and README_AWD.md)"
             )
         else:
             rec_freq = f_geo
@@ -410,6 +583,14 @@ def main():
     p.add_argument("--x", nargs="+", default=[], help="One or more X-axis resonance CSV files")
     p.add_argument("--y", nargs="+", default=[], help="One or more Y-axis resonance CSV files")
     p.add_argument("--self-test", action="store_true", help="Run built-in synthetic CSV self-test")
+    p.add_argument("--accel-arm", type=float, default=None,
+                   help="Signed distance (mm) of the accelerometer from the axis the toolhead "
+                        "rocks about, usually the X rail; below it positive, above it negative")
+    p.add_argument("--nozzle-arm", type=float, default=None,
+                   help="Signed distance (mm) of the nozzle tip from the same axis")
+    p.add_argument("--psd-power", type=float, default=None,
+                   help="1 if the PSD in the CSV was divided by frequency (SHAPER_CALIBRATE, "
+                        "calibrate_shaper.py), 2 if not (TEST_RESONANCES); default: from the header")
     args = p.parse_args()
 
     if args.self_test or (not args.x and not args.y):
@@ -426,6 +607,13 @@ def main():
         for f in res["files"]:
             sec_str = ", ".join(f"{sf:.1f}Hz({sp*100:.0f}%)" for sf, sp in f["secondary_peaks"]) or "none"
             print(f"  {pathlib.Path(f['path']).name}: f0={f['f_peak']:.1f} Hz, zeta={f['zeta']:.3f}, secondary={sec_str}")
+            power = args.psd_power if args.psd_power is not None else csv_psd_power(f["path"])
+            try:
+                fr, ps = load_resonance_csv(f["path"], column="psd_" + axis.lower())
+                second = analyze_second_mode(fr, ps, power, args.accel_arm, args.nozzle_arm)
+                print("    " + format_second_mode(second))
+            except ValueError as e:
+                print(f"    second mode: not analysed ({e})")
         print(f"  Range: {res['f_min']:.1f} - {res['f_max']:.1f} Hz (f_geo={res['f_geo']:.1f} Hz, shift=+/-{res['shift_pct']:.1f}%)")
         print(f"  Recommended: {res['recommended_shaper']} @ {res['recommended_freq']:.1f} Hz, zeta={res['zeta']:.3f} ({res['reason']})")
 

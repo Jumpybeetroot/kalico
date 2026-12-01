@@ -316,3 +316,205 @@ def test_resample_psd_and_peaks():
     assert ra.find_peaks(np, freqs, psd, 100.0, 200.0, min_rel=0.9) == [] or True
     assert len(ra.welch_psd(np, np.zeros(4), 2000.0)[0]) == 0
     assert ra.band_correlation(np, vals, -vals, 2000.0, 40.0, 80.0) == pytest.approx(-1.0)
+
+
+# ---------------------------------------------------------------------------
+# Reading a second mode's share off a resonance graph
+# ---------------------------------------------------------------------------
+
+import csv
+import types
+
+F1, Z1, F2 = 100.0, 0.05, 140.0
+
+
+def _extras(name):
+    if "extras" not in sys.modules:
+        pkg = types.ModuleType("extras")
+        pkg.__path__ = [str(EXTRAS)]
+        sys.modules["extras"] = pkg
+    return importlib.import_module("extras." + name)
+
+
+def test_two_mode_gain_is_one_at_rest_and_one_mode_without_a_share():
+    assert ra.two_mode_gain(0.01, F1, Z1, F2, Z1, 0.4) == pytest.approx(1.0, abs=1e-6)
+    for f in (60.0, 100.0, 140.0, 200.0):
+        s = complex(0.0, f)
+        one = abs(F1 * F1 / (s * s + 2.0 * Z1 * F1 * s + F1 * F1))
+        assert ra.two_mode_gain(f, F1, Z1, F2, Z1, 0.0) == pytest.approx(one, rel=1e-12)
+    # All of the motion through the second mode: the two in series
+    s = complex(0.0, 120.0)
+    g2 = abs(F2 * F2 / (s * s + 2.0 * Z1 * F2 * s + F2 * F2))
+    g1 = ra.two_mode_gain(120.0, F1, Z1, F2, Z1, 0.0)
+    assert ra.two_mode_gain(120.0, F1, Z1, F2, Z1, 1.0) == pytest.approx(g1 * g2, rel=1e-12)
+
+
+def test_second_peak_grows_with_the_share_and_hides_at_small_ones():
+    ratios = [ra.second_mode_peak_ratio(F1, Z1, F2, Z1, c)[0] for c in (0.2, 0.3, 0.5, 1.0)]
+    assert ratios == sorted(ratios) and ratios[0] > 0.0
+    # About a tenth of the main peak already means a 30% share
+    assert ratios[1] == pytest.approx(0.103, abs=0.005)
+    # A small share leaves a shoulder, not a peak ...
+    assert ra.second_mode_peak_ratio(F1, Z1, F2, Z1, 0.05) == (None, None)
+    # ... and on a better damped machine a large one does too
+    assert ra.second_mode_peak_ratio(F1, 0.08, F2, 0.08, 0.3) == (None, None)
+    assert ra.second_mode_peak_ratio(F1, 0.08, F2, 0.08, 0.8)[0] is not None
+    # The undivided PSD weights the higher peak more
+    raw = ra.second_mode_peak_ratio(F1, Z1, F2, Z1, 0.3, psd_power=2.0)[0]
+    assert raw == pytest.approx(ratios[1] * 1.36, rel=0.03)
+    # The peak sits a little below the mode itself
+    assert 133.0 < ra.second_mode_peak_ratio(F1, Z1, F2, Z1, 0.3)[1] < F2
+
+
+@pytest.mark.parametrize("power", [1.0, 2.0])
+@pytest.mark.parametrize("share,f2,z2", [(0.3, 140.0, 0.05), (0.6, 150.0, 0.08),
+                                         (0.2, 135.0, 0.03), (1.5, 140.0, 0.05)])
+def test_share_is_recovered_from_the_peak_ratio(power, share, f2, z2):
+    ratio, f_peak = ra.second_mode_peak_ratio(F1, Z1, f2, z2, share, power)
+    got = ra.second_mode_share(ratio, F1, Z1, f_peak, z2, power)
+    assert got["share"] == pytest.approx(share, abs=0.01)
+    assert got["freq"] == pytest.approx(f2, rel=0.002)
+    assert not got["clipped"]
+    if share < 1.0:
+        assert got["dip"] == pytest.approx(f2 / math.sqrt(1.0 - share), rel=0.01)
+    else:
+        assert got["dip"] is None
+
+
+def test_share_on_the_other_side_of_the_axis_and_out_of_range():
+    ratio, f_peak = ra.second_mode_peak_ratio(F1, Z1, F2, Z1, -0.4)
+    # The same size of share shows a much taller peak from the far side
+    assert ratio > 3.0 * ra.second_mode_peak_ratio(F1, Z1, F2, Z1, 0.4)[0]
+    got = ra.second_mode_share(ratio, F1, Z1, f_peak, opposite=True)
+    assert got["share"] == pytest.approx(-0.4, abs=0.01)
+    assert F1 < got["dip"] < F2
+    # A ratio no share can give with these dampings is reported, not invented
+    over = ra.second_mode_share(50.0, F1, Z1, F2)
+    assert over["clipped"] and over["share"] == ra.SECOND_MODE_SHARE_MAX
+    with pytest.raises(ValueError):
+        ra.second_mode_share(0.1, F1, Z1, 90.0)
+    with pytest.raises(ValueError):
+        ra.second_mode_share(0.0, F1, Z1, F2)
+
+
+def test_a_wrong_damping_moves_the_share_in_proportion():
+    ratio, f_peak = ra.second_mode_peak_ratio(F1, Z1, F2, 0.05, 0.4)
+    low = ra.second_mode_share(ratio, F1, Z1, f_peak, 0.04)["share"]
+    high = ra.second_mode_share(ratio, F1, Z1, f_peak, 0.06)["share"]
+    assert low < 0.4 < high
+    # 20% either way in the second peak's damping is about 30% either way in the share
+    assert low == pytest.approx(0.4 * 0.72, abs=0.04)
+    assert high == pytest.approx(0.4 * 1.30, abs=0.05)
+
+
+def test_share_scales_with_the_distance_from_the_rocking_axis():
+    assert ra.share_at(0.2, 20.0, 50.0) == pytest.approx(0.5)
+    assert ra.share_at(-0.2, -20.0, 50.0) == pytest.approx(0.5)
+    with pytest.raises(ValueError):
+        ra.share_at(0.2, 0.0, 50.0)
+    assert ra.second_mode_dip(140.0, 1.0) is None
+    assert ra.second_mode_dip(140.0, 0.0) == pytest.approx(140.0)
+
+
+def _kalico_sweep(share, hz_per_sec=2.0, accel_per_hz=75.0, rate=3200.0):
+    """Accelerometer signal of Kalico's resonance test on the two-mode model."""
+    freq, sign, t, ends, vals = 5.0, 1.0, 0.0, [], []
+    while freq <= 200.0 + 1e-6:              # resonance_tester.VibrationPulseTestGenerator
+        t_seg = 0.25 / freq
+        accel = accel_per_hz * freq
+        t += t_seg
+        ends.append(t)
+        vals.append(sign * accel)
+        t += t_seg
+        ends.append(t)
+        vals.append(-sign * accel)
+        freq += 2.0 * t_seg * hz_per_sec
+        sign = -sign
+    times = np.arange(0.0, t + 1.0, 1.0 / rate)
+    idx = np.minimum(np.searchsorted(np.array(ends), times, side="right"), len(vals))
+    command = np.array(vals + [0.0])[idx]
+    fr = np.fft.rfftfreq(len(command), 1.0 / rate)
+    s = 1j * fr
+    g = (F1 * F1 / (s * s + 2 * Z1 * F1 * s + F1 * F1)) * (
+        (1.0 - share) + share * F2 * F2 / (s * s + 2 * Z1 * F2 * s + F2 * F2))
+    measured = np.fft.irfft(np.fft.rfft(command) * g, len(command))
+    return np.column_stack([times, measured, np.zeros_like(times), np.zeros_like(times)])
+
+
+@pytest.mark.parametrize("share", [0.3, 0.6])
+def test_share_from_the_calibrators_own_psd_of_a_simulated_sweep(share):
+    """Kalico's sweep through the model, the calibrator's PSD, both normalisations."""
+    sc = _extras("shaper_calibrate")
+    data = sc.ShaperCalibrate(None).calc_freq_response(_kalico_sweep(share))
+    data.set_numpy(np)
+
+    def peaks(psd):
+        fb = data.freq_bins
+        main = (fb > 90.0) & (fb < 110.0)
+        second = (fb > 126.0) & (fb < 154.0)
+        i = int(np.argmax(psd[second]))
+        return float(psd[second][i] / psd[main].max()), float(fb[second][i])
+
+    ratio, f_peak = peaks(np.array(data.psd_x))        # TEST_RESONANCES: not divided
+    raw = ra.second_mode_share(ratio, F1, Z1, f_peak, Z1, psd_power=2.0)
+    data.normalize_to_frequencies()                     # SHAPER_CALIBRATE: divided by f
+    ratio, f_peak = peaks(np.array(data.psd_x))
+    norm = ra.second_mode_share(ratio, F1, Z1, f_peak, Z1, psd_power=1.0)
+    assert raw["share"] == pytest.approx(share, rel=0.08)
+    assert norm["share"] == pytest.approx(share, rel=0.08)
+
+
+@pytest.fixture(scope="module")
+def analyzer():
+    return _load("analyze_awd_resonances_second_mode", REPO / "scripts" / "analyze_awd_resonances.py")
+
+
+def _write_psd(path, share, power, shaper_columns, zeta1=Z1, zeta2=Z1):
+    header = ["freq", "psd_x", "psd_y", "psd_z", "psd_xyz"]
+    if shaper_columns:
+        header += ["zv(98.2)", "mzv(96.0)"]
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(header)
+        for i in range(40, 441):
+            freq = 0.5 * i
+            p = 1e4 * freq ** power * ra.two_mode_gain(freq, F1, zeta1, F2, zeta2, share) ** 2
+            w.writerow([freq, p, 0.0, 0.0, p] + ([0.0, 0.0] if shaper_columns else []))
+
+
+@pytest.mark.parametrize("power,shaper_columns", [(2.0, False), (1.0, True)])
+def test_analyser_reads_the_share_from_a_resonance_csv(analyzer, tmp_path, power, shaper_columns):
+    path = tmp_path / "resonances_x.csv"
+    _write_psd(path, 0.4, power, shaper_columns)
+    assert analyzer.csv_psd_power(path) == power
+    freqs, psds = analyzer.load_resonance_csv(path, column="psd_x")
+    res = analyzer.analyze_second_mode(freqs, psds, power)
+    assert res["found"]
+    assert res["f2_peak"] == pytest.approx(137.0, abs=2.0)
+    assert res["zeta1"] == pytest.approx(Z1, abs=0.01)
+    assert res["zeta2"] == pytest.approx(Z1, abs=0.02)
+    assert res["share"] == pytest.approx(0.4, abs=0.1)
+    assert res["share_nozzle"] is None
+    line = analyzer.format_second_mode(res)
+    assert "share at the accelerometer" in line and "dip near" in line
+    # The wrong exponent gives a different answer, so it has to be right
+    other = analyzer.analyze_second_mode(freqs, psds, 3.0 - power)
+    assert abs(other["share"] - res["share"]) > 0.03
+    # Accelerometer 20 mm from the rocking axis, nozzle 50 mm on the same side
+    arms = analyzer.analyze_second_mode(freqs, psds, power, accel_arm=20.0, nozzle_arm=50.0)
+    assert arms["share_nozzle"] == pytest.approx(2.5 * arms["share"])
+    assert "at the nozzle" in analyzer.format_second_mode(arms)
+
+
+def test_analyser_says_when_there_is_no_second_peak(analyzer, tmp_path):
+    path = tmp_path / "resonances_y.csv"
+    _write_psd(path, 0.0, 2.0, False)
+    freqs, psds = analyzer.load_resonance_csv(path, column="psd_x")
+    res = analyzer.analyze_second_mode(freqs, psds, 2.0)
+    assert not res["found"]
+    assert 0.05 < res["hidden_below"] < 0.2
+    assert "no separate peak" in analyzer.format_second_mode(res)
+    # A share below that is in the data and still shows no peak
+    _write_psd(path, 0.06, 2.0, False)
+    freqs, psds = analyzer.load_resonance_csv(path, column="psd_x")
+    assert not analyzer.analyze_second_mode(freqs, psds, 2.0)["found"]

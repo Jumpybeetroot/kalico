@@ -454,3 +454,142 @@ def judge_modes(modes, near=0.35, share_limit=0.15):
         out["verdict"] = ("single mode in practice: racking at %.1f Hz is %.0f%% "
                           "away from the belt mode" % (rack_freq, sep * 100.0))
     return out
+
+
+# ---------------------------------------------------------------------------
+# Reading a second mode's share off a resonance graph
+# ---------------------------------------------------------------------------
+# A toolhead that rocks on its mount adds a second peak above the belt mode.
+# With the belt mode G1 and the rocking mode G2 (both w^2 / (s^2 + 2 z w s +
+# w^2)), a point at distance h from the rocking axis moves as
+#
+#     command * G1(s) * ((1 - c) + c * G2(s)),     c = m * h_cg * h / I
+#
+# (m, h_cg, I: mass, centre-of-mass distance and moment of inertia of the
+# rocking body about its axis). The share c is proportional to h: zero on the
+# axis, opposite in sign on its two sides, and what scripts/sim_awd_corexy.py
+# --paths --second-mode takes is its value at the nozzle.
+#
+# The resonance test commands a square-wave acceleration of amplitude
+# accel_per_hz * f while f rises at a constant rate, so the power spectral
+# density an accelerometer records goes as f^2 * |G|^2. SHAPER_CALIBRATE and
+# calibrate_shaper.py divide it by f before fitting, plotting and saving
+# (CalibrationData.normalize_to_frequencies): f * |G|^2. TEST_RESONANCES
+# OUTPUT=resonances saves it undivided. ``psd_power`` is that exponent.
+# These functions need no numpy.
+
+SECOND_MODE_SHARE_MAX = 4.0        # largest share searched on the nozzle's side of the axis
+SECOND_MODE_OPPOSITE_MAX = 0.9     # ... and on the other side (the main peak vanishes near 1)
+
+
+def two_mode_gain(freq, f1, zeta1, f2, zeta2, share):
+    """|response / command| at ``freq`` of ``G1 * ((1 - share) + share * G2)``."""
+    s = complex(0.0, freq)
+    g1 = f1 * f1 / (s * s + 2.0 * zeta1 * f1 * s + f1 * f1)
+    g2 = f2 * f2 / (s * s + 2.0 * zeta2 * f2 * s + f2 * f2)
+    return abs(g1 * ((1.0 - share) + share * g2))
+
+
+def second_mode_peak_ratio(f1, zeta1, f2, zeta2, share, psd_power=1.0, points=400):
+    """(height of the second peak / height of the main one, second peak frequency).
+
+    Heights are of ``f^psd_power * |G|^2``. Returns ``(None, None)`` when the
+    second mode leaves no separate maximum, only a shoulder on the main peak.
+    """
+    def height(f):
+        return f ** psd_power * two_mode_gain(f, f1, zeta1, f2, zeta2, share) ** 2
+
+    lo, hi = f1 * (1.0 - 4.0 * zeta1 - 0.05), f1 * (1.0 + 4.0 * zeta1 + 0.05)
+    main = max(height(lo + (hi - lo) * i / 200.0) for i in range(201))
+    # The peak sits just below the mode (just above it for a negative share).
+    # Stop short of the dip that follows, beyond which the response rises again
+    lo, hi = f1 * 1.05, f2 * 1.04
+    vals = [height(lo + (hi - lo) * i / points) for i in range(points + 1)]
+    best = None
+    for i in range(1, points):
+        if vals[i] > vals[i - 1] and vals[i] >= vals[i + 1]:
+            if best is None or vals[i] > vals[best]:
+                best = i
+    if best is None:
+        return None, None
+    # Parabolic refinement of the maximum
+    y0, y1, y2 = vals[best - 1], vals[best], vals[best + 1]
+    denom = y0 - 2.0 * y1 + y2
+    off = 0.5 * (y0 - y2) / denom if denom < 0.0 else 0.0
+    return (y1 - 0.25 * (y0 - y2) * off) / main, lo + (hi - lo) * (best + off) / points
+
+
+def second_mode_share(peak_ratio, f1, zeta1, f2_peak, zeta2=None, psd_power=1.0,
+                      opposite=False):
+    """Share of the motion at the accelerometer that goes through the second mode.
+
+    ``peak_ratio`` is the second peak's height over the main peak's in a
+    resonance PSD, ``f1`` and ``f2_peak`` the two peak frequencies, ``zeta1``
+    and ``zeta2`` the damping ratios of the two peaks (``zeta2`` defaults to
+    ``zeta1``). ``opposite`` is for an accelerometer on the other side of the
+    rocking axis from the nozzle; the share returned is then negative.
+
+    Returns a dict: ``share``, ``freq`` (the second mode's own frequency, a
+    little above its peak), ``dip`` (frequency of the dip the model predicts
+    above the second peak, or None) and ``clipped`` (True when the ratio is
+    outside what the model can give with these damping ratios, in which case
+    ``share`` is the nearest end of the range). The ratio scales with
+    ``(zeta1 / zeta2)^2``, so the share is only as good as the two dampings.
+    """
+    if peak_ratio <= 0.0 or f1 <= 0.0 or f2_peak <= f1:
+        raise ValueError("need a positive ratio and a second peak above the main one")
+    zeta2 = zeta1 if zeta2 is None else zeta2
+    sign = -1.0 if opposite else 1.0
+    c_max = SECOND_MODE_OPPOSITE_MAX if opposite else SECOND_MODE_SHARE_MAX
+
+    def ratio(mag, f2):
+        r, f_pk = second_mode_peak_ratio(f1, zeta1, f2, zeta2, sign * mag, psd_power)
+        return (-1.0 if r is None else r), f_pk
+
+    f2, mag, clipped = f2_peak, 0.0, False
+    for _ in range(4):
+        lo, hi = 0.0, c_max
+        r_hi, _ = ratio(hi, f2)
+        if r_hi <= peak_ratio:
+            mag, clipped = hi, True
+        else:
+            clipped = False
+            for _ in range(40):
+                mid = 0.5 * (lo + hi)
+                if ratio(mid, f2)[0] < peak_ratio:
+                    lo = mid
+                else:
+                    hi = mid
+            mag = 0.5 * (lo + hi)
+        # The peak sits a little below the mode: move the mode until it lines up
+        _, f_pk = ratio(mag, f2)
+        if f_pk is None:
+            break
+        f2 *= f2_peak / f_pk
+    share = sign * mag
+    return {"share": share, "freq": f2, "dip": second_mode_dip(f2, share),
+            "clipped": clipped}
+
+
+def second_mode_dip(f2, share):
+    """Frequency of the dip of ``(1 - share) + share * G2``, or None if it has none.
+
+    Between the main peak and the second for a negative share, above the
+    second peak for a share between 0 and 1, absent at 1 and beyond. A dip in
+    the graph at the predicted place is an independent check on the share.
+    """
+    if share >= 1.0:
+        return None
+    return f2 / math.sqrt(1.0 - share)
+
+
+def share_at(share, arm_measured, arm_wanted):
+    """The share at another distance from the rocking axis (signed, same units).
+
+    The share is proportional to the distance from the axis the toolhead
+    rocks about, so an accelerometer at ``arm_measured`` that reads ``share``
+    means ``share * arm_wanted / arm_measured`` at the nozzle.
+    """
+    if arm_measured == 0.0:
+        raise ValueError("an accelerometer on the rocking axis does not see the second mode")
+    return share * arm_wanted / arm_measured
