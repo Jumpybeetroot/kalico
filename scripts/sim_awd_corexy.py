@@ -3681,6 +3681,10 @@ PATH_IDEAL_STEP_MM = 0.02          # spacing of the points the commanded path is
 PATH_TOLERANCE = (1.02, 1.0)       # "no worse than the anchor": factor, plus microns
 PATH_FACTORS = tuple(0.5 + 0.125 * i for i in range(25))   # 0.5x .. 3.5x of the anchor
 PATH_CORNER = "square 20 mm"       # the path that stands for an ordinary corner
+PATH_SECOND_RATIO = 1.4            # a second mode this far above the belt mode (see README)
+PATH_SECOND_SPREAD = 0.03          # how well the second mode's frequency is known
+PATH_TWO_MODE_WINDOWS = (0.85, 0.9, 1.0, 1.1, 1.2, 1.4)   # belt periods, two-mode kernel
+PATH_TWO_MODE_PROBE = ("square 20 mm", "staircase 0.5 mm", "notch 1 mm in a wall")
 
 
 def path_features():
@@ -3840,12 +3844,7 @@ def path_kernel(np, smoother, dt=PATH_DT):
     return w / np.sum(w), dt
 
 
-def path_belt_response(np, freq, zeta, dt=PATH_DT):
-    """Discrete response of the belt mode w^2 / (s^2 + 2 zeta w s + w^2).
-
-    Exact for a piecewise-linear input sampled every ``dt`` (second difference
-    of the ramp response), so it adds no half-sample delay.
-    """
+def _path_mode_response(np, freq, zeta, dt):
     w = 2.0 * math.pi * freq
     a, b = zeta * w, w * math.sqrt(1.0 - zeta * zeta)
     n = int(min(16.0 / a, 0.6) / dt) + 2
@@ -3855,6 +3854,27 @@ def path_belt_response(np, freq, zeta, dt=PATH_DT):
         2.0 * a * np.cos(b * tp) - (b - a * a / b) * np.sin(b * tp))
     ramp[t <= 0.0] = 0.0
     return (ramp[2:] - 2.0 * ramp[1:-1] + ramp[:-2]) / dt
+
+
+def path_belt_response(np, freq, zeta, dt=PATH_DT, second=None):
+    """Discrete response of the belt mode w^2 / (s^2 + 2 zeta w s + w^2).
+
+    Exact for a piecewise-linear input sampled every ``dt`` (second difference
+    of the ramp response), so it adds no half-sample delay.
+
+    ``second`` = (freq2, zeta2, share) puts a second mode behind the belt: a
+    ``share`` of the toolhead's motion reaches it through a second oscillator
+    (a toolhead that pitches on its mount, say), the rest directly:
+    ``G1(s) * ((1 - share) + share * G2(s))``. The static gain stays 1.
+    """
+    belt = _path_mode_response(np, freq, zeta, dt)
+    if second is None or second[2] <= 0.0:
+        return belt
+    freq2, zeta2, share = second
+    both = _path_convolve(np, belt, _path_mode_response(np, freq2, zeta2, dt))
+    both[:len(belt)] = (1.0 - share) * belt + share * both[:len(belt)]
+    both[len(belt):] *= share
+    return both
 
 
 def _path_convolve(np, signal, response):
@@ -3911,35 +3931,99 @@ def path_distance(np, toolhead, points, step=PATH_IDEAL_STEP_MM):
     return float(best.max()), missed
 
 
-def path_error(np, points, smoother, freq, zeta, accel, speed, shifts=(0.0,)):
+def path_scenarios(shifts, second=None):
+    """(belt shift, second-mode setting) pairs a path is checked over.
+
+    ``second`` is None or a dict with ``freq``, ``zeta``, ``share`` and
+    ``spread`` (fractional error of its frequency). With a second mode every
+    belt shift is paired with the second mode at both ends of its spread.
+    """
+    if second is None or second["share"] <= 0.0:
+        return [(shift, None) for shift in shifts]
+    spread = second.get("spread", 0.0)
+
+    def mode(err):
+        return (second["freq"] * (1.0 + err), second["zeta"], second["share"])
+
+    if not spread:
+        return [(shift, mode(0.0)) for shift in shifts]
+    out = []
+    for shift in shifts:
+        if shift == 0.0:
+            out.append((shift, mode(0.0)))
+        else:
+            out += [(shift, mode(-spread)), (shift, mode(spread))]
+    if len(out) == 1:
+        out += [(0.0, mode(-spread)), (0.0, mode(spread))]
+    return out
+
+
+def path_error(np, points, smoother, freq, zeta, accel, speed, shifts=(0.0,), second=None):
     """Worst path error (mm) of a smoother over belt-frequency shifts; see path_distance."""
     xy, total = path_sample(np, path_plan_moves(points, accel, speed), accel)
     kernel, _ = path_kernel(np, smoother)
     worst = 0.0
-    for shift in shifts:
-        belt = path_belt_response(np, freq * (1.0 + shift), zeta)
+    for shift, mode in path_scenarios(shifts, second):
+        belt = path_belt_response(np, freq * (1.0 + shift), zeta, second=mode)
         worst = max(worst, max(path_distance(np, path_toolhead(np, xy, kernel, belt), points)))
     return worst, total
 
 
 def path_holds(np, points, smoother, anchor_error, anchor_accel, freq, zeta, speed, shifts,
-               factors=PATH_FACTORS):
+               factors=PATH_FACTORS, second=None):
     """Highest multiple of the anchor's acceleration before the path error first exceeds it."""
     factor_tol, slack_um = PATH_TOLERANCE
     held = 0.0
     for factor in factors:
         err, _ = path_error(np, points, smoother, freq, zeta, anchor_accel * factor, speed,
-                            shifts)
+                            shifts, second)
         if err > anchor_error * factor_tol + slack_um * 1e-3:
             break
         held = factor
     return held
 
 
+def path_two_mode_smoother(sdp, freq1, zeta1, freq2, zeta2, window):
+    """Kernel with a zero pair on each of two modes, over ``window`` belt periods.
+
+    ``L1(D) * L2(D)`` applied to the degree-10 bell ``(1 - 4 tau^2)^5``, the form
+    of ``shaper_defs.get_flatness_dual_smoother`` with the window left free.
+    Through ``G1 * ((1 - share) + share * G2)`` it leaves the toolhead the bell
+    times ``1 + (1 - share) * ((2 zeta2 / w2) D + D^2 / w2^2)``: neither mode
+    rings, whatever the share. Returns a normalised (coeffs, t_sm) smoother.
+    """
+    t_sm = window / freq1
+    w1 = 2.0 * math.pi * freq1 * t_sm
+    w2 = 2.0 * math.pi * freq2 * t_sm
+    a1, a2 = 2.0 * zeta1 / w1, 1.0 / (w1 * w1)
+    b1, b2 = 2.0 * zeta2 / w2, 1.0 / (w2 * w2)
+    # (1 - 4 tau^2)^5 in ascending powers of tau, unit area (693 / 256)
+    bell = [0.0] * 11
+    for k in range(6):
+        bell[2 * k] = (693.0 / 256.0) * math.comb(5, k) * (-4.0) ** k
+    polys = [bell]
+    for _ in range(4):
+        polys.append([i * c for i, c in enumerate(polys[-1])][1:])
+    weights = (1.0, a1 + b1, a2 + b2 + a1 * b1, a1 * b2 + a2 * b1, a2 * b2)
+    asc = [0.0] * 11
+    for weight, poly in zip(weights, polys):
+        for i, c in enumerate(poly):
+            asc[i] += weight * c
+    return sdp.init_smoother(asc[::-1], t_sm, True)
+
+
 def run_suite_paths(machines, bed_spread=0.123, speed=300.0, max_motor_accel=None,
                     spreads=CHAIN_SPREADS, axes=("x", "y"), features=None,
-                    factors=PATH_FACTORS, verbose=True):
-    """Fine detail against the toolhead-side recommendation; returns the rows."""
+                    factors=PATH_FACTORS, verbose=True, second_share=0.0,
+                    second_ratio=PATH_SECOND_RATIO, second_zeta=None,
+                    second_spread=PATH_SECOND_SPREAD):
+    """Fine detail against the toolhead-side recommendation; returns the rows.
+
+    ``second_share`` > 0 puts a second mode at ``second_ratio`` times the belt
+    frequency behind the belt (see path_belt_response) for anchor and candidate
+    alike, and adds a candidate with a zero pair on each mode
+    (path_two_mode_smoother) at its best window.
+    """
     np, sc, ua, sdp = _load_calibrator()
     helper = sc.ShaperCalibrate(printer=None)
     if max_motor_accel is None:
@@ -3968,6 +4052,15 @@ def run_suite_paths(machines, bed_spread=0.123, speed=300.0, max_motor_accel=Non
               f" {PATH_TOLERANCE[1]:.0f} um.")
         print("  The calibrator's own figure and --chain are tested on corners and reversals"
               " only. Not hardware-verified.")
+        if second_share > 0.0:
+            print(f"  Second mode: {second_share * 100.0:.0f}% of the toolhead's motion goes through"
+                  f" a second oscillator at {second_ratio:.2f}x the belt")
+            print("   frequency (same damping unless set), for anchor and candidates alike; its"
+                  f" frequency is known to +/-{second_spread * 100.0:.0f}%.")
+            print("   'two-mode kernel' has a zero pair on each mode, at the window (belt periods)"
+                  " that holds most on")
+            print("   " + ", ".join(PATH_TWO_MODE_PROBE) + "; shown as window: plain corner /"
+                  " fine detail (worst path).")
     for mach in machines:
         if verbose:
             print(f"\n--- {mach['label']} ---")
@@ -3978,9 +4071,51 @@ def run_suite_paths(machines, bed_spread=0.123, speed=300.0, max_motor_accel=Non
             ref_smoother = sdp.get_mzv_smoother(f_ref, zeta)
             a_ref = helper.find_max_accel(ref_smoother, 5.0, helper._get_smoother_smoothing)
             bed_shifts = (-bed_spread, 0.0, bed_spread) if bed_spread else (0.0,)
+            second = None
+            if second_share > 0.0:
+                second = {"freq": f_ref * second_ratio, "share": second_share,
+                          "zeta": zeta if second_zeta is None else second_zeta,
+                          "spread": second_spread}
             anchor = {name: path_error(np, pts, ref_smoother, f_ref, zeta, a_ref, speed,
-                                       bed_shifts)[0]
+                                       bed_shifts, second)[0]
                       for name, pts in features}
+
+            def fmt(value):
+                return ("below %.2fx" % factors[0] if value <= 0.0 else
+                        "%s%.2fx" % (">= " if value >= factors[-1] else "", value))
+
+            def two_mode(shifts):
+                """Best-window two-mode kernel for this axis: a dict, or None."""
+                probe_feats = [(n, p) for n, p in features if n in PATH_TWO_MODE_PROBE]
+                best_probe = None
+                for window in PATH_TWO_MODE_WINDOWS:
+                    sm = path_two_mode_smoother(sdp, f_ref, zeta, second["freq"],
+                                                second["zeta"], window)
+                    if sdp.get_smoother_l1_norm(*sm) > max_motor_accel + 1e-9:
+                        continue
+                    probe = min(path_holds(np, pts, sm, anchor[n], a_ref, f_ref, zeta, speed,
+                                           shifts, factors, second)
+                                for n, pts in (probe_feats or features))
+                    if best_probe is None or probe > best_probe[0]:
+                        best_probe = (probe, window, sm)
+                if best_probe is None:
+                    return None
+                _, window, sm = best_probe
+                held = {n: path_holds(np, pts, sm, anchor[n], a_ref, f_ref, zeta, speed,
+                                      shifts, factors, second)
+                        for n, pts in features}
+                rest = {k: v for k, v in held.items() if k != PATH_CORNER}
+                worst = min(rest, key=rest.get) if rest else PATH_CORNER
+                return {"window": window, "holds": held, "corner_gain": held.get(PATH_CORNER),
+                        "detail_gain": held[worst], "detail_path": worst,
+                        "motor_accel_factor": sdp.get_smoother_l1_norm(*sm)}
+
+            def fmt_two(two):
+                if two is None:
+                    return ""
+                return (" | two-mode kernel %.2f: %s / %s (%s)"
+                        % (two["window"], fmt(two["corner_gain"]), fmt(two["detail_gain"]),
+                           two["detail_path"]))
             if verbose:
                 print(f"\n  {axis.upper()} axis: belt {f_ref:.1f} Hz, anchor smooth_mzv at "
                       f"{round(a_ref / 500.0) * 500.0:.0f} mm/s^2 (path errors "
@@ -3999,17 +4134,21 @@ def run_suite_paths(machines, bed_spread=0.123, speed=300.0, max_motor_accel=Non
                 name = "no map" if spread is None else "+/-%.0f%%" % (spread * 100.0)
                 best = rec["best"]
                 row = {"machine": mach["label"], "axis": axis, "spread": spread,
-                       "reference_accel": a_ref, "best": best, "anchor": anchor}
+                       "reference_accel": a_ref, "best": best, "anchor": anchor,
+                       "second": second}
+                err = bed_spread if spread is None else spread
+                shifts = (-err, 0.0, err) if err else (0.0,)
+                if second is not None:
+                    row["two_mode"] = two_mode(shifts)
                 if best is None:
                     rows.append(row)
                     if verbose:
-                        print(f"  {name:<12} | {'-':>6} | {'no gain':>10} |")
+                        print(f"  {name:<12} | {'-':>6} | {'no gain':>10} | {'':>12} |"
+                              f" -{fmt_two(row.get('two_mode'))}")
                     continue
-                err = bed_spread if spread is None else spread
-                shifts = (-err, 0.0, err) if err else (0.0,)
                 smoother = sdp.get_flatness_smoother(f_ref, zeta, window_alpha=best["window"])
                 holds = {fname: path_holds(np, pts, smoother, anchor[fname], a_ref, f_ref,
-                                           zeta, speed, shifts, factors)
+                                           zeta, speed, shifts, factors, second)
                          for fname, pts in features}
                 detail = {k: v for k, v in holds.items() if k != PATH_CORNER}
                 worst_name = min(detail, key=detail.get) if detail else PATH_CORNER
@@ -4018,12 +4157,10 @@ def run_suite_paths(machines, bed_spread=0.123, speed=300.0, max_motor_accel=Non
                             "detail_gain": holds[worst_name], "detail_path": worst_name})
                 rows.append(row)
                 if verbose:
-                    def fmt(value):
-                        return ("below %.2fx" % factors[0] if value <= 0.0 else
-                                "%s%.2fx" % (">= " if value >= factors[-1] else "", value))
                     print(f"  {name:<12} | {best['window']:>6.2f} | {best['gain']:>9.2f}x | "
                           f"{fmt(holds.get(PATH_CORNER, 0.0)):>12} | "
-                          f"{fmt(holds[worst_name])} ({worst_name})")
+                          f"{fmt(holds[worst_name])} ({worst_name})"
+                          f"{fmt_two(row.get('two_mode'))}")
     return rows
 
 
@@ -4082,6 +4219,12 @@ def main():
     p.add_argument("--paths", action="store_true",
                    help="Run whole 2D paths with fine detail (short segments, zigzags, small "
                         "circles) against the calibrator's toolhead-side recommendation")
+    p.add_argument("--second-mode", type=float, default=0.0, metavar="SHARE",
+                   help="--paths: put a second mode behind the belt that carries this share "
+                        "(0-1) of the toolhead's motion, and add a two-mode kernel (default 0: off)")
+    p.add_argument("--second-mode-ratio", type=float, default=PATH_SECOND_RATIO,
+                   help="--paths: the second mode's frequency as a multiple of the belt's "
+                        f"(default {PATH_SECOND_RATIO})")
     p.add_argument("--ring-limit", type=float, default=STRETCH_RING_LIMIT_UM,
                    help="--stretch / --feedforward: residual ring limit that defines usable accel (um)")
     p.add_argument("--machine", action="append", default=[], metavar="LABEL=SPEC[,key=value,...]",
@@ -4168,7 +4311,9 @@ def main():
                 run_suite_chain(lib, sd, bq, ts, machines, bed_spread=args.freq_spread,
                                 pos_bw_hz=args.pos_bw)
             if args.paths:
-                run_suite_paths(machines, bed_spread=args.freq_spread, speed=args.speed)
+                run_suite_paths(machines, bed_spread=args.freq_spread, speed=args.speed,
+                                second_share=args.second_mode,
+                                second_ratio=args.second_mode_ratio)
     else:
         if args.bus:
             run_suite_bus_48v(hw_specs=hw_specs)

@@ -299,3 +299,121 @@ def test_features_are_fixed(sim):
     lengths = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(walk[1:-2], walk[2:-1])]
     assert 0.3 <= min(lengths) and max(lengths) <= 2.0
     assert walk == dict(sim.path_features())["random short segments"]
+
+
+# ---------------------------------------------------------------------------
+# A second mode behind the belt, and a kernel with a zero pair on each mode
+# ---------------------------------------------------------------------------
+
+F2 = 140.0
+
+
+def test_second_mode_is_off_by_default_and_keeps_unit_gain(sim):
+    one = sim.path_belt_response(np, FREQ, ZETA)
+    assert np.array_equal(sim.path_belt_response(np, FREQ, ZETA, second=None), one)
+    assert np.array_equal(sim.path_belt_response(np, FREQ, ZETA, second=(F2, ZETA, 0.0)), one)
+    two = sim.path_belt_response(np, FREQ, ZETA, second=(F2, ZETA, 0.3))
+    assert float(two.sum()) == pytest.approx(1.0, abs=1e-6)
+    assert not np.allclose(two[:len(one)], one)
+    # All of the motion through the second oscillator = the two responses in series
+    full = sim.path_belt_response(np, FREQ, ZETA, second=(F2, ZETA, 1.0))
+    series = sim._path_convolve(np, one, sim.path_belt_response(np, F2, ZETA))
+    assert np.allclose(full, series, atol=1e-12)
+
+
+def test_scenarios_pair_belt_shifts_with_the_second_mode_spread(sim):
+    assert sim.path_scenarios((-0.05, 0.0, 0.05)) == [(-0.05, None), (0.0, None), (0.05, None)]
+    off = {"freq": F2, "zeta": ZETA, "share": 0.0, "spread": 0.03}
+    assert sim.path_scenarios((0.0,), off) == [(0.0, None)]
+    second = {"freq": F2, "zeta": ZETA, "share": 0.3, "spread": 0.03}
+    got = sim.path_scenarios((-0.05, 0.0, 0.05), second)
+    assert len(got) == 5
+    assert (0.0, (F2, ZETA, 0.3)) in got
+    for shift in (-0.05, 0.05):
+        freqs = sorted(m[0] for s, m in got if s == shift)
+        assert freqs == pytest.approx([F2 * 0.97, F2 * 1.03])
+    # A lone nominal belt still sees both ends of the second mode's spread
+    alone = sim.path_scenarios((0.0,), second)
+    assert sorted(m[0] for _, m in alone) == pytest.approx([F2 * 0.97, F2, F2 * 1.03])
+    exact = dict(second, spread=0.0)
+    assert sim.path_scenarios((-0.05, 0.05), exact) == [(-0.05, (F2, ZETA, 0.3)),
+                                                         (0.05, (F2, ZETA, 0.3))]
+
+
+def test_two_mode_smoother_is_the_dual_smoother_with_a_free_window(sim, sdp):
+    own_window = sdp.FLATNESS_ZVD_WINDOW_ALPHA / math.sqrt(FREQ * F2) * FREQ
+    mine = sim.path_two_mode_smoother(sdp, FREQ, ZETA, F2, 0.07, own_window)
+    theirs = sdp.get_flatness_dual_smoother(FREQ, F2, ZETA, 0.07)
+    assert mine[1] == pytest.approx(theirs[1], rel=1e-12)
+    assert np.allclose(mine[0], theirs[0], rtol=1e-9)
+    assert len(mine[0]) == 11                      # fits integrate.c's 12 coefficients
+    # A shorter window asks more of the motor
+    norms = [sdp.get_smoother_l1_norm(*sim.path_two_mode_smoother(sdp, FREQ, ZETA, F2, ZETA, w))
+             for w in (1.2, 1.0, 0.9)]
+    assert norms[0] <= norms[1] < norms[2]
+
+
+@pytest.mark.parametrize("share", [0.3, 1.0])
+def test_two_mode_kernel_leaves_neither_mode_ringing(sim, sdp, share):
+    """Through G1 * ((1 - c) + c G2) the kernel leaves the bell times
+    1 + (1 - c) * ((2 zeta2 / w2) D + D^2 / w2^2), with no belt in between."""
+    window, zeta2 = 1.0, 0.07
+    t_sm = window / FREQ
+    kern, _ = sim.path_kernel(np, sim.path_two_mode_smoother(sdp, FREQ, ZETA, F2, zeta2, window))
+    w2 = 2.0 * math.pi * F2 * t_sm
+    bell = [0.0] * 11
+    for k in range(6):
+        bell[2 * k] = (693.0 / 256.0) * math.comb(5, k) * (-4.0) ** k
+    d1 = [i * c for i, c in enumerate(bell)][1:]
+    d2 = [i * c for i, c in enumerate(d1)][1:]
+    asc = list(bell)
+    for weight, poly in (((1.0 - share) * 2.0 * zeta2 / w2, d1),
+                         ((1.0 - share) / (w2 * w2), d2)):
+        for i, c in enumerate(poly):
+            asc[i] += weight * c
+    expect_kern, _ = sim.path_kernel(np, sdp.init_smoother(asc[::-1], t_sm, True))
+    pts = dict(sim.path_features())["staircase 0.5 mm"]
+    accel = 40000.0
+    xy, _ = sim.path_sample(np, sim.path_plan_moves(pts, accel, 300.0), accel)
+    belt = sim.path_belt_response(np, FREQ, ZETA, second=(F2, zeta2, share))
+    toolhead = sim.path_toolhead(np, xy, kern, belt)
+    half = (len(expect_kern) - 1) // 2
+    expect = np.empty_like(xy)
+    for axis in range(2):
+        x0 = xy[0, axis]
+        sig = np.concatenate([xy[:, axis] - x0, np.full(len(expect_kern), xy[-1, axis] - x0)])
+        expect[:, axis] = np.convolve(sig, expect_kern)[half:half + len(xy)] + x0
+    assert np.abs(toolhead - expect).max() < 2e-3
+    # The single-mode kernel on the same belt leaves the second mode ringing
+    single, _ = sim.path_kernel(np, sdp.get_flatness_smoother(FREQ, ZETA, window_alpha=0.7))
+    after = int(round(0.03 / sim.PATH_DT))
+    ring_single = np.abs(sim.path_toolhead(np, xy, single, belt)[-after:] - xy[-1]).max()
+    ring_two = np.abs(toolhead[-after:] - xy[-1]).max()
+    assert ring_two < 1e-4 < ring_single
+
+
+def test_suite_with_a_strong_second_mode(sim, capsys):
+    mach = sim.machine_from_printsim("test", SPEC, _evaluation())
+    keep = (sim.PATH_CORNER, "staircase 0.5 mm", "notch 1 mm in a wall")
+    features = [(n, p) for n, p in sim.path_features() if n in keep]
+    factors = tuple(0.5 + 0.25 * i for i in range(13))
+    kwargs = dict(axes=("y",), spreads=(0.03,), features=features, factors=factors)
+    (plain,) = sim.run_suite_paths([mach], verbose=False, **kwargs)
+    (with_mode,) = sim.run_suite_paths([mach], verbose=True, second_share=0.5, **kwargs)
+    out = capsys.readouterr().out
+    assert "Second mode: 50%" in out and "two-mode kernel" in out
+    assert plain["second"] is None and "two_mode" not in plain
+    second = with_mode["second"]
+    assert second["share"] == 0.5
+    assert second["freq"] == pytest.approx(
+        sim.PATH_SECOND_RATIO * sim.machine_loop_params(mach, "y")["f_locked"])
+    # Half of the motion through a second mode takes most of what the map bought
+    assert with_mode["detail_gain"] < plain["detail_gain"]
+    two = with_mode["two_mode"]
+    assert two["window"] in sim.PATH_TWO_MODE_WINDOWS
+    assert two["motor_accel_factor"] <= 2.0 + 1e-9
+    assert set(two["holds"]) == set(keep)
+    assert two["detail_gain"] == min(v for k, v in two["holds"].items() if k != sim.PATH_CORNER)
+    # A zero pair on each mode over-corrects when only part of the motion goes
+    # through the second one: it does not beat the single-mode kernel
+    assert two["detail_gain"] <= with_mode["detail_gain"]
