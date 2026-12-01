@@ -299,6 +299,7 @@ python3 scripts/sim_awd_corexy.py --stretch                 # Belt-stretch compe
 python3 scripts/sim_awd_corexy.py --feedforward             # What the FOC feedforward needs for stretch compensation: tick rate, look-ahead, two-mass model (not in the default run)
 python3 scripts/sim_awd_corexy.py --chain                   # Whole chain on a belt whose frequency changes along the axis, against the toolhead-side recommendation (not in the default run)
 python3 scripts/sim_awd_corexy.py --paths                   # Fine detail: whole 2D paths (short segments, zigzag, staircase, notch, small circle) against the toolhead-side recommendation (~3 min, not in the default run)
+python3 scripts/sim_awd_corexy.py --paths --second-mode 0.3 # The same with a second mode at 1.4x the belt frequency carrying 30% of the toolhead's motion, plus a two-mode kernel (~15 min)
 python3 scripts/sim_awd_corexy.py --recommend --pulley 24 --freq-x 128 --freq-y 98
 python3 scripts/analyze_awd_resonances.py --x resonances_x_*.csv --y resonances_y_*.csv
 ```
@@ -525,7 +526,21 @@ The ranges cover 150, 300 and 500 mm/s; X gives the same picture (1.0×, 1.4-1.7
 - **With a map the gain survives, lower at ±5%.** About 1.4-1.5× at ±5% (the calibrator says 1.9-2.0×, `--chain` about 1.7×), 2.1× at ±3% and 2.5-3.0× at ±2%, where `--chain` is the lower of the two.
 - **A bed that varies less needs less.** With `--freq-spread 0.03` (belt frequency within ±3% over the whole bed) the unmapped recommendation holds 1.4-1.5× on fine detail and a ±2% map 1.6-1.75×.
 
-Take the smaller of the `--chain` and `--paths` figures as the expectation: no gain without a map, about 1.4-1.5× with a map good to ±5%, 1.9-2.1× at ±3%, 2.3-2.5× at ±2%. In absolute terms on Y: the 2WD stand-in goes from 16,000 to about 23,000 (±5%) or 30,000-34,000 (±3%), the AWD preset from 28,000 to about 40,000 or 59,000. `--paths` has an ideal motor and one belt mode; the drive, a second mode and a non-linear belt can only lower these.
+Take the smaller of the `--chain` and `--paths` figures as the expectation: no gain without a map, about 1.4-1.5× with a map good to ±5%, 1.9-2.1× at ±3%, 2.3-2.5× at ±2%. In absolute terms on Y: the 2WD stand-in goes from 16,000 to about 23,000 (±5%) or 30,000-34,000 (±3%), the AWD preset from 28,000 to about 40,000 or 59,000. `--paths` has an ideal motor and one belt mode; the drive and a non-linear belt can only lower these.
+
+**With a second mode (`--paths --second-mode SHARE`).** Resonance graphs of stiff machines often show a second peak at about 1.4× the main one (a Monolith AWD testbed at 114 and about 158 Hz, another AWD build at 87.8 and 125.5 Hz, an Annex K3 at 92 and 127 Hz), usually put down to the toolhead rocking on its mount. `--second-mode` puts such a mode behind the belt, at `--second-mode-ratio` (default 1.4) times the belt frequency: the given share of the toolhead's motion reaches it through a second oscillator, the rest directly, for the anchor and the candidates alike. Fine detail, Y axis, ±12.3% bed, 300 mm/s:
+
+| Map good to | No second mode | 15% share | 30% share | 50% share |
+|---|---|---|---|---|
+| no map | 0.88× | 0.75-0.88× | 0.75-0.88× | 0.62-0.88× |
+| ±5% | 1.38-1.50× | 1.38× | 1.38× | 1.12× |
+| ±3% | 2.12× | 1.88-2.00× | 1.62-1.75× | 1.12× |
+| ±2% | 2.50-3.00× | 2.38× | 1.50-1.88× | 1.12× |
+
+- **A weak second mode costs little; a strong one becomes the limit.** At a 15% share the figures barely move. At 30% the better maps stop paying (about 1.5-1.9× whatever the map), and at 50% nothing holds more than 1.1×: the belt-frequency map no longer matters.
+- **The anchor gets better, not worse.** The second mode adds stretch that cancels part of `smooth_mzv`'s rounding (its corner error on the AWD preset falls from 42 to 33 µm at a 30% share), so every candidate is measured against a higher bar.
+- **A zero pair on each mode is not the answer.** The suite also runs `L1(D)·L2(D)` on the degree-10 bell (the `get_flatness_dual_smoother` form, at its best window): it holds 0.6-1.1×, below the single-mode kernel in every row. It cancels both resonances exactly, but it leads the toolhead by the second mode's whole stretch although only a share of the motion goes through it, which leaves about 40 µm of overshoot at the anchor's acceleration even with both frequencies exact.
+- **So measure the second peak before expecting the figures above**, and treat a stiff, balanced toolhead mount as part of the method: the share is set by the hardware. How a peak height in a resonance graph maps to the share depends on where the accelerometer sits and is not worked out here.
 
 ### Belt-frequency map (`[belt_frequency_map]`)
 
