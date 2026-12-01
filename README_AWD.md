@@ -540,7 +540,29 @@ Take the smaller of the `--chain` and `--paths` figures as the expectation: no g
 - **A weak second mode costs little; a strong one becomes the limit.** At a 15% share the figures barely move. At 30% the better maps stop paying (about 1.5-1.9× whatever the map), and at 50% nothing holds more than 1.1×: the belt-frequency map no longer matters.
 - **The anchor gets better, not worse.** The second mode adds stretch that cancels part of `smooth_mzv`'s rounding (its corner error on the AWD preset falls from 42 to 33 µm at a 30% share), so every candidate is measured against a higher bar.
 - **A zero pair on each mode is not the answer.** The suite also runs `L1(D)·L2(D)` on the degree-10 bell (the `get_flatness_dual_smoother` form, at its best window): it holds 0.6-1.1×, below the single-mode kernel in every row. It cancels both resonances exactly, but it leads the toolhead by the second mode's whole stretch although only a share of the motion goes through it, which leaves about 40 µm of overshoot at the anchor's acceleration even with both frequencies exact.
-- **So measure the second peak before expecting the figures above**, and treat a stiff, balanced toolhead mount as part of the method: the share is set by the hardware. How a peak height in a resonance graph maps to the share depends on where the accelerometer sits and is not worked out here.
+- **So measure the second peak before expecting the figures above**, and treat a stiff, balanced toolhead mount as part of the method: the share is set by the hardware.
+
+**Reading the share off a resonance graph.** `scripts/analyze_awd_resonances.py` prints it for each file, from `klippy/extras/ring_analysis.py` (`second_mode_share`):
+
+```
+python3 scripts/analyze_awd_resonances.py --y resonances_y_*.csv [--accel-arm 20 --nozzle-arm 55] [--psd-power 1]
+```
+
+- **What the graph shows.** The test commands a square-wave acceleration of amplitude `accel_per_hz × f`, so the recorded PSD goes as `f² × |response|²`. `SHAPER_CALIBRATE` and `calibrate_shaper.py` divide it by `f` before fitting, plotting and saving; `TEST_RESONANCES OUTPUT=resonances` does not. The script takes the exponent from the CSV header (shaper columns mean divided) or from `--psd-power`. A simulated sweep through the calibrator's own PSD code reproduces both forms to about 2%.
+- **Height against share**, second mode at 1.4× the main one, as a percentage of the main peak:
+
+| Share | Damping 0.03, divided / not | Damping 0.05, divided / not | Damping 0.08, divided / not |
+|---|---|---|---|
+| 0.15 | 3% / 5% | shoulder only | shoulder only |
+| 0.30 | 9% / 12% | 10% / 14% | shoulder only |
+| 0.50 | 17% / 24% | 18% / 25% | shoulder / 30% |
+| 1.00 | 37% / 52% | 38% / 53% | 42% / 56% |
+
+- **A second peak a tenth as tall as the main one already means a 30% share**, the level at which the better maps stop paying. And no visible second peak proves little: at a damping ratio of 0.05 a share under about 0.17 leaves only a shoulder, and at 0.08 one under about 0.5 does.
+- **The height goes with the square of the ratio of the two damping ratios**, so the script fits the second peak's damping from the shape of its top. A 20% error in it moves the share by about 30%. On model data the script lands within about 10% for shares up to 0.6 and reads larger ones about 20% low.
+- **Where the accelerometer sits decides what it reads.** For a toolhead rocking as one body the share is proportional to the distance from the rocking axis (for Y, roughly the X rail): zero on the axis, opposite in sign above and below it. The simulator's share is the nozzle's, so either mount the accelerometer at nozzle height or pass both distances (`--accel-arm`, `--nozzle-arm`, signed, same units). An accelerometer on the far side of the axis from the nozzle shows a much taller second peak for the same share.
+- **A cross-check.** The model predicts a dip at the second mode's frequency divided by `sqrt(1 − share)`, above the second peak for a share between 0 and 1; the script prints where. A dip there supports the reading.
+- **Limits.** The model is the one `--paths --second-mode` uses: the rocking part does not push back on the belt mode, and the toolhead rocks as one body. Read off stored files: an Annex K3 X sweep (92 and 127 Hz, second peak 47% of the main) gives a share above 1 at its accelerometer, and its Y sweep shows no separate peak. On a well-damped Voron Trident (damping ratio above 0.1) the second peaks are only 5-7% of the main one and the reading moves between about 0.1 and 0.4 with small changes to the fit: too weak to read. Neither set of files says where the accelerometer was.
 
 ### Belt-frequency map (`[belt_frequency_map]`)
 
