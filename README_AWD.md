@@ -265,7 +265,7 @@ SET_TMC_BIQUAD_FILTER STEPPER=stepper_x FILTER=torque TYPE=lpf FREQUENCY=1200
 
 # 5. Toggle differential-flatness smoothers vs smooth_mzv (including live damping_ratio)
 SET_INPUT_SHAPER SHAPER_TYPE_X=smooth_flatness SMOOTHER_FREQ_X=123.5 DAMPING_RATIO_X=0.05
-# Or use the bed-wide +/-12.3% robust degree-10 double-zero smoother:
+# Or use the degree-10 double-zero smoother (robust to +/-12.3% of belt frequency):
 SET_INPUT_SHAPER SHAPER_TYPE_X=smooth_flatness_zvd SMOOTHER_FREQ_X=123.5 DAMPING_RATIO_X=0.05
 # Rollback to smooth_mzv anytime:
 SET_INPUT_SHAPER SHAPER_TYPE_X=smooth_mzv SMOOTHER_FREQ_X=120
@@ -310,7 +310,7 @@ python3 scripts/analyze_awd_resonances.py --x resonances_x_*.csv --y resonances_
 
 `klippy/extras/shaper_defs.py` registers three differential-flatness smoothers directly in Kalico's built-in `INPUT_SMOOTHERS` (and `extruder_smoother.py`):
 - **`smooth_flatness`** (degree 6, $t_{\text{sm}} = 0.70 / f_b$): applies $(1 + \frac{2\zeta}{\omega_b}\frac{d}{dt} + \frac{1}{\omega_b^2}\frac{d^2}{dt^2})$ to a $C^2$-smooth sextic bell for maximum corner sharpness (~34% less nozzle corner rounding than `smooth_mzv`, `1.17×` worst-case L1 peak).
-- **`smooth_flatness_zvd`** (degree 10, $t_{\text{sm}} = 1.18 / f_b$): applies $L(D)^2$ to the degree-10 bell $\frac{693}{256}(1 - 4\tau^2)^5$ for a ZVD-equivalent double zero—holding residual vibration `< 3.0%` across a full `±12.3%` AWD corner-to-center frequency shift (`1.13×` L1 peak) with zero LPV complexity.
+- **`smooth_flatness_zvd`** (degree 10, $t_{\text{sm}} = 1.18 / f_b$): applies $L(D)^2$ to the degree-10 bell $\frac{693}{256}(1 - 4\tau^2)^5$ for a ZVD-equivalent double zero—holding residual vibration `< 3.0%` across `±12.3%` of belt frequency (`1.13×` L1 peak). That is far more than a bed needs by the belt-length model (about `±2–5.5%`, see "Usable acceleration" below), and it pays for it in corner rounding.
 - **`smooth_flatness_ei`** (degree 10, $t_{\text{sm}} = 1.18 / f_b$): splits the two zero pairs to `f_b / 1.16` and `f_b * 1.16` (`1.09×` L1 peak)—holding residual vibration `< 4.5%` across a full `±20%` span (ideal for wide bed shifts or Y-axis primary + off-center gantry racking split peaks).
 
 ```ini
@@ -325,7 +325,7 @@ damping_ratio_y: 0.05
 
 ### Comparing machines (`--machines`)
 
-`scripts/sim_awd_corexy.py --machines` reads machines from PrintSim YAML specs and runs each one as open-loop steppers and as TMC4671 FOC, with and without feedforward, with several smoothers. PrintSim supplies the moving masses, the per-axis stiffness breakdown, the pulley and the motor; the simulator supplies the servo, the firmware sync code and the belt. It reports the highest acceleration at which the toolhead misses a 300 mm/s reversal point by no more than a limit (`--corner-limit`, 100 µm by default) on X and Y, at bed centre and with the belt frequency shifted by `--freq-spread` (±12.3%).
+`scripts/sim_awd_corexy.py --machines` reads machines from PrintSim YAML specs and runs each one as open-loop steppers and as TMC4671 FOC, with and without feedforward, with several smoothers. PrintSim supplies the moving masses, the per-axis stiffness breakdown, the pulley and the motor; the simulator supplies the servo, the firmware sync code and the belt. It reports the highest acceleration at which the toolhead misses a 300 mm/s reversal point by no more than a limit (`--corner-limit`, 100 µm by default) on X and Y, at bed centre and with the belt frequency shifted by `--freq-spread` (±5% by default; ±12.3% before, which lowers every figure).
 
 ```
 python3 scripts/sim_awd_corexy.py --machines \
@@ -355,7 +355,7 @@ python3 scripts/sim_awd_corexy.py --stretch --machine "My 2WD=examples/my_build.
     --corner-limit 100 --ring-limit 50 --speed 300 --pos-bw 25
 ```
 
-- Usable acceleration is the highest one with corner error within `--corner-limit` and ring within `--ring-limit` on X and Y, with the belt frequency off by the column's error in both directions. The error columns stand for how well K is known where the toolhead is: 12.3% is one K for the whole bed of an AWD CoreXY, the smaller ones need K mapped by position.
+- Usable acceleration is the highest one with corner error within `--corner-limit` and ring within `--ring-limit` on X and Y, with the belt frequency off by the column's error in both directions. The error columns stand for how well K is known where the toolhead is: 5% is about one K for the whole bed of an AWD CoreXY (a belt-length model gives 2–5.5%), the smaller ones need K mapped by position, and 12.3% is the wider spread assumed before.
 - The "motor accel" column is the kernel's L1 norm: worst-case motor acceleration as a multiple of the toolhead's, reached on back-to-back short moves.
 - "Exact feedforward" is a two-mass feedforward at the PWM rate with no tick delay. The firmware feedforward runs at the 1 kHz sync tick from position differences and treats motor and toolhead as one mass.
 
@@ -457,27 +457,29 @@ ff_velocity_gain: 1.0
 The three `smooth_flatness*` smoothers place exact zeros on the belt resonance, and an exact zero is only as good as the frequency it sits at. `SHAPER_CALIBRATE` and `scripts/calibrate_shaper.py` account for that:
 
 - **Smoothing and suggested `max_accel` are scored on the kernel sent to the motor, as for every other shaper.** The toolhead follows a narrower kernel than the motor for *every* shaper, by the same amount (the belt takes `2/ω_b²` off the second moment), so the motor-side kernels are the like-for-like comparison.
-- **Their vibration score is the worst case over a belt-frequency spread**, `±12.3%` by default (`DEFAULT_INVERSE_MODEL_FREQ_SPREAD`). An exact zero is only as good as the frequency it sits at, so single-zero `smooth_flatness` is rejected once the spread is included.
+- **Their vibration score is the worst case over a belt-frequency spread**, `±5%` by default (`DEFAULT_INVERSE_MODEL_FREQ_SPREAD`). An exact zero is only as good as the frequency it sits at. At `±5%` single-zero `smooth_flatness` still fits at the peak with a small residual (1.6% on a clean 100 Hz resonance); over `±12.3%` it cannot cover the spread and is rejected.
 - **The log reports the motor acceleration overhead** (the kernel's L1 norm, `1.09–1.17×`).
 
 These smoothers are not auto-tuned by default. Name them, and optionally set the spread for every candidate so the comparison is at equal robustness:
 
 ```
-SHAPER_CALIBRATE AXIS=X SHAPERS=smooth_mzv,smooth_ei,smooth_flatness_zvd,smooth_flatness_ei FREQ_SPREAD=0.123
+SHAPER_CALIBRATE AXIS=X SHAPERS=smooth_mzv,smooth_ei,smooth_flatness_zvd,smooth_flatness_ei FREQ_SPREAD=0.05
 ```
 
-`FREQ_SPREAD` is the `±` fraction the belt frequency varies across the bed (from the 3×3 map). Left unset, it is `0.123` for the `smooth_flatness*` smoothers and `0` for all others, which keeps stock results unchanged.
+`FREQ_SPREAD` is the `±` fraction the belt frequency varies across the bed (from the 3×3 map). Left unset, it is `0.05` for the `smooth_flatness*` smoothers and `0` for all others, which keeps stock results unchanged.
 
 ### Usable acceleration on the toolhead side (`SHAPER_CALIBRATE USABLE_ACCEL=1`)
 
 Stock calibration suggests `max_accel` from the kernel sent to the motor. That cannot reward a kernel that puts the belt stretch back: the stretch term adds `2/ω²` to the motor-side second moment although the belt takes exactly that away again before the toolhead. `USABLE_ACCEL=1` adds a second, toolhead-side recommendation (`klippy/extras/usable_accel.py`). Stock results are not changed by it.
 
 ```
-SHAPER_CALIBRATE AXIS=Y USABLE_ACCEL=1 [MAPPED_SPREAD=0.03] [BED_SPREAD=0.123] [MAX_MOTOR_ACCEL=2.0]
+SHAPER_CALIBRATE AXIS=Y USABLE_ACCEL=1 [MAPPED_SPREAD=0.03] [BED_SPREAD=0.05] [MAX_MOTOR_ACCEL=2.0]
 python3 scripts/calibrate_shaper.py resonances_y.csv --usable_accel --mapped_spread 0.03
 ```
 
-**The anchor.** `smooth_mzv`, as stock calibration fits it, at its stock `max_accel`, on a bed whose belt frequency is not mapped (`BED_SPREAD`, default ±12.3%). It scores exactly its stock number; everything else is relative to it.
+**The anchor.** `smooth_mzv`, as stock calibration fits it, at its stock `max_accel`, on a bed whose belt frequency is not mapped (`BED_SPREAD`, default ±5%). It scores exactly its stock number; everything else is relative to it.
+
+**How much the belt frequency varies across a bed.** The default of ±5% is a round figure above what a belt-length model gives for a 300 mm CoreXY (PrintSim's belt branches, with the motors and the frame in series): the belt is softest with the toolhead at bed centre and up to 25% stiffer toward the corners on AWD (10% on 2WD), and it is about two thirds of the axis compliance, so the frequency moves by about ±3.5% on AWD with open-loop steppers, ±4.4% with the rotor held (FOC), ±5.5% if the belt were the only thing that gives, and about ±2% on 2WD. Earlier versions assumed ±12.3%, from a belt-only estimate with shorter fixed runs. No measured bed map backs either figure, so measure it (`BELT_STRETCH_CALIBRATE MAP=1`, or resonance sweeps at several positions) and pass `BED_SPREAD` / `FREQ_SPREAD` where it matters.
 
 **The rule.** The usable acceleration of a kernel is the highest one at which it
 
@@ -486,60 +488,57 @@ python3 scripts/calibrate_shaper.py resonances_y.csv --usable_accel --mapped_spr
 
 A fixed kernel sees the whole bed spread. `smooth_flatness` sees `MAPPED_SPREAD`, the error a [belt-frequency map](#belt-frequency-map-belt_frequency_map) leaves, because its stretch term follows the map; without a map it sees the whole bed too. Its smoothing window is then chosen for the highest usable acceleration, within `MAX_MOTOR_ACCEL` (the motor acceleration a window may ask for as a multiple of the commanded one, default 2.0).
 
-**What it says on a clean 100 Hz resonance** (synthetic data, damping ratio 0.05; anchor 31,000 mm/s²):
+**What it says on a clean 100 Hz resonance** (synthetic data, damping ratio 0.05; anchor 31,000 mm/s²; bed ±5%):
 
 | Belt frequency known to | Best window (belt periods) | Usable accel | Limited by |
 |---|---|---|---|
-| ±12.3% (no map) | 0.85 | 35,000 (1.1×) | ringing |
-| ±5% | 0.65 | 65,700 (2.1×) | ringing |
-| ±3% | 0.60 | 90,500 (2.9×) | rounding |
-| ±2% | 0.60 | 97,800 (3.2×) | rounding (window held by `MAX_MOTOR_ACCEL`) |
+| ±5% (no map) | 0.75 | 47,300 (1.5×) | ringing |
+| ±3% | 0.65 | 60,900 (2.0×) | ringing |
+| ±2% | 0.60 | 75,200 (2.4×) | ringing |
+| ±1% | 0.60 | 89,900 (2.9×) | rounding (window held by `MAX_MOTOR_ACCEL`) |
 
-So the map is what buys acceleration: without it the stretch-compensating kernel is no better than `smooth_mzv`, and the double-zero `smooth_flatness_zvd` scores about half the anchor because it rounds more. Apply a recommendation with `smoother_window_x` / `smoother_window_y` (below).
+On a ±5% bed the stretch-compensating kernel is already ahead of `smooth_mzv` without a map, and a map adds to it. The fixed kernels score below the anchor (`smooth_zv` 0.84×, `smooth_ei` 0.83×, the double-zero `smooth_flatness_zvd` 0.58× because it rounds more). A narrower bed helps the anchor too, so a map buys less than on a wide one: with `BED_SPREAD=0.123` the same rows read 1.1× with no map and 2.9× and 3.2× at ±3% and ±2%. Apply a recommendation with `smoother_window_x` / `smoother_window_y` (below).
 
-These figures assume one belt mode per axis, a linear belt, and a drive that follows its command (see the feedforward sections). They are not measured on a machine. The rule scores corners and reversals; fine detail holds less (see "Checked on fine detail" below).
+These figures assume one belt mode per axis, a linear belt, and a drive that follows its command (see the feedforward sections). They are not measured on a machine. The rule scores corners and reversals; fine detail holds somewhat less and a second resonance can take most of it away (see "Checked on fine detail" and "With a second mode" below).
 
-**Checked against the whole chain in the simulator (`--chain`).** `scripts/sim_awd_corexy.py --chain` takes the recommended window and acceleration and runs them on a belt whose frequency changes by ±12.3% along the axis, with the mapped smoother, the map-following feedforward (through the firmware's real table code on FOC) and the servo. The map is wrong by the stated error in either direction, and each figure is the worst over four bed positions and three corner speeds. "Holds" is the highest acceleration at which corner error and ring are both within 10% + 3 µm of `smooth_mzv` at its stock recommendation on the same belt.
+**Checked against the whole chain in the simulator (`--chain`).** `scripts/sim_awd_corexy.py --chain` takes the recommended window and acceleration and runs them on a belt whose frequency changes by `--freq-spread` (default ±5%) along the axis, with the mapped smoother, the map-following feedforward (through the firmware's real table code on FOC) and the servo. The map is wrong by the stated error in either direction, and each figure is the worst over four bed positions and three corner speeds. "Holds" is the highest acceleration at which corner error and ring are both within 10% + 3 µm of `smooth_mzv` at its stock recommendation on the same belt.
 
 | Y axis, map good to | Predicted | 2WD stand-in, FOC | 2WD stand-in, steppers | AWD preset, FOC | AWD preset, steppers |
 |---|---|---|---|---|---|
-| no map | 1.03× | 1.15× | over 1.28× | over 1.31× | over 1.31× |
-| ±5% | 1.9-2.0× | 1.69× | 1.69× | 1.97× | 1.73× |
-| ±3% | 2.5× | 2.16× | 1.85× | 2.55× | 2.23× |
-| ±2% | 3.0-3.1× | 2.64× | 2.27× | 2.73× | 2.34× |
+| no map | 1.26-1.30× | 1.42× | over 1.57× | 1.47× | over 1.63× |
+| ±3% | 1.70-1.72× | 1.70× | 1.70× | 1.94× | 1.94× |
+| ±2% | 1.98-1.99× | 1.98× | 1.98× | 2.24× | 2.24× |
 
-So on these two machines the full simulation holds about 75-100% of the predicted gain (a different test machine held only half on its worst axis, limited by a few microns of ring). At the predicted acceleration itself the corner error is typically 15-25% above the anchor's and the ring a few microns more: the prediction is for a drive that follows its command exactly, and the servo and the motor's own compliance add error that grows with acceleration. With an exact map the corner error is the same at every bed position. Read the calibrator's figure as an upper estimate and take about 0.85 of its gain.
+On these two machines the full simulation holds the predicted gain or a little more. On a ±12.3% bed (`--freq-spread 0.123`) it held 75-100% of it (1.15-1.3× with no map, about 1.7× at ±5%, 1.9-2.6× at ±3%, 2.3-2.7× at ±2%), and a different test machine held only half on its worst axis, limited by a few microns of ring: the prediction is for a drive that follows its command exactly, and the servo and the motor's own compliance add error that grows with acceleration. Read the calibrator's figure as an upper estimate.
 
 **Checked on fine detail (`--paths`).** The rule and `--chain` both test corners and reversals whose acceleration phases are at least as long as the kernel. `scripts/sim_awd_corexy.py --paths` runs whole 2D paths instead: a 20 mm square (the plain corner), a 45° corner, a 2 mm square, a 1 mm zigzag, a staircase of 0.5 mm steps, a 1 mm notch in a wall, a 3 mm circle and a walk of random 0.3-2 mm segments. They are planned the way the host plans them (`square_corner_velocity` 5 mm/s, look-ahead, `minimum_cruise_ratio` 0.5), and both axes go through the kernel and the belt of the axis under test with an ideal motor. The error of a path is the larger of how far the toolhead strays from it and how far any part of it is from where the toolhead went, so a feature that is smoothed away counts. "Holds" is the highest acceleration, in steps of an eighth of the anchor's, before the error first exceeds that of `smooth_mzv` at its stock recommendation on the same path by more than 2% + 1 µm.
 
 | Y axis, map good to | Calibrator | Plain corner | Fine detail, 2WD stand-in | Fine detail, AWD preset | Worst path |
 |---|---|---|---|---|---|
-| no map | 1.03× | 1.0-1.1× | 0.88× | 0.88× | random short segments |
-| ±5% | 1.9-2.0× | 1.75-2.4× | 1.38-1.50× | 1.38-1.50× | 1 mm notch |
-| ±3% | 2.5× | 2.4× and up | 2.12× | 2.12× | notch, staircase |
-| ±2% | 3.0-3.1× | 3.0× and up | 3.00× | 2.50× | staircase, notch |
+| no map | 1.26-1.30× | 1.25-1.38× | 1.25× | 1.12-1.25× | zigzag, 45° corner, random segments |
+| ±3% | 1.70-1.72× | 1.75-2.12× | 1.38-1.50× | 1.50-1.62× | notch, staircase |
+| ±2% | 1.98-1.99× | 2.12-2.62× | 1.88× | 1.88-2.00× | staircase, random segments |
 
-The ranges cover 150, 300 and 500 mm/s; X gives the same picture (1.0×, 1.4-1.75×, 2.0-2.25×, 2.5-2.9×).
+The ranges cover 150, 300 and 500 mm/s at the default ±5% bed; X gives the same picture (1.12-1.25×, 1.50-1.62×, 1.88-2.00×).
 
 - **Fine detail is the harder test.** Short segments repeat at a rate that rises with acceleration and approaches the belt frequency. A kernel that tolerates a belt-frequency error has to remove motion there in proportion to that error, so the detail is smoothed away. The plain corner holds the calibrator's figure; fine detail holds less.
-- **Without a map there is no gain.** The window the calibrator recommends for an unmapped ±12.3% bed is worse than `smooth_mzv` on fine detail at the anchor's own acceleration. The 1.15-1.3× that `--chain` shows for "no map" is a corner figure.
-- **With a map the gain survives, lower at ±5%.** About 1.4-1.5× at ±5% (the calibrator says 1.9-2.0×, `--chain` about 1.7×), 2.1× at ±3% and 2.5-3.0× at ±2%, where `--chain` is the lower of the two.
-- **A bed that varies less needs less.** With `--freq-spread 0.03` (belt frequency within ±3% over the whole bed) the unmapped recommendation holds 1.4-1.5× on fine detail and a ±2% map 1.6-1.75×.
+- **Without a map there is a modest gain**, about 1.25×, close to what the calibrator predicts.
+- **A map adds to it, by less than the calibrator says at ±3%.** About 1.4-1.6× at ±3% (the calibrator says 1.7×) and 1.9-2.0× at ±2%.
+- **The width of the bed spread decides how much rests on the map.** On a ±12.3% bed (`--freq-spread 0.123`) the unmapped recommendation is worse than `smooth_mzv` on fine detail (0.88×) and the map buys more: 1.4-1.5× at ±5%, 2.1× at ±3%, 2.5-3.0× at ±2%. On a ±3% bed the unmapped recommendation holds 1.4-1.5× and a ±2% map 1.6-1.75×.
 
-Take the smaller of the `--chain` and `--paths` figures as the expectation: no gain without a map, about 1.4-1.5× with a map good to ±5%, 1.9-2.1× at ±3%, 2.3-2.5× at ±2%. In absolute terms on Y: the 2WD stand-in goes from 16,000 to about 23,000 (±5%) or 30,000-34,000 (±3%), the AWD preset from 28,000 to about 40,000 or 59,000. `--paths` has an ideal motor and one belt mode; the drive and a non-linear belt can only lower these.
+Take the smaller of the `--chain` and `--paths` figures as the expectation: about 1.25× without a map, 1.4-1.6× with a map good to ±3% and 1.9-2.0× at ±2%. In absolute terms on Y: the 2WD stand-in goes from 16,000 to about 20,000 with no map, 24,000 (±3%) or 30,000 (±2%); the AWD preset from 28,000 to about 35,000, 42,000 or 53,000. `--paths` has an ideal motor and one belt mode; the drive and a non-linear belt can only lower these.
 
-**With a second mode (`--paths --second-mode SHARE`).** Resonance graphs of stiff machines often show a second peak at about 1.4× the main one (a Monolith AWD testbed at 114 and about 158 Hz, another AWD build at 87.8 and 125.5 Hz, an Annex K3 at 92 and 127 Hz), usually put down to the toolhead rocking on its mount. `--second-mode` puts such a mode behind the belt, at `--second-mode-ratio` (default 1.4) times the belt frequency: the given share of the toolhead's motion reaches it through a second oscillator, the rest directly, for the anchor and the candidates alike. Fine detail, Y axis, ±12.3% bed, 300 mm/s:
+**With a second mode (`--paths --second-mode SHARE`).** Resonance graphs of stiff machines often show a second peak at about 1.4× the main one (a Monolith AWD testbed at 114 and about 158 Hz, another AWD build at 87.8 and 125.5 Hz, an Annex K3 at 92 and 127 Hz), usually put down to the toolhead rocking on its mount. `--second-mode` puts such a mode behind the belt, at `--second-mode-ratio` (default 1.4) times the belt frequency: the given share of the toolhead's motion reaches it through a second oscillator, the rest directly, for the anchor and the candidates alike. Fine detail, Y axis, ±5% bed, 300 mm/s:
 
 | Map good to | No second mode | 15% share | 30% share | 50% share |
 |---|---|---|---|---|
-| no map | 0.88× | 0.75-0.88× | 0.75-0.88× | 0.62-0.88× |
-| ±5% | 1.38-1.50× | 1.38× | 1.38× | 1.12× |
-| ±3% | 2.12× | 1.88-2.00× | 1.62-1.75× | 1.12× |
-| ±2% | 2.50-3.00× | 2.38× | 1.50-1.88× | 1.12× |
+| no map | 1.25× | 1.12-1.25× | 1.12× | 0.88-1.00× |
+| ±3% | 1.50× | 1.50× | 1.25-1.38× | 1.00-1.12× |
+| ±2% | 1.88× | 1.88× | 1.25-1.75× | 1.00-1.12× |
 
-- **A weak second mode costs little; a strong one becomes the limit.** At a 15% share the figures barely move. At 30% the better maps stop paying (about 1.5-1.9× whatever the map), and at 50% nothing holds more than 1.1×: the belt-frequency map no longer matters.
-- **The anchor gets better, not worse.** The second mode adds stretch that cancels part of `smooth_mzv`'s rounding (its corner error on the AWD preset falls from 42 to 33 µm at a 30% share), so every candidate is measured against a higher bar.
-- **A zero pair on each mode is not the answer.** The suite also runs `L1(D)·L2(D)` on the degree-10 bell (the `get_flatness_dual_smoother` form, at its best window): it holds 0.6-1.1×, below the single-mode kernel in every row. It cancels both resonances exactly, but it leads the toolhead by the second mode's whole stretch although only a share of the motion goes through it, which leaves about 40 µm of overshoot at the anchor's acceleration even with both frequencies exact.
+- **A weak second mode costs little; a strong one becomes the limit.** At a 15% share the figures barely move. At 30% the gain is about 1.1-1.4× and a better map stops paying on the AWD preset. At 50% nothing holds more than 1.1×: the belt-frequency map no longer matters. (On a ±12.3% bed the same shares give about 1.5-1.9× at 30% and 1.1× at 50%.)
+- **The anchor gets better, not worse.** The second mode adds stretch that cancels part of `smooth_mzv`'s rounding (its path errors on the AWD preset fall from 30-59 µm to 27-50 µm at a 30% share), so every candidate is measured against a higher bar.
+- **A zero pair on each mode is not the answer.** The suite also runs `L1(D)·L2(D)` on the degree-10 bell (the `get_flatness_dual_smoother` form, at its best window): it holds 0.6-0.9×, below the single-mode kernel in every row. It cancels both resonances exactly, but it leads the toolhead by the second mode's whole stretch although only a share of the motion goes through it, which leaves about 40 µm of overshoot at the anchor's acceleration even with both frequencies exact.
 - **So measure the second peak before expecting the figures above**, and treat a stiff, balanced toolhead mount as part of the method: the share is set by the hardware.
 
 **Reading the share off a resonance graph.** `scripts/analyze_awd_resonances.py` prints it for each file, from `klippy/extras/ring_analysis.py` (`second_mode_share`):
@@ -648,7 +647,7 @@ Belt tension and temperature move the belt frequency between prints. `BELT_FREQU
 
 ```ini
 [belt_frequency_check]
-bed_frequency_spread: 0.123   # +/- fraction the frequency varies across the bed (3x3 map)
+bed_frequency_spread: 0.05    # +/- fraction the frequency varies across the bed (3x3 map)
 #on_fail: error               # or warn
 #reference_freq_x / reference_freq_y are written by SAVE=1 + SAVE_CONFIG
 ```
@@ -656,7 +655,7 @@ bed_frequency_spread: 0.123   # +/- fraction the frequency varies across the bed
 1. On the tuned machine, at printing temperature: `BELT_FREQUENCY_CHECK SAVE=1`, then `SAVE_CONFIG`.
 2. In the print-start macro: `BELT_FREQUENCY_CHECK`.
 
-The allowed drift is the smoother's robust band (`±5%` single-zero, `±12.3%` double-zero, `±20%` split-zero; `±5%` for other shapers) minus `bed_frequency_spread`, never less than `min_allowed_drift` (`2%`). With a `±12.3%` bed spread, `smooth_flatness_zvd` has no margin left for drift and `smooth_flatness_ei` has `±7.7%`. A drift beyond the allowed value aborts with an error (or only reports with `ON_FAIL=WARN`); beyond half of it, it warns.
+The allowed drift is the smoother's robust band (`±5%` single-zero, `±12.3%` double-zero, `±20%` split-zero; `±5%` for other shapers) minus `bed_frequency_spread`, never less than `min_allowed_drift` (`2%`). With a `±5%` bed spread, single-zero `smooth_flatness` has only the minimum left for drift, `smooth_flatness_zvd` has `±7.3%` and `smooth_flatness_ei` `±15%`. A drift beyond the allowed value aborts with an error (or only reports with `ON_FAIL=WARN`); beyond half of it, it warns.
 
 The reference is the peak this sweep measured, not the configured smoother frequency: on a closed-loop drive the measured peak is the coupled servo+belt mode, which reads lower than the locked-rotor frequency the smoothers are tuned to. Re-run `SAVE=1` after changing servo gains, belts or tension.
 

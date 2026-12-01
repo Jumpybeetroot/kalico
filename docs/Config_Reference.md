@@ -2511,7 +2511,7 @@ Pre-print belt frequency drift check (requires a
 #   tuned machine. Normally written by SAVE_CONFIG.
 #bed_frequency_spread: 0.0
 #   How much the belt frequency varies across the bed, as a +/- fraction
-#   (0.123 means +/-12.3%). The shaper's robust band has to cover this
+#   (0.05 means +/-5%). The shaper's robust band has to cover this
 #   first; what is left is the allowed drift.
 #allowed_drift_x:
 #allowed_drift_y:

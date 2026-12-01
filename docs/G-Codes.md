@@ -1849,19 +1849,20 @@ take effect immediately. `SHAPERS` limits the candidates to the listed
 shapers and smoothers; it is the way to include the `smooth_flatness`,
 `smooth_flatness_zvd` and `smooth_flatness_ei` smoothers, which are not
 auto-tuned by default. `FREQ_SPREAD` is the `+/-` fraction by which the
-resonance frequency varies across the bed (for example `0.123`); when
+resonance frequency varies across the bed (for example `0.05`); when
 set, every candidate is scored on its worst case over that spread. If
-unset, it is `0.123` for the `smooth_flatness*` smoothers and `0` for
+unset, it is `0.05` for the `smooth_flatness*` smoothers and `0` for
 all others. `USABLE_ACCEL=1` additionally prints a toolhead-side
 acceleration recommendation: corner rounding and ringing as the toolhead
 sees them, anchored to `smooth_mzv` at its stock `max_accel` on an
 unmapped bed, with the best smoothing window for `smooth_flatness`. It
 does not change the stock results. The recommendation scores corners
-and reversals; fine detail (short segments) holds less, and nothing
-without a belt-frequency map (see README_AWD.md). `MAPPED_SPREAD` is the `+/-` belt
+and reversals; fine detail (short segments) holds somewhat less, and a
+second resonance peak can take most of the gain away (see
+README_AWD.md). `MAPPED_SPREAD` is the `+/-` belt
 frequency error a belt-frequency map leaves and `BED_SPREAD` the spread
 of an unmapped bed (defaults: taken from `[belt_frequency_map]` if
-there is one, otherwise no map and `0.123`); `MAX_MOTOR_ACCEL` is the
+there is one, otherwise no map and `0.05`); `MAX_MOTOR_ACCEL` is the
 largest motor acceleration, as a multiple of the commanded one, a
 window may ask for (default 2.0).
 

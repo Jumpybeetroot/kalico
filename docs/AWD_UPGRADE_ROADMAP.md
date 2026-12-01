@@ -40,7 +40,7 @@ Each stage lists **what the software feature does**, **what hardware capabilitie
 > **Goal:** Instead of blurring corners with a heavy low-pass shaper (`mzv` / `ei`), the planner computes how much the belts stretch under acceleration and pre-leads the motors by that exact amount—yielding **~35–40% less corner rounding** for the same ringing suppression.
 
 ### What You Enable
-- Switch from a conventional input shaper to **`smooth_flatness`** ($t_{\text{sm}} = 0.70/f_b$, sharpest corners) or **`smooth_flatness_zvd`** ($t_{\text{sm}} = 1.18/f_b$, degree-10 double-zero $L(D)^2 w_0$ that holds PRV `< 3%` across a `±12.3%` AWD corner-to-center shift without needing LPV), tuned to your measured **locked-rotor** belt frequency $f_b$ and real damping ratio $\zeta$.
+- Switch from a conventional input shaper to **`smooth_flatness`** ($t_{\text{sm}} = 0.70/f_b$, sharpest corners) or **`smooth_flatness_zvd`** ($t_{\text{sm}} = 1.18/f_b$, degree-10 double-zero $L(D)^2 w_0$ that holds PRV `< 3%` across `±12.3%` of belt frequency, well beyond the about `±2–5.5%` a belt-length model gives across a bed), tuned to your measured **locked-rotor** belt frequency $f_b$ and real damping ratio $\zeta$.
 - Smooth the extruder against the exact physical nozzle kernel ($W_0$ for `smooth_flatness`; $L(D) w_{0,10}$ for `smooth_flatness_zvd`) rather than the motor-side belt-stretch pre-lead.
 
 ### Requirements to Use Stage 1
