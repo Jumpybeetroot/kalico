@@ -266,8 +266,9 @@ def test_suite_shows_fine_detail_holding_less_than_a_corner(sim, capsys):
     keep = (sim.PATH_CORNER, "staircase 0.5 mm", "notch 1 mm in a wall")
     features = [(n, p) for n, p in sim.path_features() if n in keep]
     factors = tuple(0.5 + 0.25 * i for i in range(13))
-    rows = sim.run_suite_paths([mach], axes=("y",), spreads=(None, 0.03), features=features,
-                               factors=factors, verbose=True)
+    # On a wide bed (the +/-12.3% assumed before)
+    rows = sim.run_suite_paths([mach], bed_spread=0.123, axes=("y",), spreads=(None, 0.03),
+                               features=features, factors=factors, verbose=True)
     out = capsys.readouterr().out
     assert "FINE DETAIL" in out and "Not hardware-verified" in out
     assert len(rows) == 2
@@ -287,6 +288,18 @@ def test_suite_shows_fine_detail_holding_less_than_a_corner(sim, capsys):
     assert unmapped["detail_gain"] <= 1.25
     # and the calibrator's corner-based figure is above what fine detail holds
     assert mapped["predicted_gain"] > mapped["detail_gain"]
+
+
+def test_default_bed_spread_matches_the_calibrator(sim, sdp):
+    assert sim.SIM_BED_SPREAD == sdp.DEFAULT_INVERSE_MODEL_FREQ_SPREAD == 0.05
+    mach = sim.machine_from_printsim("test", SPEC, _evaluation())
+    features = [(n, p) for n, p in sim.path_features() if n == sim.PATH_CORNER]
+    factors = tuple(0.5 + 0.25 * i for i in range(13))
+    rows = sim.run_suite_paths([mach], axes=("y",), spreads=(None, 0.05, 0.02),
+                               features=features, factors=factors, verbose=False)
+    # A map no better than the bed itself is not a row
+    assert [r["spread"] for r in rows] == [None, 0.02]
+    assert all(r["second"] is None for r in rows)
 
 
 def test_features_are_fixed(sim):
@@ -397,7 +410,8 @@ def test_suite_with_a_strong_second_mode(sim, capsys):
     keep = (sim.PATH_CORNER, "staircase 0.5 mm", "notch 1 mm in a wall")
     features = [(n, p) for n, p in sim.path_features() if n in keep]
     factors = tuple(0.5 + 0.25 * i for i in range(13))
-    kwargs = dict(axes=("y",), spreads=(0.03,), features=features, factors=factors)
+    kwargs = dict(bed_spread=0.123, axes=("y",), spreads=(0.03,), features=features,
+                  factors=factors)
     (plain,) = sim.run_suite_paths([mach], verbose=False, **kwargs)
     (with_mode,) = sim.run_suite_paths([mach], verbose=True, second_share=0.5, **kwargs)
     out = capsys.readouterr().out

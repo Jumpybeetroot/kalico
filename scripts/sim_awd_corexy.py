@@ -42,6 +42,12 @@ import types
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
+# Belt-frequency spread across an unmapped bed, as a +/- fraction: the default
+# of --freq-spread and of the --machines / --chain / --paths suites. Kept equal
+# to shaper_defs.DEFAULT_INVERSE_MODEL_FREQ_SPREAD, where the figures behind it
+# are. The 1D / 2D / --damping benchmarks keep their fixed +/-12.3% corners.
+SIM_BED_SPREAD = 0.05
+
 
 # The AWD target motor (AGENTS.md section 1): Isik's Tech Ouroboros encoder stepper.
 DEFAULT_MOTOR_ID = "components/motors/isik-tech-ouroboros-encstp"
@@ -3142,7 +3148,8 @@ def machine_reference_point(run_case, freq_spread, accel=MACHINE_REF_ACCEL):
     }
 
 
-def run_suite_machines(lib, sd, bq, ts, machines, corner_limit_um=100.0, freq_spread=0.123,
+def run_suite_machines(lib, sd, bq, ts, machines, corner_limit_um=100.0,
+                       freq_spread=SIM_BED_SPREAD,
                        speed=300.0, pos_bw_hz=MACHINE_POS_BW_HZ, detail=False, verbose=True):
     """Compare machines and drive configurations; returns the result rows."""
     grid_max = MACHINE_ACCEL_GRID[-1]
@@ -3320,8 +3327,9 @@ def run_suite_stretch(lib, sd, bq, ts, machines, corner_limit_um=100.0,
               " frequency off by the column's error")
         print("   in both directions. The error column stands for how well K is known where the"
               " toolhead is:")
-        print("   12.3% is one K for the whole bed of an AWD CoreXY, the smaller ones are a K"
-              " mapped by position.")
+        print("   5% is about one K for the whole bed of an AWD CoreXY (belt-length model:"
+              " 2-5.5%), the smaller")
+        print("   ones are a K mapped by position, and 12.3% is the wider spread assumed before.")
         print("  After each figure: c = corner error, r = ring, s = lost steps, e = E-stop"
               " stopped it.")
         print("  Motor accel x: worst-case motor acceleration as a multiple of the toolhead's"
@@ -3550,7 +3558,7 @@ def chain_holds(candidate, anchor):
             and candidate["ring_um"] <= anchor["ring_um"] * factor + slack)
 
 
-def run_suite_chain(lib, sd, bq, ts, machines, bed_spread=0.123,
+def run_suite_chain(lib, sd, bq, ts, machines, bed_spread=SIM_BED_SPREAD,
                     pos_bw_hz=MACHINE_POS_BW_HZ, max_motor_accel=None,
                     spreads=CHAIN_SPREADS, drives=CHAIN_DRIVES, verbose=True):
     """Simulated check of the toolhead-side recommendation; returns the rows."""
@@ -3597,6 +3605,8 @@ def run_suite_chain(lib, sd, bq, ts, machines, bed_spread=0.123,
                           f"{'anchor c/r um':>13} | {'candidate c/r um':>16} | holds in sim")
                     print("  " + "-" * 96)
                 for spread in spreads:
+                    if spread is not None and spread >= bed_spread:
+                        continue        # a map no better than the bed itself is not a map
                     rec = ua.recommend(
                         np, sc.estimate_smoother,
                         lambda f, z, w: sdp.get_flatness_smoother(f, z, window_alpha=w),
@@ -4012,7 +4022,7 @@ def path_two_mode_smoother(sdp, freq1, zeta1, freq2, zeta2, window):
     return sdp.init_smoother(asc[::-1], t_sm, True)
 
 
-def run_suite_paths(machines, bed_spread=0.123, speed=300.0, max_motor_accel=None,
+def run_suite_paths(machines, bed_spread=SIM_BED_SPREAD, speed=300.0, max_motor_accel=None,
                     spreads=CHAIN_SPREADS, axes=("x", "y"), features=None,
                     factors=PATH_FACTORS, verbose=True, second_share=0.0,
                     second_ratio=PATH_SECOND_RATIO, second_zeta=None,
@@ -4233,8 +4243,9 @@ def main():
                         "Default: the Monolith AWD preset as 2WD and as AWD")
     p.add_argument("--corner-limit", type=float, default=100.0,
                    help="Corner-error limit for --machines (um)")
-    p.add_argument("--freq-spread", type=float, default=0.123,
-                   help="Belt frequency spread across the bed for --machines (+/- fraction)")
+    p.add_argument("--freq-spread", type=float, default=SIM_BED_SPREAD,
+                   help="Belt frequency spread across the bed for --machines, --chain and "
+                        f"--paths (+/- fraction, default {SIM_BED_SPREAD})")
     p.add_argument("--pos-bw", type=float, default=MACHINE_POS_BW_HZ,
                    help="FOC position-loop bandwidth for --machines (Hz)")
     p.add_argument("--detail", action="store_true",

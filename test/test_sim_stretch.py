@@ -406,8 +406,9 @@ def test_chain_holds_compares_both_figures():
 def test_chain_suite_runs_and_tracks_the_prediction(sim, env):
     pytest.importorskip("numpy")
     machines = [_machine(sim, "2wd")]
+    # A wide bed (the +/-12.3% assumed before): the map is what buys acceleration there
     rows = sim.run_suite_chain(env["lib"], env["sd"], env["bq"], env["ts"], machines,
-                               spreads=(None, 0.03), verbose=False)
+                               bed_spread=BED["spread"], spreads=(None, 0.03), verbose=False)
     assert len(rows) == len(sim.CHAIN_DRIVES) * 2 * 2
     for r in rows:
         assert r["reference_accel"] > 5000.0

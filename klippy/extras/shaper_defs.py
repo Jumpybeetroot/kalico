@@ -558,11 +558,19 @@ SMOOTHER_ROBUST_BAND = {
     "smooth_flatness_ei": 0.20,
 }
 
-# Default belt-frequency spread assumed when scoring inverse-model smoothers:
-# the +/-12.3% corner-to-center shift of a 300 mm AWD CoreXY. An exact zero is
-# only as good as the frequency it is placed at, so these kernels are scored
-# on their worst case over the spread instead of at the measured peak alone.
-DEFAULT_INVERSE_MODEL_FREQ_SPREAD = 0.123
+# Default belt-frequency spread across the bed assumed when scoring
+# inverse-model smoothers. An exact zero is only as good as the frequency it is
+# placed at, so these kernels are scored on their worst case over the spread
+# instead of at the measured peak alone.
+#
+# 5% is a round figure above what a belt-length model gives for a 300 mm
+# CoreXY (PrintSim's belt branches with the motors and frame in series): about
+# +/-3.5% for AWD on open-loop steppers, +/-4.4% for AWD with the rotor held
+# (FOC), +/-2% for 2WD, and +/-5.5% for AWD if the belt were the only thing
+# that gives. It was +/-12.3% before, from a belt-only estimate with shorter
+# fixed runs. No measured bed map backs either figure: set FREQ_SPREAD /
+# BED_SPREAD from a measurement where there is one.
+DEFAULT_INVERSE_MODEL_FREQ_SPREAD = 0.05
 
 
 def get_nozzle_smoother(

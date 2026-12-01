@@ -162,8 +162,9 @@ def test_calibrator_scores_inverse_kernels_over_the_frequency_spread():
         )
         return {r.name: r for r in results}
 
-    # Default: only the inverse-model kernels are scored over the +/-12.3%
+    # Default: only the inverse-model kernels are scored over the default
     # belt-frequency spread; conventional smoothers are unchanged
+    assert sd.DEFAULT_INVERSE_MODEL_FREQ_SPREAD == 0.05
     res = fit(None)
     assert res["smooth_mzv"].freq_spread == 0.0
     assert res["smooth_mzv"].motor_accel_factor == 1.0
@@ -172,14 +173,18 @@ def test_calibrator_scores_inverse_kernels_over_the_frequency_spread():
             sd.DEFAULT_INVERSE_MODEL_FREQ_SPREAD
         )
         assert res[name].motor_accel_factor > 1.05
-    # The single zero pair cannot cover the spread: the calibrator has to
-    # retreat to a far lower frequency and a far lower max_accel than the
-    # double-zero kernel, which holds near the measured peak
-    assert 90.0 < res["smooth_flatness_zvd"].freq < 125.0
+    # Over a wide spread (the +/-12.3% assumed before) the single zero pair
+    # cannot cover it: the calibrator has to retreat to a far lower frequency
+    # and a far lower max_accel than the double-zero kernel, which holds near
+    # the measured peak
+    wide = fit(0.123)
+    assert 90.0 < wide["smooth_flatness_zvd"].freq < 125.0
     assert (
-        res["smooth_flatness"].max_accel
-        < 0.5 * res["smooth_flatness_zvd"].max_accel
+        wide["smooth_flatness"].max_accel
+        < 0.5 * wide["smooth_flatness_zvd"].max_accel
     )
+    # Over the default spread it has to retreat less
+    assert res["smooth_flatness"].max_accel > wide["smooth_flatness"].max_accel
 
     # With no spread the exact single zero fits right at the peak and looks
     # better than smooth_mzv - which is why the spread sweep is the default
@@ -211,7 +216,10 @@ def test_calibrator_scores_inverse_kernels_over_the_frequency_spread():
     spread = fit(0.123)
     assert spread["smooth_mzv"].freq_spread == pytest.approx(0.123)
     assert spread["smooth_mzv"].max_accel <= res["smooth_mzv"].max_accel
-    assert spread["smooth_flatness_zvd"].max_accel == pytest.approx(
+    # ... and for the inverse-model kernels the default spread, given
+    # explicitly, is the default result
+    same = fit(sd.DEFAULT_INVERSE_MODEL_FREQ_SPREAD)
+    assert same["smooth_flatness_zvd"].max_accel == pytest.approx(
         res["smooth_flatness_zvd"].max_accel
     )
 

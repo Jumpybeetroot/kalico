@@ -34,16 +34,20 @@ Nothing here is measured on a machine. One belt mode per axis is assumed.
 The rule scores corners and reversals. Fine detail is a harder test: short
 segments repeat at a rate that rises with acceleration and approaches the belt
 frequency, where a kernel has to remove motion in proportion to the frequency
-error it tolerates. ``scripts/sim_awd_corexy.py --paths`` runs whole paths and
-finds the figures here high by about a quarter with a map good to +/-5%, about
-right at +/-2 to 3%, and not reachable at all without a map.
+error it tolerates. ``scripts/sim_awd_corexy.py --paths`` runs whole paths: on
+the default +/-5% bed it finds the figures here about right without a map
+(about 1.25x) and at +/-2% (1.9-2.0x), and high by about a tenth at +/-3%
+(1.4-1.6x against 1.7x). On a +/-12.3% bed the unmapped figure is not reached
+at all. A second resonance that carries 30% or more of the nozzle's motion
+(--paths --second-mode) takes most of the gain away whatever the map.
 """
 
 import math
 
-# Belt-frequency error of an unmapped bed: the +/-12.3% corner-to-centre shift
-# of a 300 mm AWD CoreXY (shaper_defs.DEFAULT_INVERSE_MODEL_FREQ_SPREAD)
-DEFAULT_BED_SPREAD = 0.123
+# Belt-frequency error of an unmapped bed: what a belt-length model gives for
+# a 300 mm CoreXY, rounded up (shaper_defs.DEFAULT_INVERSE_MODEL_FREQ_SPREAD,
+# where the figures behind it are)
+DEFAULT_BED_SPREAD = 0.05
 # The reference is granted at least the residual stock shapers are designed for
 RESIDUAL_FLOOR = 0.05
 # Uncertainty of the belt damping ratio (absolute), applied to every kernel
@@ -276,6 +280,7 @@ def format_report(result, axis=None):
     lines.append(
         "  These figures assume one belt mode per axis and are not measured on "
         "the machine. They score corners and reversals: fine detail (short "
-        "segments) holds less, and nothing without a map (README_AWD.md, "
-        "--paths). Confirm with a print before relying on them.")
+        "segments) holds somewhat less, and a second resonance peak can take "
+        "most of the gain away (README_AWD.md, --paths). Confirm with a print "
+        "before relying on them.")
     return lines

@@ -319,8 +319,8 @@ def main():
         dest="freq_spread",
         default=None,
         help="belt frequency spread across the bed as a +/- fraction "
-        + "(e.g. 0.123); remaining vibrations are scored on the worst "
-        + "case over it (default: 0.123 for the smooth_flatness* "
+        + "(e.g. 0.05); remaining vibrations are scored on the worst "
+        + "case over it (default: 0.05 for the smooth_flatness* "
         + "smoothers, 0 for all others)",
     )
     opts.add_option(
@@ -346,7 +346,7 @@ def main():
         dest="bed_spread",
         default=None,
         help="belt frequency spread of an unmapped bed as a +/- fraction "
-        + "(default 0.123)",
+        + "(default 0.05)",
     )
     opts.add_option(
         "--max_motor_accel",

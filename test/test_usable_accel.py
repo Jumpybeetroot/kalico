@@ -149,10 +149,26 @@ def test_usable_accel_is_the_smaller_of_the_two_limits():
     assert quiet["ring_accel"] == pytest.approx(1000.0 * ua.RESIDUAL_FLOOR / 0.10)
 
 
+WIDE_BED = 0.123        # the bed spread assumed before; these tests are about a wide bed
+
+
+def test_default_bed_spread_is_the_simulated_one():
+    assert ua.DEFAULT_BED_SPREAD == sd.DEFAULT_INVERSE_MODEL_FREQ_SPREAD == 0.05
+    default = _recommend()
+    assert default["bed_spread"] == 0.05
+    wide = _recommend(bed_spread=WIDE_BED)
+    # A narrower bed helps the unmapped stretch-compensating kernel ...
+    assert default["best"]["gain"] > wide["best"]["gain"] + 0.1
+    # ... and the anchor too, so a map buys less than on a wide bed
+    assert (_recommend(mapped_spread=0.02)["best"]["gain"]
+            < _recommend(mapped_spread=0.02, bed_spread=WIDE_BED)["best"]["gain"])
+    assert _recommend(mapped_spread=0.02)["best"]["gain"] > default["best"]["gain"]
+
+
 def test_a_frequency_map_is_what_buys_acceleration():
     gains = {}
     for spread in (None, 0.05, 0.03, 0.02, 0.01):
-        best = _recommend(mapped_spread=spread)["best"]
+        best = _recommend(mapped_spread=spread, bed_spread=WIDE_BED)["best"]
         gains[spread] = 0.0 if best is None else best["gain"]
     # Without a map the stretch-compensating kernel is no better than the anchor
     assert gains[None] < 1.25
@@ -160,17 +176,21 @@ def test_a_frequency_map_is_what_buys_acceleration():
     assert 1.5 < gains[0.05] < gains[0.03] <= gains[0.02] <= gains[0.01]
     assert gains[0.02] > 2.5
     # ...and the best window gets shorter
-    windows = [_recommend(mapped_spread=s)["best"]["window"] for s in (0.05, 0.02)]
+    windows = [_recommend(mapped_spread=s, bed_spread=WIDE_BED)["best"]["window"]
+               for s in (0.05, 0.02)]
     assert windows[1] <= windows[0] < 0.9
 
 
 def test_motor_acceleration_limit_bounds_the_window():
-    loose = _recommend(mapped_spread=0.01, max_motor_accel_factor=6.0)["best"]
-    tight = _recommend(mapped_spread=0.01, max_motor_accel_factor=1.2)["best"]
+    loose = _recommend(mapped_spread=0.01, max_motor_accel_factor=6.0,
+                       bed_spread=WIDE_BED)["best"]
+    tight = _recommend(mapped_spread=0.01, max_motor_accel_factor=1.2,
+                       bed_spread=WIDE_BED)["best"]
     assert loose["motor_accel_factor"] > 1.2 and loose["window"] < 0.7
     assert tight["motor_accel_factor"] <= 1.2 and tight["window"] > loose["window"]
     assert tight["accel"] < loose["accel"]
-    rows = _recommend(mapped_spread=0.01, max_motor_accel_factor=1.2)["windows"]
+    rows = _recommend(mapped_spread=0.01, max_motor_accel_factor=1.2,
+                      bed_spread=WIDE_BED)["windows"]
     assert any(not r["within_motor_limit"] for r in rows)
     assert all(r["within_motor_limit"] == (r["motor_accel_factor"] <= 1.2 + 1e-9) for r in rows)
 
@@ -203,7 +223,7 @@ def test_calibrator_recommendation_and_unchanged_stock_results():
     stock = [(r.name, r.freq, r.max_accel, r.vibrs, r.smoothing) for r in fitted]
     lines = []
     result = helper.find_usable_accel(data, fitted, scv=5.0, mapped_spread=0.03,
-                                      logger=lines.append, axis="y")
+                                      bed_spread=WIDE_BED, logger=lines.append, axis="y")
     # Stock results are untouched
     assert [(r.name, r.freq, r.max_accel, r.vibrs, r.smoothing) for r in fitted] == stock
     mzv = next(r for r in fitted if r.name == "smooth_mzv")
@@ -219,7 +239,8 @@ def test_calibrator_recommendation_and_unchanged_stock_results():
     assert "not measured on the machine" in text
     # Without the anchor among the fitted shapers it is fitted on the spot
     only_zv = [r for r in fitted if r.name == "smooth_zv"]
-    again = helper.find_usable_accel(data, only_zv, scv=5.0, mapped_spread=0.03)
+    again = helper.find_usable_accel(data, only_zv, scv=5.0, mapped_spread=0.03,
+                                     bed_spread=WIDE_BED)
     assert again["reference_accel"] == pytest.approx(mzv.max_accel)
     assert again["best"]["accel"] == pytest.approx(result["best"]["accel"])
     # No map: reported as such
