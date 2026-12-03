@@ -33,6 +33,161 @@ BELT_INVERSE_MODES = ("ground_damped", "kelvin_voigt", "off")
 AWD_MOTOR_ENDS = ("rear", "front")
 DEFAULT_RAIL_FRICTION_V0_MM_S = 5.0
 DEFAULT_AWD_SPAN_FIXED_MM = 31.0
+DEFAULT_COGGING_ROTATION_DISTANCE_MM = 40.0
+
+
+def parse_cogging_harmonics(text):
+    """Parse a cogging/BEMF harmonic config string into ``((h, cos_ma, sin_ma), ...)``.
+
+    Format: comma-separated ``harmonic:cos_ma:sin_ma`` entries, e.g.
+    ``"50:120.0:0.0, 4:15.0:-5.0"``. Empty/whitespace strings return ``()``.
+    """
+    if text is None:
+        return ()
+    if not isinstance(text, str):
+        raise ValueError("cogging harmonics must be a string")
+    stripped = text.strip()
+    if not stripped:
+        return ()
+    parsed = []
+    for raw_item in stripped.split(","):
+        item = raw_item.strip()
+        if not item:
+            raise ValueError(
+                "empty harmonic entry in cogging_lut_harmonics %r" % (text,))
+        parts = [p.strip() for p in item.split(":")]
+        if len(parts) != 3:
+            raise ValueError(
+                "cogging harmonic entry %r must have format "
+                "'harmonic:cos_ma:sin_ma'" % (item,))
+        try:
+            harmonic = int(parts[0])
+        except ValueError:
+            raise ValueError(
+                "cogging harmonic order %r must be a positive integer"
+                % (parts[0],))
+        if harmonic < 1:
+            raise ValueError(
+                "cogging harmonic order %d must be >= 1" % (harmonic,))
+        try:
+            cos_ma = float(parts[1])
+            sin_ma = float(parts[2])
+        except ValueError:
+            raise ValueError(
+                "cogging harmonic amplitudes in %r must be numeric" % (item,))
+        if not (math.isfinite(cos_ma) and math.isfinite(sin_ma)):
+            raise ValueError(
+                "cogging harmonic amplitudes in %r must be finite" % (item,))
+        parsed.append((harmonic, cos_ma, sin_ma))
+    return tuple(parsed)
+
+
+class CoggingHarmonicLUT:
+    """Per-motor magnetic cogging & BEMF harmonic feedforward LUT (Phase 4C).
+
+    Pure-Python callable mapping motor position ``pos_mm`` to additive torque
+    feedforward current in ``mA`` for ``PID_TORQUE_FLUX_OFFSET`` (0x65):
+
+        sum_h (cos_ma * cos(2*pi*h*pos_mm/rot_mm)
+               + sin_ma * sin(2*pi*h*pos_mm/rot_mm)) * gain
+    """
+
+    def __init__(self, harmonics=(), rotation_distance_mm=DEFAULT_COGGING_ROTATION_DISTANCE_MM,
+                 gain=1.0):
+        rot = float(rotation_distance_mm)
+        if not math.isfinite(rot) or rot <= 0.0:
+            raise ValueError("rotation_distance_mm must be finite and positive")
+        g = float(gain)
+        if not math.isfinite(g) or g < 0.0:
+            raise ValueError("cogging LUT gain must be finite and non-negative")
+        normalized = []
+        for entry in harmonics:
+            if len(entry) != 3:
+                raise ValueError(
+                    "each cogging harmonic must be (harmonic, cos_ma, sin_ma)")
+            h_raw, c_raw, s_raw = entry
+            if isinstance(h_raw, bool) or int(h_raw) != h_raw or int(h_raw) < 1:
+                raise ValueError(
+                    "cogging harmonic order %r must be a positive integer"
+                    % (h_raw,))
+            h = int(h_raw)
+            cos_ma = float(c_raw)
+            sin_ma = float(s_raw)
+            if not (math.isfinite(cos_ma) and math.isfinite(sin_ma)):
+                raise ValueError("cogging harmonic amplitudes must be finite")
+            normalized.append((h, cos_ma, sin_ma))
+        self.harmonics = tuple(normalized)
+        self.rotation_distance_mm = rot
+        self.gain = g
+        self._two_pi_over_rot = (2.0 * math.pi) / rot
+
+    @classmethod
+    def from_harmonics(cls, harmonics,
+                       rotation_distance_mm=DEFAULT_COGGING_ROTATION_DISTANCE_MM,
+                       gain=1.0):
+        """Construct a ``CoggingHarmonicLUT`` from tuples, dicts, iq_logger output,
+        or a config string.
+
+        Accepted ``harmonics`` forms:
+        * Config string: ``"50:120.0:0.0, 4:15.0:-5.0"``
+        * Iterable of ``(harmonic, cos_ma, sin_ma)`` tuples
+        * Iterable of ``{"harmonic": h, "cos_ma": c, "sin_ma": s}`` dicts
+        * Iterable or mapping of ``tmc4671_iq_logger.analyze_cogging_harmonics``
+          entries ``{"harmonic": h, "amplitude_ma": a, "phase_rad": phi}`` (or a
+          per-motor dict containing ``"harmonics": {...}``)
+        """
+        if harmonics is None:
+            return cls((), rotation_distance_mm=rotation_distance_mm, gain=gain)
+        if isinstance(harmonics, str):
+            parsed = parse_cogging_harmonics(harmonics)
+            return cls(parsed, rotation_distance_mm=rotation_distance_mm, gain=gain)
+        if isinstance(harmonics, dict):
+            if "harmonics" in harmonics and isinstance(harmonics["harmonics"], dict):
+                items = harmonics["harmonics"].values()
+            elif "harmonic" in harmonics:
+                items = (harmonics,)
+            else:
+                items = harmonics.values()
+        else:
+            items = harmonics
+        normalized = []
+        for entry in items:
+            if isinstance(entry, dict):
+                if "harmonic" not in entry:
+                    raise ValueError("cogging harmonic dict missing 'harmonic' key")
+                h = entry["harmonic"]
+                if "cos_ma" in entry or "sin_ma" in entry:
+                    cos_ma = float(entry.get("cos_ma", 0.0))
+                    sin_ma = float(entry.get("sin_ma", 0.0))
+                elif "amplitude_ma" in entry:
+                    amp = float(entry["amplitude_ma"])
+                    phase = float(entry.get("phase_rad", 0.0))
+                    cos_ma = amp * math.cos(phase)
+                    sin_ma = amp * math.sin(phase)
+                else:
+                    raise ValueError(
+                        "cogging harmonic dict must provide 'cos_ma'/'sin_ma' "
+                        "or 'amplitude_ma'")
+                normalized.append((h, cos_ma, sin_ma))
+            else:
+                normalized.append(entry)
+        return cls(normalized, rotation_distance_mm=rotation_distance_mm, gain=gain)
+
+    @property
+    def active(self):
+        return self.gain > 0.0 and any(
+            c != 0.0 or s != 0.0 for _, c, s in self.harmonics)
+
+    def __call__(self, pos_mm):
+        """Return additive cogging feedforward current in ``mA`` at ``pos_mm``."""
+        if self.gain == 0.0 or not self.harmonics:
+            return 0.0
+        theta = self._two_pi_over_rot * float(pos_mm)
+        total = 0.0
+        for h, cos_ma, sin_ma in self.harmonics:
+            ang = h * theta
+            total += cos_ma * math.cos(ang) + sin_ma * math.sin(ang)
+        return total * self.gain
 
 
 def calc_friction_gain(motors_per_belt, rotation_distance_mm,
@@ -315,7 +470,8 @@ class FFTableGenerator:
                  belt_freq=None, belt_inverse_mode="ground_damped",
                  span_weight=None, rail_friction_ff_n=0.0,
                  rail_friction_ma_per_n=0.0,
-                 rail_friction_v0_mm_s=DEFAULT_RAIL_FRICTION_V0_MM_S):
+                 rail_friction_v0_mm_s=DEFAULT_RAIL_FRICTION_V0_MM_S,
+                 cogging_lut=None):
         if kinematics not in SUPPORTED_KINEMATICS:
             raise ValueError("feedforward table supports %s kinematics only"
                              % (" and ".join(SUPPORTED_KINEMATICS),))
@@ -358,6 +514,8 @@ class FFTableGenerator:
         self.rail_friction_ff_n = float(rail_friction_ff_n)
         self.rail_friction_ma_per_n = float(rail_friction_ma_per_n)
         self.rail_friction_v0_mm_s = float(rail_friction_v0_mm_s)
+        # Phase 4C: per-motor cogging & BEMF harmonic LUT (callable(pos_mm) -> mA)
+        self.cogging_lut = cogging_lut
         # Largest change of a planned position between two samples that is still motion
         self.max_step = max_speed * self.h
         self.jumps = 0
@@ -429,6 +587,12 @@ class FFTableGenerator:
         lgx, lgy = self.load_gains
         fric_active = (self.rail_friction_ff_n > 0.0
                        and self.rail_friction_ma_per_n > 0.0)
+        cogging_active = (
+            self.cogging_lut is not None
+            and getattr(self.cogging_lut, "gain", 1.0) != 0.0
+            and (not hasattr(self.cogging_lut, "harmonics")
+                 or bool(self.cogging_lut.harmonics))
+        )
         for i in range(count):
             j = self.next_index + i              # index of the new sample
             p0 = own[i]
@@ -505,6 +669,8 @@ class FFTableGenerator:
                     self.rotor_gain * acc
                     + span_scale * (sx * lgx * load_ax + sy * lgy * load_ay)
                 ) + span_scale * fric_ma
+                if cogging_active:
+                    torque_ma += self.cogging_lut(p1)
                 torque = torque_ma / self.ma_per_lsb
                 torque = max(-clamp, min(clamp, torque))
                 entry = (k * h + self.time_offset,

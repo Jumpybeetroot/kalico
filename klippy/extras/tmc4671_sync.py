@@ -575,6 +575,35 @@ class TMC4671Sync:
                 f"[tmc4671_sync {self.name}]: rail_friction_ff_n must not be negative")
         self.rail_friction_v0_mm_s = config.getfloat(
             "rail_friction_v0_mm_s", 5.0, above=0.0, maxval=500.0)
+        # Phase 4C: per-motor cogging & BEMF harmonic LUT (default off)
+        self.cogging_lut_enable = config.getboolean("cogging_lut_enable", False)
+        self.cogging_lut_gain = config.getfloat(
+            "cogging_lut_gain", 1.0, minval=0.0, maxval=5.0)
+        if self.cogging_lut_gain < 0.0:
+            raise config.error(
+                f"[tmc4671_sync {self.name}]: cogging_lut_gain must not be negative")
+        self.cogging_lut_harmonics_raw = config.get("cogging_lut_harmonics", "")
+        self.cogging_lut_follower_harmonics_raw = config.get(
+            "cogging_lut_follower_harmonics", None)
+        _fft_mod = load_ff_table_module()
+        try:
+            self.cogging_lut_harmonics = _fft_mod.parse_cogging_harmonics(
+                self.cogging_lut_harmonics_raw)
+        except ValueError as e:
+            raise config.error(
+                f"[tmc4671_sync {self.name}]: invalid cogging_lut_harmonics: {e}")
+        if self.cogging_lut_follower_harmonics_raw is not None:
+            try:
+                self.cogging_lut_follower_harmonics = (
+                    _fft_mod.parse_cogging_harmonics(
+                        self.cogging_lut_follower_harmonics_raw)
+                )
+            except ValueError as e:
+                raise config.error(
+                    f"[tmc4671_sync {self.name}]: invalid "
+                    f"cogging_lut_follower_harmonics: {e}")
+        else:
+            self.cogging_lut_follower_harmonics = None
         self.ff_table_torque_constant_nm_per_a = config.getfloat(
             "ff_table_torque_constant_nm_per_a", 0.1556, above=0.0, maxval=10.0)
         self.ff_table_motors_per_belt = config.getint(
@@ -844,13 +873,33 @@ class TMC4671Sync:
                 f"servo following error it removes returns. Lower max_accel, "
                 f"or raise FF_MAX_MA if the burst headroom allows.")
 
+    def _cogging_lut_active(self):
+        """True when Phase 4C cogging LUT is enabled with nonzero gain and harmonics."""
+        return (
+            self.cogging_lut_enable
+            and self.cogging_lut_gain > 0.0
+            and (
+                bool(self.cogging_lut_harmonics)
+                or bool(self.cogging_lut_follower_harmonics)
+            )
+        )
+
+    def _has_follower_cogging_override(self):
+        """True when follower has distinct cogging harmonics from leader."""
+        return (
+            self._cogging_lut_active()
+            and self.cogging_lut_follower_harmonics is not None
+            and self.cogging_lut_follower_harmonics != self.cogging_lut_harmonics
+        )
+
     def _ff_table_torque_requested(self):
         """True when the host table is the source and has a torque gain set."""
         return (self.ff_source == "host_table"
                 and (self.ff_table_rotor_ma_per_m_s2 > 0.0
                      or self.ff_table_load_x_ma_per_m_s2 > 0.0
                      or self.ff_table_load_y_ma_per_m_s2 > 0.0
-                     or self.rail_friction_ff_n > 0.0))
+                     or self.rail_friction_ff_n > 0.0
+                     or self._cogging_lut_active()))
 
     def _ff_torque_requested(self):
         """True when torque feedforward is asked for: ACCEL_FF (or a host-table
@@ -1078,9 +1127,9 @@ class TMC4671Sync:
                     f"in sync_mode: feedforward expects one motor per belt, but "
                     f"'{self.leader_name}' and '{self.follower_name}' are on the "
                     f"same one")
-        elif self.awd_span_weighting:
+        elif self.awd_span_weighting or self._has_follower_cogging_override():
             # In position_equalizer mode both motors share the same belt,
-            # with opposite front/rear span weights.
+            # with opposite front/rear span weights or per-motor cogging LUTs.
             motors.append({
                 "motor": 1,
                 "own": leader_motor["own"],
@@ -1206,6 +1255,22 @@ class TMC4671Sync:
                 if self.awd_span_weighting
                 else None
             )
+            if self._cogging_lut_active():
+                if index == 1 and self.cogging_lut_follower_harmonics is not None:
+                    motor_harmonics = self.cogging_lut_follower_harmonics
+                else:
+                    motor_harmonics = self.cogging_lut_harmonics
+                cogging_lut = (
+                    mod.CoggingHarmonicLUT(
+                        motor_harmonics,
+                        rotation_distance_mm=self.equalizer_rotation_distance,
+                        gain=self.cogging_lut_gain,
+                    )
+                    if motor_harmonics
+                    else None
+                )
+            else:
+                cogging_lut = None
             gen = mod.FFTableGenerator(
                 tick, vel_per_mm_s, self.ff_velocity_gain,
                 self.ff_table_rotor_ma_per_m_s2,
@@ -1220,7 +1285,8 @@ class TMC4671Sync:
                 span_weight=span_weight,
                 rail_friction_ff_n=self.rail_friction_ff_n,
                 rail_friction_ma_per_n=rail_friction_ma_per_n,
-                rail_friction_v0_mm_s=self.rail_friction_v0_mm_s)
+                rail_friction_v0_mm_s=self.rail_friction_v0_mm_s,
+                cogging_lut=cogging_lut)
             sender = mod.FFTableSender(
                 lambda clock, vel, torque, minclock, _m=index: self.queue_ff_entry(
                     clock, vel, torque, minclock=minclock, motor=_m),
