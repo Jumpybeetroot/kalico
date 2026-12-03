@@ -450,6 +450,46 @@ def test_calibrate_map_measures_every_grid_point():
     assert "x_points and y_points" in str(err.value)
 
 
+def test_calibrate_map_physics_fit_probes_five_points_and_emits_dense_grid():
+    bfm = importlib.import_module("extras.belt_frequency_map")
+
+    def true_freq(axis, x, y):
+        if axis == "x":
+            return 121.0
+        inv_k = bfm.corexy_belt_geom_compliance(
+            x, y, (30.0, 270.0), (30.0, 270.0))
+        eta = (y - 150.0) / 120.0
+        c = (1.0 / 100.0 ** 2) * (0.65 + 0.35 * inv_k + 0.03 * eta)
+        return 1.0 / (c ** 0.5)
+
+    machine, tool = make(true_freq, shaper=("smooth_flatness", 100.0, 0.05))
+    tool.x_points, tool.y_points = [30.0, 150.0, 270.0], [30.0, 150.0, 270.0]
+    gcmd = FakeGcmd({
+        "AXIS": "y", "ACCEL": "20000", "MAP": "1",
+        "PHYSICS_FIT": "1", "GRID_POINTS": "5",
+    })
+    results = tool.cmd_BELT_STRETCH_CALIBRATE(gcmd)
+    # Only 5 points probed (4 corners + center), not 9
+    assert len(results) == 5
+    probed = [r["point"] for r in results]
+    assert probed == [(30.0, 30.0), (270.0, 30.0), (30.0, 270.0),
+                      (270.0, 270.0), (150.0, 150.0)]
+    section = next(m for m in gcmd.msgs if m.startswith("[belt_frequency_map]"))
+    assert "x_points: 30.0, 90.0, 150.0, 210.0, 270.0" in section
+    assert "y_points: 30.0, 90.0, 150.0, 210.0, 270.0" in section
+    body = section.split("freq_y:")[1]
+    printed = [float(v) for v in body.replace("\n", " ").split(",")]
+    assert len(printed) == 25
+    # Verify the emitted 5x5 grid accurately predicts an unprobed mid-edge point
+    xs5 = [30.0, 90.0, 150.0, 210.0, 270.0]
+    grid = bfm.BeltFrequencyGrid(xs5, xs5, [121.0] * 25, printed)
+    assert grid.get_freq("y", 90.0, 30.0) == pytest.approx(
+        true_freq("y", 90.0, 30.0), rel=0.015)
+    assert grid.get_freq("y", 150.0, 210.0) == pytest.approx(
+        true_freq("y", 150.0, 210.0), rel=0.015)
+    assert any("5-point physics fit (5 probes -> 5x5 grid" in m for m in gcmd.msgs)
+
+
 # ----------------------------------------------------------------------
 # scripts/analyze_belt_modes.py
 # ----------------------------------------------------------------------

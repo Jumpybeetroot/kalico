@@ -534,6 +534,98 @@ def get_flatness_ei_smoother(
     )
 
 
+# Phase 2B Convex High-Damping (zeta_eff = 0.18) + Asymmetric (-6% / +3%)
+# C^2 polynomial smoothers synthesized offline by klippy/extras/convex_smoother.py.
+# Pure-Python at runtime (no scipy dependency); 1-line enable/revert via
+# `shaper_type_<axis>: smooth_convex | smooth_convex_kv | smooth_convex_kv_signed`
+# <-> `smooth_mzv`.
+CONVEX_HOST_ONLY_WINDOW_ALPHA = 0.90
+CONVEX_KV_NN_WINDOW_ALPHA = 0.55
+CONVEX_KV_SIGNED_WINDOW_ALPHA = 0.65
+
+
+def get_convex_smoother(
+    shaper_freq, damping_ratio_unused=None, normalize_coeffs=True
+):
+    """Host-only C^2 convex smoother for high-damping FOC (zeta=0.18, -6%/+3%).
+
+    Non-negative (L1 = 1.0) degree-10 kernel over ``t_sm = 0.90 / shaper_freq``
+    with < 4.0% residual vibration across [-6%, +3%] at zeta = 0.18 and ~21%
+    lower 2nd moment mu_2 than ``smooth_mzv`` (no KV stretch inverse required).
+    """
+    coeffs = [
+        -58745.701501149204,
+        2493.6661647885003,
+        43369.72334038464,
+        -1681.4721706412452,
+        -10507.239400018861,
+        325.97931618524626,
+        795.7991569244692,
+        -3.5677613966709236,
+        8.97708271158223,
+        -2.949647702345783,
+        0.14976496345833698,
+    ]
+    return init_smoother(
+        coeffs, CONVEX_HOST_ONLY_WINDOW_ALPHA / shaper_freq, normalize_coeffs
+    )
+
+
+def get_convex_kv_smoother(
+    shaper_freq, damping_ratio_unused=None, normalize_coeffs=True
+):
+    """KV-paired non-negative C^2 convex smoother (0.55 T, zeta=0.18, -6%/+3%).
+
+    Designed to pair with a causal 1-pole Kelvin-Voigt belt-stretch inverse.
+    Non-negative (L1 = 1.0) degree-10 kernel with ~1.7-2.0x lower 2nd moment
+    mu_2 than the baseline sextic bell at 0.60-0.65 T.
+    """
+    coeffs = [
+        -22633.869408054357,
+        -8210.257912360166,
+        20403.88131550414,
+        6914.572084545328,
+        -7007.578316683622,
+        -2107.082346273934,
+        1140.770339207157,
+        270.20002680722837,
+        -89.63905556834646,
+        -11.826228910550062,
+        3.0057555949359367,
+    ]
+    return init_smoother(
+        coeffs, CONVEX_KV_NN_WINDOW_ALPHA / shaper_freq, normalize_coeffs
+    )
+
+
+def get_convex_kv_signed_smoother(
+    shaper_freq, damping_ratio_unused=None, normalize_coeffs=True
+):
+    """KV-paired signed C^2 convex smoother (0.65 T, L1 <= 1.30, zeta=0.18).
+
+    Designed to pair with a causal 1-pole Kelvin-Voigt belt-stretch inverse.
+    Bounded-L1 (L1 ~= 1.30) degree-10 kernel shrinking 2nd moment mu_2 by
+    ~2.2-2.6x vs baseline sextic bell while holding asymmetric [-6%, +3%]
+    mismatch vibration <= 7.2% without corner overshoot.
+    """
+    coeffs = [
+        63714.27151931776,
+        -23439.235432042682,
+        -53012.88980984306,
+        19232.477838670522,
+        15751.344184694733,
+        -5634.645091986883,
+        -1889.0293847233036,
+        676.1851657453869,
+        60.02390523490523,
+        -25.828926009976676,
+        1.804239889740632,
+    ]
+    return init_smoother(
+        coeffs, CONVEX_KV_SIGNED_WINDOW_ALPHA / shaper_freq, normalize_coeffs
+    )
+
+
 # Inverse-model ("differential flatness") smoothers pre-lead the motor by the
 # predicted belt stretch, so the kernel sent to the motor is not the kernel the
 # toolhead follows. If the belt model holds, the toolhead follows the kernels
@@ -655,5 +747,10 @@ INPUT_SMOOTHERS = [
     ),
     InputSmootherCfg(
         "smooth_flatness_ei", get_flatness_ei_smoother, min_freq=21.5
+    ),
+    InputSmootherCfg("smooth_convex", get_convex_smoother, min_freq=20.0),
+    InputSmootherCfg("smooth_convex_kv", get_convex_kv_smoother, min_freq=20.0),
+    InputSmootherCfg(
+        "smooth_convex_kv_signed", get_convex_kv_signed_smoother, min_freq=20.0
     ),
 ]

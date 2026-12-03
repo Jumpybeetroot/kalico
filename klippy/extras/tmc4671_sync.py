@@ -199,6 +199,9 @@ FF_TABLE_DEFAULT_MIN_DELTA_COUNTS = 16  # about 10 mm/s at 1 kHz and 40 mm per t
 # How the sign of a table value maps to the drive's count direction
 FF_TABLE_POLARITIES = {"auto": 0, "same": 1, "opposite": 2}
 FF_SOURCES = ("internal", "host_table")
+BELT_INVERSE_MODES = ("ground_damped", "kelvin_voigt", "off")
+AWD_MOTOR_ENDS = ("rear", "front")
+AWD_FOLLOWER_ENDS = ("auto", "rear", "front")
 FF_TABLE_QUEUE_MSG = "tmc4671_sync_queue_ff oid=%c motor=%c clock=%u vel=%i torque=%hi"
 
 
@@ -540,6 +543,42 @@ class TMC4671Sync:
             "ff_table_entry_ticks", 1, minval=1, maxval=8)
         self.ff_table_time_offset = config.getfloat(
             "ff_table_time_offset", 0.0, minval=-0.005, maxval=0.005)
+        # Phase 3A: 1-pole causal Kelvin-Voigt stretch filter (1-line revertible)
+        self.belt_inverse_mode = config.getchoice(
+            "belt_inverse_mode", {k: k for k in BELT_INVERSE_MODES},
+            "ground_damped")
+        # Phase 4A: span-weighted AWD torque FF w_i(x, y) (default off)
+        self.awd_span_weighting = config.getboolean("awd_span_weighting", False)
+        self.awd_span_x_min = config.getfloat("awd_span_x_min", None)
+        self.awd_span_x_max = config.getfloat("awd_span_x_max", None)
+        self.awd_span_y_min = config.getfloat("awd_span_y_min", None)
+        self.awd_span_y_max = config.getfloat("awd_span_y_max", None)
+        self.awd_span_fixed_mm = config.getfloat(
+            "awd_span_fixed_mm", 31.0, minval=1.0, maxval=2000.0)
+        self.awd_leader_end = config.getchoice(
+            "awd_leader_end", {k: k for k in AWD_MOTOR_ENDS}, "rear")
+        self.awd_follower_end = config.getchoice(
+            "awd_follower_end", {k: k for k in AWD_FOLLOWER_ENDS}, "auto")
+        if (self.awd_span_x_min is not None and self.awd_span_x_max is not None
+                and self.awd_span_x_max < self.awd_span_x_min):
+            raise config.error(
+                f"[tmc4671_sync {self.name}]: awd_span_x_max must be >= awd_span_x_min")
+        if (self.awd_span_y_min is not None and self.awd_span_y_max is not None
+                and self.awd_span_y_max < self.awd_span_y_min):
+            raise config.error(
+                f"[tmc4671_sync {self.name}]: awd_span_y_max must be >= awd_span_y_min")
+        # Phase 4B: smooth Coulomb rail friction FF F_fric * tanh(v / v0) (default 0.0 = off)
+        self.rail_friction_ff_n = config.getfloat(
+            "rail_friction_ff_n", 0.0, minval=0.0, maxval=50.0)
+        if self.rail_friction_ff_n < 0.0:
+            raise config.error(
+                f"[tmc4671_sync {self.name}]: rail_friction_ff_n must not be negative")
+        self.rail_friction_v0_mm_s = config.getfloat(
+            "rail_friction_v0_mm_s", 5.0, above=0.0, maxval=500.0)
+        self.ff_table_torque_constant_nm_per_a = config.getfloat(
+            "ff_table_torque_constant_nm_per_a", 0.1556, above=0.0, maxval=10.0)
+        self.ff_table_motors_per_belt = config.getint(
+            "ff_table_motors_per_belt", None, minval=1, maxval=4)
         if self.sync_mode == SYNC_MODE_FEEDFORWARD:
             if self.ff_source != "host_table":
                 raise config.error(
@@ -810,7 +849,8 @@ class TMC4671Sync:
         return (self.ff_source == "host_table"
                 and (self.ff_table_rotor_ma_per_m_s2 > 0.0
                      or self.ff_table_load_x_ma_per_m_s2 > 0.0
-                     or self.ff_table_load_y_ma_per_m_s2 > 0.0))
+                     or self.ff_table_load_y_ma_per_m_s2 > 0.0
+                     or self.rail_friction_ff_n > 0.0))
 
     def _ff_torque_requested(self):
         """True when torque feedforward is asked for: ACCEL_FF (or a host-table
@@ -937,7 +977,7 @@ class TMC4671Sync:
         """DUMP_SYNC lines for the host feedforward table; empty while it is off."""
         if not self.ff_table_enabled:
             return ""
-        if self.sync_mode == SYNC_MODE_FEEDFORWARD:
+        if self.sync_mode == SYNC_MODE_FEEDFORWARD or len(self._ff_table_streams) > 1:
             motors = ((0, " '%s'" % (self.leader_name,)),
                       (1, " '%s'" % (self.follower_name,)))
         else:
@@ -1013,16 +1053,63 @@ class TMC4671Sync:
             return {"motor": index, "own": own, "load_signs": signs,
                     "axis": own_axis}
 
-        # A pair shares one belt and one table; independent motors get one each
-        motors = [motor_setup(0, "Leader", self.leader_name)]
+        # Resolve front/rear motor end assignment for AWD span weighting
+        leader_end = self.awd_leader_end
+        if self.awd_follower_end == "auto":
+            if self.sync_mode == SYNC_MODE_POSITION_EQUALIZER:
+                follower_end = "front" if leader_end == "rear" else "rear"
+            else:
+                follower_end = leader_end
+        else:
+            follower_end = self.awd_follower_end
+
+        # A pair shares one belt and one table unless AWD span weighting gives
+        # each end of the belt its own load-torque split; independent motors
+        # (feedforward mode) always get one table each.
+        leader_motor = motor_setup(0, "Leader", self.leader_name)
+        leader_motor["motor_end"] = leader_end
+        motors = [leader_motor]
         if self.sync_mode == SYNC_MODE_FEEDFORWARD:
-            motors.append(motor_setup(1, "Follower", self.follower_name))
+            follower_motor = motor_setup(1, "Follower", self.follower_name)
+            follower_motor["motor_end"] = follower_end
+            motors.append(follower_motor)
             if motors[0]["axis"] == motors[1]["axis"]:
                 raise fail(
                     f"in sync_mode: feedforward expects one motor per belt, but "
                     f"'{self.leader_name}' and '{self.follower_name}' are on the "
                     f"same one")
+        elif self.awd_span_weighting:
+            # In position_equalizer mode both motors share the same belt,
+            # with opposite front/rear span weights.
+            motors.append({
+                "motor": 1,
+                "own": leader_motor["own"],
+                "load_signs": leader_motor["load_signs"],
+                "axis": leader_motor["axis"],
+                "motor_end": follower_end,
+            })
         own, load_signs = motors[0]["own"], motors[0]["load_signs"]
+        # Infer bed travel bounds for AWD span weighting from kinematics rails
+        # when not explicitly configured (safe 0..300 mm fallback).
+        x_min, x_max = 0.0, 300.0
+        y_min, y_max = 0.0, 300.0
+        rails = getattr(kin, "rails", None)
+        if rails is not None and len(rails) >= 2:
+            try:
+                x_min, x_max = rails[0].get_range()
+                y_min, y_max = rails[1].get_range()
+            except Exception:
+                pass
+        if self.awd_span_x_min is not None:
+            x_min = self.awd_span_x_min
+        if self.awd_span_x_max is not None:
+            x_max = self.awd_span_x_max
+        if self.awd_span_y_min is not None:
+            y_min = self.awd_span_y_min
+        if self.awd_span_y_max is not None:
+            y_max = self.awd_span_y_max
+        if x_max < x_min or y_max < y_min:
+            raise fail("awd_span bounds must have max >= min")
         # With a [belt_frequency_map] the load models follow the local frequency;
         # the configured value (or the middle of the map) is only where they start
         belt_map = self._lookup_optional('belt_frequency_map')
@@ -1040,6 +1127,7 @@ class TMC4671Sync:
             "belt": ((start["x"], self.ff_table_damping_ratio_x),
                      (start["y"], self.ff_table_damping_ratio_y)),
             "belt_freq": belt_map.get_freq if belt_map is not None else None,
+            "span_bounds": (x_min, x_max, y_min, y_max),
         }
 
     def _make_ff_table_samplers(self, setup, own):
@@ -1085,11 +1173,39 @@ class TMC4671Sync:
         max_gap_ticks = clamp_ff_table_max_gap_ticks(
             max(FF_TABLE_DEFAULT_MAX_GAP_TICKS, 4 * self.ff_table_entry_ticks))
         start_time = setup["toolhead"].get_last_move_time()
+        x_min, x_max, y_min, y_max = setup["span_bounds"]
+        if self.ff_table_motors_per_belt is not None:
+            motors_per_belt = self.ff_table_motors_per_belt
+        elif self.sync_mode == SYNC_MODE_POSITION_EQUALIZER or self.awd_span_weighting:
+            motors_per_belt = 2
+        else:
+            motors_per_belt = 1
+        rail_friction_ma_per_n = (
+            mod.calc_friction_gain(
+                motors_per_belt,
+                self.equalizer_rotation_distance,
+                self.ff_table_torque_constant_nm_per_a,
+                kinematics=setup["kinematics"],
+            )
+            if self.rail_friction_ff_n > 0.0
+            else 0.0
+        )
         streams = []
         for motor in setup["motors"]:
             index = motor["motor"]
             # Each motor's table has its own load models: their state is per stream
             loads = tuple(mod.PlannedLoad(freq, zeta) for freq, zeta in setup["belt"])
+            span_weight = (
+                mod.AWDSpanWeighting(
+                    x_min, x_max, y_min, y_max,
+                    belt_axis=motor["axis"],
+                    motor_end=motor["motor_end"],
+                    fixed_span_mm=self.awd_span_fixed_mm,
+                    kinematics=setup["kinematics"],
+                )
+                if self.awd_span_weighting
+                else None
+            )
             gen = mod.FFTableGenerator(
                 tick, vel_per_mm_s, self.ff_velocity_gain,
                 self.ff_table_rotor_ma_per_m_s2,
@@ -1099,7 +1215,12 @@ class TMC4671Sync:
                 entry_ticks=self.ff_table_entry_ticks,
                 time_offset=self.ff_table_time_offset,
                 max_speed=self._ff_table_max_speed(setup["toolhead"], mod),
-                belt_freq=setup["belt_freq"])
+                belt_freq=setup["belt_freq"],
+                belt_inverse_mode=self.belt_inverse_mode,
+                span_weight=span_weight,
+                rail_friction_ff_n=self.rail_friction_ff_n,
+                rail_friction_ma_per_n=rail_friction_ma_per_n,
+                rail_friction_v0_mm_s=self.rail_friction_v0_mm_s)
             sender = mod.FFTableSender(
                 lambda clock, vel, torque, minclock, _m=index: self.queue_ff_entry(
                     clock, vel, torque, minclock=minclock, motor=_m),

@@ -169,6 +169,160 @@ def test_config_object_reports_and_serves_the_map():
 
 
 # ----------------------------------------------------------------------
+# 5-point physics-shaped belt map fitter
+# ----------------------------------------------------------------------
+
+
+def _synthetic_corexy_freq(x, y, base_hz=111.0, span_weight=0.35,
+                           y_grad=0.04, beam_bend=0.02, margin_mm=45.0):
+    """Realistic CoreXY span-stiffness + frame + Y-gradient + X-beam field."""
+    # Active belt span lengths on a 300x300 CoreXY bed (independent of model margin_frac)
+    x0, x1, y0, y1 = 30.0, 270.0, 30.0, 270.0
+    xc, yc = 150.0, 150.0
+    l_a1 = (y - y0) + (x - x0) + margin_mm
+    l_a2 = (y1 - y) + (x1 - x) + margin_mm
+    l_b1 = (y - y0) + (x1 - x) + margin_mm
+    l_b2 = (y1 - y) + (x - x0) + margin_mm
+    k_geom = 0.5 * (1.0 / l_a1 + 1.0 / l_a2 + 1.0 / l_b1 + 1.0 / l_b2)
+    k_mid = 2.0 / ((y1 - y0) + margin_mm)
+    inv_k_norm = k_mid / k_geom
+    xi = (x - xc) / (0.5 * (x1 - x0))
+    eta = (y - yc) / (0.5 * (y1 - y0))
+    c_mid = 1.0 / (base_hz * base_hz)
+    c = c_mid * (
+        (1.0 - span_weight)
+        + span_weight * inv_k_norm
+        + y_grad * eta
+        + beam_bend * (1.0 - xi * xi)
+    )
+    return 1.0 / (c ** 0.5)
+
+
+def test_five_point_physics_fit_beats_3x3_bilinear_on_corexy_bed_field():
+    xs3 = [30.0, 150.0, 270.0]
+    ys3 = [30.0, 150.0, 270.0]
+
+    # 3x3 bilinear map (9 measurements)
+    fx_3x3 = [_synthetic_corexy_freq(x, y, base_hz=172.0, beam_bend=0.0)
+              for y in ys3 for x in xs3]
+    fy_3x3 = [_synthetic_corexy_freq(x, y, base_hz=111.0, beam_bend=0.015)
+              for y in ys3 for x in xs3]
+    grid_3x3 = bfm.BeltFrequencyGrid(xs3, ys3, fx_3x3, fy_3x3)
+
+    # 5-point physics fit (4 corners + center = 5 measurements -> 5x5 grid)
+    pts5 = bfm.five_point_positions(xs3, ys3)
+    assert len(pts5) == 5
+    fx_5 = [_synthetic_corexy_freq(x, y, base_hz=172.0, beam_bend=0.0)
+            for x, y in pts5]
+    fy_5 = [_synthetic_corexy_freq(x, y, base_hz=111.0, beam_bend=0.015)
+            for x, y in pts5]
+    grid_phys, models = bfm.fit_physics_grid(pts5, fx_5, fy_5, grid_size=5)
+    assert not models["x"].degraded and not models["y"].degraded
+    assert len(grid_phys.xs) == 5 and len(grid_phys.ys) == 5
+
+    # Evaluate both maps on a dense 11x11 ground-truth grid
+    test_xs = bfm.linspace(30.0, 270.0, 11)
+    test_ys = bfm.linspace(30.0, 270.0, 11)
+    for axis, base_hz, bend in (("x", 172.0, 0.0), ("y", 111.0, 0.015)):
+        err_phys = []
+        err_3x3 = []
+        for y in test_ys:
+            for x in test_xs:
+                truth = _synthetic_corexy_freq(
+                    x, y, base_hz=base_hz, beam_bend=bend)
+                err_phys.append(abs(grid_phys.get_freq(axis, x, y) - truth) / truth)
+                err_3x3.append(abs(grid_3x3.get_freq(axis, x, y) - truth) / truth)
+        rms_phys = (sum(e * e for e in err_phys) / len(err_phys)) ** 0.5
+        rms_3x3 = (sum(e * e for e in err_3x3) / len(err_3x3)) ** 0.5
+        assert max(err_phys) < max(err_3x3)
+        assert rms_phys < rms_3x3
+        assert max(err_phys) < 0.015
+
+
+@pytest.mark.parametrize("n_pts", [1, 2, 3, 4])
+def test_physics_fit_degrades_gracefully_with_fewer_than_five_points(n_pts):
+    all_pts = [(30.0, 30.0), (270.0, 30.0), (30.0, 270.0), (270.0, 270.0)]
+    pts = all_pts[:n_pts]
+    freqs = [_synthetic_corexy_freq(x, y, base_hz=110.0) for x, y in pts]
+    model = bfm.fit_physics_compliance(
+        pts, freqs, x_bounds=(30.0, 270.0), y_bounds=(30.0, 270.0))
+    assert model.degraded
+    assert model.n_points == n_pts
+    # Predictions across the whole bed stay positive, finite, and sane
+    for y in (30.0, 150.0, 270.0):
+        for x in (30.0, 150.0, 270.0):
+            f = model.predict_freq(x, y)
+            assert math.isfinite(f) and 50.0 < f < 250.0
+    if n_pts == 1:
+        assert model.predict_freq(150.0, 150.0) == pytest.approx(freqs[0])
+        assert model.predict_freq(270.0, 270.0) == pytest.approx(freqs[0])
+
+
+def test_physics_fit_rejects_empty_or_non_positive():
+    with pytest.raises(ValueError):
+        bfm.fit_physics_compliance([], [])
+    with pytest.raises(ValueError):
+        bfm.fit_physics_compliance([(30.0, 30.0)], [0.0])
+
+
+def test_physics_fit_config_mode_populates_standard_grid():
+    class Gcode:
+        def __init__(self):
+            self.commands = {}
+
+        def register_command(self, name, func, desc=None):
+            self.commands[name] = func
+
+    class Printer:
+        def __init__(self):
+            self.gcode = Gcode()
+
+        def lookup_object(self, name, default=None):
+            if name == "gcode":
+                return self.gcode
+            return type("TH", (), {"get_position": lambda s: [150.0, 150.0, 5.0, 0.0]})()
+
+    class Config:
+        error = type("ConfigError", (Exception,), {})
+
+        def __init__(self, vals):
+            self.vals, self.printer = vals, Printer()
+
+        def get_printer(self):
+            return self.printer
+
+        def getboolean(self, key, default=None):
+            return bool(self.vals.get(key, default))
+
+        def getint(self, key, default=None, minval=None, maxval=None):
+            return int(self.vals.get(key, default))
+
+        def getfloatlist(self, key, default=None):
+            return self.vals.get(key, default)
+
+        def getfloat(self, key, default=None, minval=None, maxval=None):
+            return float(self.vals.get(key, default))
+
+    pts5 = bfm.five_point_positions([30.0, 270.0], [30.0, 270.0])
+    cal_flat = [coord for pt in pts5 for coord in pt]
+    cal_fx = [_synthetic_corexy_freq(x, y, base_hz=172.0) for x, y in pts5]
+    cal_fy = [_synthetic_corexy_freq(x, y, base_hz=111.0) for x, y in pts5]
+    cfg = Config({
+        "physics_fit": True,
+        "grid_points": 5,
+        "cal_points": cal_flat,
+        "cal_freq_x": cal_fx,
+        "cal_freq_y": cal_fy,
+    })
+    obj = bfm.load_config(cfg)
+    status = obj.get_status()
+    assert status["physics_fit"] is True
+    assert len(status["x_points"]) == 5 and len(status["y_points"]) == 5
+    assert len(status["freq_x"]) == 25 and len(status["freq_y"]) == 25
+    assert obj.get_freq("y", 150.0, 150.0) == pytest.approx(cal_fy[-1], rel=0.01)
+
+
+# ----------------------------------------------------------------------
 # Stretch kernel and window in shaper_defs / input_shaper
 # ----------------------------------------------------------------------
 

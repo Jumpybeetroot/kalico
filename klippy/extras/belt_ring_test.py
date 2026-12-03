@@ -33,7 +33,7 @@ Not hardware-verified: tested against a simulated belt and accelerometer.
 
 import math
 
-from . import ring_analysis, shaper_calibrate, shaper_defs
+from . import belt_frequency_map, ring_analysis, shaper_calibrate, shaper_defs
 from .resonance_tester import TestAxis, suspend_limits
 
 MIN_TEST_SPEED = 80.0
@@ -91,6 +91,15 @@ class BeltRingTest:
         self.damping_step = config.getfloat("damping_step", 0.03, above=0.0, maxval=0.1)
         self.x_points = config.getfloatlist("x_points", None)
         self.y_points = config.getfloatlist("y_points", None)
+        getboolean = getattr(config, "getboolean", None)
+        self.physics_fit = (
+            bool(getboolean("physics_fit", False))
+            if getboolean is not None else False
+        )
+        self.physics_grid_points = config.getint(
+            "physics_grid_points",
+            belt_frequency_map.DEFAULT_PHYSICS_GRID_POINTS,
+            minval=2, maxval=belt_frequency_map.MAX_POINTS)
         gcode = self.printer.lookup_object("gcode")
         gcode.register_command("CORNER_RING_TEST", self.cmd_CORNER_RING_TEST,
                                desc=self.cmd_CORNER_RING_TEST_help)
@@ -393,6 +402,11 @@ class BeltRingTest:
 
     def _calibrate_map(self, gcmd, axes, accel):
         xs, ys = self._map_points(gcmd)
+        use_physics = bool(
+            gcmd.get_int("PHYSICS_FIT", int(self.physics_fit),
+                         minval=0, maxval=1))
+        if use_physics:
+            return self._calibrate_physics_map(gcmd, axes, accel, xs, ys)
         toolhead = self.printer.lookup_object("toolhead")
         tester = self._tester(gcmd)
         travel = getattr(tester, "move_speed", 50.0)
@@ -413,6 +427,57 @@ class BeltRingTest:
         gcmd.respond_info(
             "Paste the section above into the printer config. Largest ringing left at "
             "a grid point: %.1f um" % (worst,))
+        return results
+
+    def _calibrate_physics_map(self, gcmd, axes, accel, xs, ys):
+        probe_pts = belt_frequency_map.five_point_positions(xs, ys)
+        grid_n = gcmd.get_int(
+            "GRID_POINTS", self.physics_grid_points,
+            minval=2, maxval=belt_frequency_map.MAX_POINTS)
+        x_bounds = (min(xs), max(xs))
+        y_bounds = (min(ys), max(ys))
+        out_xs = belt_frequency_map.linspace(x_bounds[0], x_bounds[1], grid_n)
+        out_ys = belt_frequency_map.linspace(y_bounds[0], y_bounds[1], grid_n)
+
+        toolhead = self.printer.lookup_object("toolhead")
+        tester = self._tester(gcmd)
+        travel = getattr(tester, "move_speed", 50.0)
+        measured = {axis: [] for axis in axes}
+        results = []
+        for x, y in probe_pts:
+            toolhead.manual_move([x, y], travel)
+            toolhead.wait_moves()
+            for axis_name in axes:
+                result = self._calibrate_axis(gcmd, axis_name, accel, False)
+                result["point"] = (x, y)
+                self._report(gcmd, result, " at X%.0f Y%.0f" % (x, y))
+                measured[axis_name].append(result["freq"])
+                results.append(result)
+
+        grid_freqs = {}
+        fit_notes = []
+        for axis_name in axes:
+            model = belt_frequency_map.fit_physics_compliance(
+                probe_pts, measured[axis_name],
+                x_bounds=x_bounds, y_bounds=y_bounds)
+            vals = model.to_grid_values(out_xs, out_ys)
+            nx = len(out_xs)
+            grid_freqs[axis_name] = {
+                (ix, iy): vals[iy * nx + ix]
+                for iy in range(len(out_ys))
+                for ix in range(nx)
+            }
+            fit_notes.append(
+                "%s RMS %.2f%%" % (axis_name.upper(), model.fit_rms_rel * 100.0))
+
+        worst = max((r["final_um"] for r in results), default=0.0)
+        gcmd.respond_info("\n".join(format_map(out_xs, out_ys, grid_freqs)))
+        gcmd.respond_info(
+            "5-point physics fit (%d probes -> %dx%d grid; %s). Paste the "
+            "section above into the printer config. Largest ringing left at a "
+            "probed point: %.1f um"
+            % (len(probe_pts), len(out_xs), len(out_ys),
+               ", ".join(fit_notes), worst))
         return results
 
     def get_status(self, eventtime=None):
