@@ -156,7 +156,8 @@ int test_clamps(void) {
   return 0;
 }
 
-// Running dry zeroes the offsets once, counts one underrun, then costs no SPI
+// Running dry ramps the offsets smoothly to zero over TMC_SYNC_FF_UNDERRUN_RAMP_TICKS
+// ticks, counts one underrun, then holds at zero with no SPI
 int test_runs_dry(void) {
   uint32_t t0 = 30 * REST;
   setup(t0, 100000, 2000);
@@ -166,12 +167,18 @@ int test_runs_dry(void) {
   if (wr_vel_l != 150 || wr_trq_l != 15) return -1;
   tick(t0 + REST);                    // last entry, half a tick after its clock: held
   if (wr_vel_l != 200 || wr_trq_l != 20) return -2;
-  tick(t0 + 2 * REST);                // one and a half ticks after it: dry
-  if (wr_vel_l != 0 || wr_vel_f != 0 || wr_trq_l != 0 || wr_trq_f != 0) return -3;
+  // First dry tick: must NOT snap to 0 in 1 tick; counts underrun once
+  tick(t0 + 2 * REST);
+  if (wr_vel_l <= 0 || wr_vel_l >= 200 || wr_trq_l <= 0 || wr_trq_l >= 20) return -3;
+  if (wr_vel_l != wr_vel_f || wr_trq_l != wr_trq_f) return -31;
   if (sync_global->ft[0].underruns != 1) return -4;
+  // Finish the bounded ramp-down
+  for (uint32_t k = 1; k < TMC_SYNC_FF_UNDERRUN_RAMP_TICKS; k++)
+    tick(t0 + (2 + k) * REST);
+  if (wr_vel_l != 0 || wr_vel_f != 0 || wr_trq_l != 0 || wr_trq_f != 0) return -32;
   if (sync_global->ff_vel_active || sync_global->ff_torque_active) return -5;
   ff_writes = 0;
-  for (int i = 3; i < 40; i++) tick(t0 + (uint32_t)i * REST);
+  for (uint32_t i = 2 + TMC_SYNC_FF_UNDERRUN_RAMP_TICKS; i < 40; i++) tick(t0 + i * REST);
   if (ff_writes != 0) return -6;
   if (sync_global->ft[0].underruns != 1) return -7;
   if (queued() != 0) return -8;       // the stale last entry was dropped
@@ -192,9 +199,20 @@ int test_gap(void) {
   queue(t0, 100, 10); queue(t0 + 10 * REST, 900, 90);
   tick(t0);                            // lone-entry hold, half a tick after its clock
   if (wr_vel_l != 100 || wr_trq_l != 10) return -1;
-  tick(t0 + REST);
-  if (wr_vel_l != 0 || wr_trq_l != 0) return -2;
-  for (int i = 2; i < 9; i++) { tick(t0 + (uint32_t)i * REST); if (wr_vel_l != 0) return -3; }
+  // Gap > max_gap_ticks triggers bounded ramp-down to 0
+  int32_t prev_v = wr_vel_l;
+  int16_t prev_t = wr_trq_l;
+  for (uint32_t i = 1; i <= TMC_SYNC_FF_UNDERRUN_RAMP_TICKS; i++) {
+    tick(t0 + i * REST);
+    if (wr_vel_l > prev_v || wr_trq_l > prev_t) return -2;
+    prev_v = wr_vel_l;
+    prev_t = wr_trq_l;
+  }
+  if (wr_vel_l != 0 || wr_trq_l != 0) return -21;
+  for (uint32_t i = TMC_SYNC_FF_UNDERRUN_RAMP_TICKS + 1; i < 9; i++) {
+    tick(t0 + i * REST);
+    if (wr_vel_l != 0 || wr_trq_l != 0) return -3;
+  }
   queue(t0 + 11 * REST, 1000, 100);
   tick(t0 + 10 * REST);                // stream resumes: interpolates the new pair
   if (wr_vel_l != 950 || wr_trq_l != 95) return -4;
@@ -348,12 +366,18 @@ int test_ff_mode_independent_tables(void) {
   if (wr_vel_l != 300 || wr_trq_l != 30) return -2;
   if (wr_vel_f != -200 || wr_trq_f != -20) return -3;
   if (sync_global->ft[0].applied != 1 || sync_global->ft[1].applied != 1) return -4;
-  // The leader's table running dry does not touch the follower's
-  for (uint32_t i = 6; i < 10; i++) queue_m(1, t0 + i * REST, -200, -20);
+  // The leader's table running dry ramps it smoothly to 0 without touching the follower
+  for (uint32_t i = 6; i < 16; i++) queue_m(1, t0 + i * REST, -200, -20);
   tick(t0 + 7 * REST);
-  if (wr_vel_l != 0 || wr_trq_l != 0) return -5;
+  if (wr_vel_l <= 0 || wr_vel_l >= 300 || wr_trq_l <= 0 || wr_trq_l >= 30) return -5;
   if (wr_vel_f != -200 || wr_trq_f != -20) return -6;
   if (sync_global->ft[0].underruns != 1 || sync_global->ft[1].underruns != 0) return -7;
+  for (uint32_t k = 1; k < TMC_SYNC_FF_UNDERRUN_RAMP_TICKS; k++) {
+    tick(t0 + (7 + k) * REST);
+    if (wr_vel_f != -200 || wr_trq_f != -20) return -61;
+  }
+  if (wr_vel_l != 0 || wr_trq_l != 0) return -51;
+  if (sync_global->ft[0].underruns != 1 || sync_global->ft[1].underruns != 0) return -71;
   // No follower position target, no torque target: only the two offsets
   if (other_writes != 0) return -8;
   // The sync-level pair state is not used in this mode
@@ -448,6 +472,161 @@ int test_disable_zeroes(void) {
   if (sync_global->ff_vel_active || sync_global->ff_torque_active) return -3;
   return 0;
 }
+
+// Mid-move underrun ramps 0x65 torque FF & 0x67 vel FF smoothly to 0 with bounded
+// per-tick steps (both positive and negative, in both position_equalizer and
+// feedforward modes) and holds safely at 0 with zero SPI while starved.
+int test_underrun_ramp_down_and_hold(void) {
+  // 1) Position-equalizer mode, positive full-scale torque & velocity
+  uint32_t t0 = 500 * REST;
+  setup(t0, 100000, 2000);
+  table(1, 16);
+  queue(t0, 60000, 1800);
+  queue(t0 + REST, 60000, 1800);
+  tick(t0);
+  if (wr_vel_l != 60000 || wr_trq_l != 1800) return -1;
+  tick(t0 + REST);  // last entry held
+  if (wr_vel_l != 60000 || wr_trq_l != 1800) return -2;
+  int32_t prev_v = wr_vel_l;
+  int16_t prev_t = wr_trq_l;
+  int32_t max_dv = 60000 / TMC_SYNC_FF_UNDERRUN_RAMP_TICKS + 1;
+  int16_t max_dt = (int16_t)(1800 / TMC_SYNC_FF_UNDERRUN_RAMP_TICKS + 1);
+  for (uint32_t k = 0; k < TMC_SYNC_FF_UNDERRUN_RAMP_TICKS; k++) {
+    tick(t0 + (2 + k) * REST);
+    if (wr_vel_l != wr_vel_f || wr_trq_l != wr_trq_f) return -3;
+    int32_t dv = prev_v - wr_vel_l;
+    int16_t dt = (int16_t)(prev_t - wr_trq_l);
+    // Strict monotonic decrease toward 0, bounded per-tick step, no 1-tick snap
+    if (dv <= 0 || dv > max_dv) return -4;
+    if (dt <= 0 || dt > max_dt) return -5;
+    if (k + 1 < TMC_SYNC_FF_UNDERRUN_RAMP_TICKS) {
+      if (wr_vel_l <= 0 || wr_trq_l <= 0) return -6;
+    }
+    prev_v = wr_vel_l;
+    prev_t = wr_trq_l;
+  }
+  if (wr_vel_l != 0 || wr_trq_l != 0) return -7;
+  if (sync_global->ft[0].underruns != 1) return -8;
+  if (sync_global->ff_vel_active || sync_global->ff_torque_active) return -9;
+  // Hold safely at 0 with zero SPI while starved
+  ff_writes = 0;
+  for (uint32_t k = 0; k < 20; k++) {
+    tick(t0 + (2 + TMC_SYNC_FF_UNDERRUN_RAMP_TICKS + k) * REST);
+    if (wr_vel_l != 0 || wr_trq_l != 0) return -10;
+  }
+  if (ff_writes != 0 || sync_global->ft[0].underruns != 1) return -11;
+
+  // 2) Feedforward mode, negative torque & velocity on follower (motor 1)
+  uint32_t t1 = 600 * REST;
+  setup_ff(t1, 1);
+  queue_m(1, t1, -30000, -1200);
+  queue_m(1, t1 + REST, -30000, -1200);
+  tick(t1);
+  tick(t1 + REST);
+  if (wr_vel_f != -30000 || wr_trq_f != -1200) return -12;
+  prev_v = wr_vel_f;
+  prev_t = wr_trq_f;
+  max_dv = 30000 / TMC_SYNC_FF_UNDERRUN_RAMP_TICKS + 1;
+  max_dt = (int16_t)(1200 / TMC_SYNC_FF_UNDERRUN_RAMP_TICKS + 1);
+  for (uint32_t k = 0; k < TMC_SYNC_FF_UNDERRUN_RAMP_TICKS; k++) {
+    tick(t1 + (2 + k) * REST);
+    int32_t dv = wr_vel_f - prev_v;   // rising toward 0
+    int16_t dt = (int16_t)(wr_trq_f - prev_t);
+    if (dv <= 0 || dv > max_dv) return -13;
+    if (dt <= 0 || dt > max_dt) return -14;
+    prev_v = wr_vel_f;
+    prev_t = wr_trq_f;
+  }
+  if (wr_vel_f != 0 || wr_trq_f != 0) return -15;
+  if (sync_global->ft[1].underruns != 1 || sync_global->ft[0].underruns != 0) return -16;
+  ff_writes = 0;
+  for (uint32_t k = 0; k < 15; k++) tick(t1 + (2 + TMC_SYNC_FF_UNDERRUN_RAMP_TICKS + k) * REST);
+  if (ff_writes != 0 || wr_vel_f != 0 || wr_trq_f != 0) return -17;
+  ff_mode_regs = 0;
+  return 0;
+}
+
+// Clean recovery when fresh knots arrive both mid-ramp and after full ramp-down
+int test_underrun_recovery_mid_and_post_ramp(void) {
+  uint32_t t0 = 700 * REST;
+  setup(t0, 100000, 2000);
+  table(1, 16);
+  queue(t0, 6000, 600);
+  queue(t0 + REST, 6000, 600);
+  tick(t0);
+  tick(t0 + REST);
+  // 2 ticks of underrun: ramps from (6000, 600) -> (5000, 500) -> (4000, 400)
+  tick(t0 + 2 * REST);
+  tick(t0 + 3 * REST);
+  if (wr_vel_l != 4000 || wr_trq_l != 400) return -1;
+  if (sync_global->ft[0].underruns != 1) return -2;
+  if (sync_global->ft[0].underrun_ramp_rem == 0) return -3;
+
+  // Fresh knots arrive mid-ramp: cancels ramp and resumes cleanly
+  queue(t0 + 4 * REST, 4200, 420);
+  queue(t0 + 5 * REST, 4400, 440);
+  tick(t0 + 4 * REST);
+  if (sync_global->ft[0].underrun_ramp_rem != 0) return -4;
+  if (wr_vel_l != 4300 || wr_trq_l != 430) return -5;
+  tick(t0 + 5 * REST);
+  if (wr_vel_l != 4400 || wr_trq_l != 440) return -6;
+
+  // Second underrun: runs all the way down to 0 and increments underruns to 2
+  for (uint32_t k = 0; k < TMC_SYNC_FF_UNDERRUN_RAMP_TICKS; k++)
+    tick(t0 + (6 + k) * REST);
+  if (wr_vel_l != 0 || wr_trq_l != 0) return -7;
+  if (sync_global->ft[0].underruns != 2) return -8;
+
+  // Starved for 10 ticks, then fresh move arrives post-ramp
+  uint32_t t_res = t0 + (6 + TMC_SYNC_FF_UNDERRUN_RAMP_TICKS + 10) * REST;
+  for (uint32_t t = t0 + (6 + TMC_SYNC_FF_UNDERRUN_RAMP_TICKS) * REST; t < t_res; t += REST)
+    tick(t);
+  queue(t_res, 1000, 100);
+  queue(t_res + REST, 2000, 200);
+  tick(t_res);
+  if (wr_vel_l != 1500 || wr_trq_l != 150) return -9;
+  if (sync_global->ft[0].underruns != 2) return -10;
+  return 0;
+}
+
+// Normal move completion (closing zero knot) lands cleanly at 0 with zero underruns
+// and zero extra ramp ticks in both position_equalizer and feedforward modes.
+int test_normal_move_completion_zero_knot(void) {
+  // 1) Position-equalizer mode
+  uint32_t t0 = 800 * REST;
+  setup(t0, 100000, 2000);
+  table(1, 16);
+  queue(t0, 6000, 600);
+  queue(t0 + REST, 3000, 300);
+  queue(t0 + 2 * REST, 0, 0);
+  tick(t0);
+  if (wr_vel_l != 4500 || wr_trq_l != 450) return -1;
+  tick(t0 + REST);
+  if (wr_vel_l != 1500 || wr_trq_l != 150) return -2;
+  tick(t0 + 2 * REST);   // closing (0, 0) knot held
+  if (wr_vel_l != 0 || wr_trq_l != 0) return -3;
+  ff_writes = 0;
+  tick(t0 + 3 * REST);   // buffer empty after closing zero -> clean deactivation, 0 SPI
+  if (wr_vel_l != 0 || wr_trq_l != 0 || ff_writes != 0) return -4;
+  if (sync_global->ft[0].underruns != 0 || sync_global->ft[0].underrun_ramp_rem != 0) return -5;
+  if (sync_global->ff_vel_active || sync_global->ff_torque_active) return -6;
+
+  // 2) Feedforward mode
+  uint32_t t1 = 850 * REST;
+  setup_ff(t1, 1);
+  queue_m(0, t1, 2000, 200);
+  queue_m(0, t1 + REST, 0, 0);
+  tick(t1);
+  if (wr_vel_l != 1000 || wr_trq_l != 100) return -7;
+  tick(t1 + REST);
+  if (wr_vel_l != 0 || wr_trq_l != 0) return -8;
+  ff_writes = 0;
+  tick(t1 + 2 * REST);
+  if (ff_writes != 0 || sync_global->ft[0].underruns != 0) return -9;
+  if (sync_global->ft[0].vel_active || sync_global->ft[0].torque_active) return -10;
+  ff_mode_regs = 0;
+  return 0;
+}
 '''
 
 
@@ -518,11 +697,75 @@ def lib():
     "test_mode_gate_and_stop", "test_disable_zeroes",
     "test_ff_mode_independent_tables", "test_ff_mode_per_motor_safety",
     "test_ff_mode_queue_arguments",
+    "test_underrun_ramp_down_and_hold",
+    "test_underrun_recovery_mid_and_post_ramp",
+    "test_normal_move_completion_zero_knot",
 ])
 def test_ff_table_isr_scenario(lib, scenario):
     func = getattr(lib, scenario)
     func.restype = ctypes.c_int
     assert func() == 0
+
+
+@pytest.mark.parametrize("with_stm32h7", [True, False])
+def test_c99_strict_compile_with_and_without_stm32h7(with_stm32h7):
+    """src/tmc4671_sync.c must compile cleanly under C99 -Wall -Wextra -Werror
+    both with and without CONFIG_MACH_STM32H7."""
+    src_path = REPO / "src" / "tmc4671_sync.c"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = pathlib.Path(tmpdir)
+        for sub in ("board", "stm32", "generic"):
+            (tmp / sub).mkdir()
+        autoconf = "#define CONFIG_CLOCK_FREQ 480000000u\n"
+        if with_stm32h7:
+            autoconf = "#define CONFIG_MACH_STM32H7 1\n" + autoconf
+        (tmp / "autoconf.h").write_text(autoconf)
+        (tmp / "basecmd.h").write_text(
+            "#include <stdint.h>\n"
+            "void *oid_alloc(uint8_t oid, void *type, uint16_t size);\n"
+            "void *oid_lookup(uint8_t oid, void *type);\n")
+        (tmp / "command.h").write_text(
+            "#define DECL_COMMAND(fn, msg)\n#define DECL_SHUTDOWN(fn)\n"
+            "static inline void sendf(const char *fmt, ...) { (void)fmt; }\n")
+        (tmp / "sched.h").write_text(
+            "static inline void try_shutdown(const char *msg) { (void)msg; }\n")
+        (tmp / "spicmds.h").write_text(
+            "#pragma once\n#include <stdint.h>\n"
+            "struct spidev_s { int id; };\n"
+            "struct spidev_s *spidev_oid_lookup(uint8_t oid);\n"
+            "void spidev_transfer(struct spidev_s *spi, uint8_t rx, uint8_t len, uint8_t *data);\n"
+            "void spidev_transfer_tmc4671_read(struct spidev_s *spi, uint8_t *data);\n")
+        (tmp / "board" / "misc.h").write_text(
+            "#include <stdint.h>\n"
+            "static inline uint32_t timer_read_time(void) { return 0; }\n")
+        (tmp / "byteorder.h").write_text(
+            "#include <stdint.h>\n"
+            "static inline uint32_t bswap32(uint32_t x) {\n"
+            "  return ((x & 0xffu) << 24) | ((x & 0xff00u) << 8) |\n"
+            "         ((x & 0xff0000u) >> 8) | ((x >> 24) & 0xffu);\n"
+            "}\n"
+            "#define be32_to_cpu(x) bswap32(x)\n#define cpu_to_be32(x) bswap32(x)\n")
+        (tmp / "stm32" / "internal.h").write_text(
+            "#pragma once\n#include <stdint.h>\n"
+            "typedef struct { volatile uint32_t APB1LENR; } RCC_TypeDef;\n"
+            "typedef struct { volatile uint32_t CR1, DIER, SR, EGR, CNT, PSC, ARR; } TIM_TypeDef;\n"
+            "#define RCC_APB1LENR_TIM6EN 1u\n#define TIM_SR_UIF 1u\n#define TIM_CR1_CEN 1u\n"
+            "#define TIM_EGR_UG 1u\n#define TIM_DIER_UIE 1u\n#define TIM6_DAC_IRQn 54\n"
+            "extern RCC_TypeDef mock_rcc; extern TIM_TypeDef mock_tim6;\n"
+            "#define RCC (&mock_rcc)\n#define TIM6 (&mock_tim6)\n"
+            "static inline uint32_t get_pclock_frequency(uint32_t periph) "
+            "{ (void)periph; return 120000000u; }\n")
+        (tmp / "generic" / "armcm_boot.h").write_text(
+            "static inline void armcm_enable_irq(void (*fn)(void), int irq, int prio) "
+            "{ (void)fn; (void)irq; (void)prio; }\n")
+        src_copy = tmp / "tmc4671_sync.c"
+        src_copy.write_text(src_path.read_text())
+        obj_path = tmp / "tmc4671_sync.o"
+        subprocess.run(
+            ["gcc", "-std=c99", "-c", "-O2", "-Wall", "-Wextra", "-Werror",
+             "-Wno-pointer-to-int-cast", f"-I{tmp}",
+             str(src_copy), "-o", str(obj_path)],
+            check=True)
 
 
 @pytest.mark.parametrize("host_sign", [1, -1])

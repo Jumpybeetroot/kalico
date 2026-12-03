@@ -36,6 +36,7 @@ enum {
 #define TMC_SYNC_FF_QUEUE_MASK (TMC_SYNC_FF_QUEUE_SIZE - 1)
 #define TMC_SYNC_FF_MAX_GAP_TICKS 64
 #define TMC_SYNC_FF_LEARN_TICKS 4 // agreeing ticks needed to learn the table polarity
+#define TMC_SYNC_FF_UNDERRUN_RAMP_TICKS 6 // ticks to ramp 0x67/0x65 smoothly to 0 on underrun
 
 struct tmc4671_ff_entry {
     uint32_t clock;  // MCU clock at which the offsets below are the planned values
@@ -55,6 +56,7 @@ struct tmc4671_ff_table {
     int8_t learn_sign;
     uint8_t mismatch_ticks;
     uint8_t fault;           // 1 = guard tripped: table ignored until reconfigured
+    uint8_t underrun_ramp_rem; // remaining smooth ramp-down ticks after underrun (0 = idle)
     uint8_t vel_active;      // 0x67 written since it was last zeroed
     uint8_t torque_active;   // 0x65 written since it was last zeroed
     uint8_t has_prev_target;
@@ -62,6 +64,8 @@ struct tmc4671_ff_table {
     uint32_t prev_target;
     int32_t last_vel;
     int16_t last_torque;
+    int32_t underrun_start_vel;
+    int16_t underrun_start_torque;
     uint32_t applied;        // ticks on which a table value was applied
     uint32_t underruns;      // times the table ran dry while the offsets were non-zero
     uint32_t rejected;       // entries refused: queue full or clock not after the last one
@@ -173,12 +177,15 @@ tmc4671_ff_table_reset_all(struct tmc4671_sync_s *sync)
     for (int m = 0; m < 2; m++) {
         struct tmc4671_ff_table *ft = &sync->ft[m];
         ft->head = ft->tail = 0;
+        ft->underrun_ramp_rem = 0;
         ft->vel_active = ft->torque_active = 0;
         ft->has_prev_target = 0;
         ft->valid_mode_ticks = 0;
         ft->prev_target = 0;
         ft->last_vel = 0;
         ft->last_torque = 0;
+        ft->underrun_start_vel = 0;
+        ft->underrun_start_torque = 0;
         ft->applied = ft->underruns = ft->rejected = 0;
     }
     tmc4671_ff_table_reset_polarity(sync);
@@ -484,6 +491,8 @@ void command_tmc4671_sync_stop(uint32_t *args) {
     }
     sync->ff_accel_lpf_q16 = 0;
     sync->div_active_ticks = 0;
+    sync->ft[0].underrun_ramp_rem = 0;
+    sync->ft[1].underrun_ramp_rem = 0;
     tmc4671_ff_table_flush_all(sync);
 }
 DECL_COMMAND(command_tmc4671_sync_stop, "tmc4671_sync_stop oid=%c");
@@ -691,6 +700,55 @@ tmc4671_ff_table_polarity_step(struct tmc4671_sync_s *sync, struct tmc4671_ff_ta
     return ft->polarity;
 }
 
+// Smoothly ramp active feedforward offsets down to zero over
+// TMC_SYNC_FF_UNDERRUN_RAMP_TICKS ticks on a buffer underrun, instead of
+// snapping 0x65 torque / 0x67 velocity FF to zero in a single tick.
+// Returns 1 while the ramp is still above zero, or 0 once both outputs reach 0.
+static inline __attribute__((unused)) uint8_t
+tmc4671_ff_underrun_ramp_step(const struct tmc4671_sync_s *sync,
+                              struct tmc4671_ff_table *ft,
+                              int32_t cur_vel, int16_t cur_torque,
+                              int32_t *vel_out, int16_t *torque_out)
+{
+    if (cur_vel == 0 && cur_torque == 0) {
+        ft->underrun_ramp_rem = 0;
+        *vel_out = 0;
+        *torque_out = 0;
+        return 0;
+    }
+    if (ft->underrun_ramp_rem == 0) {
+        ft->underruns++;
+        ft->underrun_start_vel = cur_vel;
+        ft->underrun_start_torque = cur_torque;
+        ft->underrun_ramp_rem = TMC_SYNC_FF_UNDERRUN_RAMP_TICKS;
+    }
+    ft->underrun_ramp_rem--;
+    int64_t v = 0;
+    int64_t t = 0;
+    if (ft->underrun_ramp_rem > 0) {
+        v = ((int64_t)ft->underrun_start_vel * (int64_t)ft->underrun_ramp_rem)
+            / TMC_SYNC_FF_UNDERRUN_RAMP_TICKS;
+        t = ((int64_t)ft->underrun_start_torque * (int64_t)ft->underrun_ramp_rem)
+            / TMC_SYNC_FF_UNDERRUN_RAMP_TICKS;
+        if (v > sync->ff_max_vel)
+            v = sync->ff_max_vel;
+        else if (v < -sync->ff_max_vel)
+            v = -sync->ff_max_vel;
+        int64_t t_lim = (int64_t)sync->ff_max_torque_lsb;
+        if (t > t_lim)
+            t = t_lim;
+        else if (t < -t_lim)
+            t = -t_lim;
+    }
+    *vel_out = (int32_t)v;
+    *torque_out = (int16_t)t;
+    if (v == 0 && t == 0) {
+        ft->underrun_ramp_rem = 0;
+        return 0;
+    }
+    return 1;
+}
+
 static inline __attribute__((unused)) void
 tmc4671_write_reg_both(struct tmc4671_sync_s *sync, uint8_t write_addr, uint32_t val)
 {
@@ -782,6 +840,7 @@ tmc4671_ff_motor_tick(struct tmc4671_sync_s *sync, uint8_t motor,
     }
 
     if (hit && pol) {
+        ft->underrun_ramp_rem = 0;
         if (pol < 0) {
             v_ff = -v_ff;
             t_ff = (int16_t)-t_ff;
@@ -798,17 +857,37 @@ tmc4671_ff_motor_tick(struct tmc4671_sync_s *sync, uint8_t motor,
             ft->torque_active = 1;
         }
     } else if (ft->vel_active || ft->torque_active) {
-        // Ran dry, gate closed, table off or guard tripped: never hold a stale offset
-        if (!hit && ft->valid_mode_ticks >= 2 && sync->ff_table_enable
-            && (ft->last_vel != 0 || ft->last_torque != 0))
-            ft->underruns++;
-        if (ft->vel_active && ft->last_vel != 0)
-            tmc4671_write_reg(spi, 0xE7, 0);
-        if (ft->torque_active && ft->last_torque != 0)
-            tmc4671_write_reg(spi, 0xE5, 0);
-        ft->last_vel = 0;
-        ft->last_torque = 0;
-        ft->vel_active = ft->torque_active = 0;
+        if (!hit && ft->valid_mode_ticks >= 2 && sync->ff_table_enable && !ft->fault) {
+            // Buffer underrun while active in position mode: smoothly ramp
+            // 0x67 / 0x65 down to 0 so belt torque does not snap in 1 tick.
+            int32_t v_next = 0;
+            int16_t t_next = 0;
+            uint8_t ramping = tmc4671_ff_underrun_ramp_step(
+                sync, ft, ft->last_vel, ft->last_torque, &v_next, &t_next);
+            if (ft->vel_active && v_next != ft->last_vel) {
+                tmc4671_write_reg(spi, 0xE7, (uint32_t)v_next);
+                ft->last_vel = v_next;
+            }
+            if (ft->torque_active && t_next != ft->last_torque) {
+                tmc4671_write_reg(spi, 0xE5, ((uint32_t)(uint16_t)t_next) << 16);
+                ft->last_torque = t_next;
+            }
+            if (!ramping) {
+                ft->last_vel = 0;
+                ft->last_torque = 0;
+                ft->vel_active = ft->torque_active = 0;
+            }
+        } else {
+            // Mode gate closed, table off or polarity guard tripped: zero immediately
+            ft->underrun_ramp_rem = 0;
+            if (ft->vel_active && ft->last_vel != 0)
+                tmc4671_write_reg(spi, 0xE7, 0);
+            if (ft->torque_active && ft->last_torque != 0)
+                tmc4671_write_reg(spi, 0xE5, 0);
+            ft->last_vel = 0;
+            ft->last_torque = 0;
+            ft->vel_active = ft->torque_active = 0;
+        }
     }
 
     // Decimated following-error check, as in the other modes
@@ -1004,6 +1083,7 @@ void TIM6_DAC_IRQHandler(void) {
                             sync_global, &sync_global->ft[0], v_ff, cur_delta_tgt,
                             cur_has_vel);
                     if (hit && pol) {
+                        sync_global->ft[0].underrun_ramp_rem = 0;
                         if (pol < 0) {
                             v_ff = -v_ff;
                             t_ff = (int16_t)-t_ff;
@@ -1022,21 +1102,49 @@ void TIM6_DAC_IRQHandler(void) {
                             sync_global->ff_torque_active = 1;
                         }
                     } else if (sync_global->ff_vel_active || sync_global->ff_torque_active) {
-                        // Ran dry (or the polarity guard tripped): never hold a stale offset
-                        if (!hit && (sync_global->last_vel_ff != 0
-                                     || sync_global->last_torque_ff != 0))
-                            sync_global->ft[0].underruns++;
-                        if (sync_global->ff_vel_active && sync_global->last_vel_ff != 0)
-                            tmc4671_write_reg_both(sync_global, 0xE7, 0);
-                        if (sync_global->ff_torque_active && sync_global->last_torque_ff != 0)
-                            tmc4671_write_reg_both(sync_global, 0xE5, 0);
-                        sync_global->last_vel_ff = 0;
-                        sync_global->last_torque_ff = 0;
-                        sync_global->ff_vel_active = 0;
-                        sync_global->ff_torque_active = 0;
+                        if (!hit && !sync_global->ft[0].fault) {
+                            // Buffer underrun while active in position mode: smoothly ramp
+                            // 0x67 / 0x65 down to 0 so belt torque does not snap in 1 tick.
+                            int32_t v_next = 0;
+                            int16_t t_next = 0;
+                            uint8_t ramping = tmc4671_ff_underrun_ramp_step(
+                                sync_global, &sync_global->ft[0],
+                                sync_global->last_vel_ff, sync_global->last_torque_ff,
+                                &v_next, &t_next);
+                            if (sync_global->ff_vel_active
+                                && v_next != sync_global->last_vel_ff) {
+                                tmc4671_write_reg_both(sync_global, 0xE7, (uint32_t)v_next);
+                                sync_global->last_vel_ff = v_next;
+                            }
+                            if (sync_global->ff_torque_active
+                                && t_next != sync_global->last_torque_ff) {
+                                uint32_t tf_off = ((uint32_t)(uint16_t)t_next) << 16;
+                                tmc4671_write_reg_both(sync_global, 0xE5, tf_off);
+                                sync_global->last_torque_ff = t_next;
+                            }
+                            if (!ramping) {
+                                sync_global->last_vel_ff = 0;
+                                sync_global->last_torque_ff = 0;
+                                sync_global->ff_vel_active = 0;
+                                sync_global->ff_torque_active = 0;
+                            }
+                        } else {
+                            // Polarity guard tripped or polarity unset: zero immediately
+                            sync_global->ft[0].underrun_ramp_rem = 0;
+                            if (sync_global->ff_vel_active && sync_global->last_vel_ff != 0)
+                                tmc4671_write_reg_both(sync_global, 0xE7, 0);
+                            if (sync_global->ff_torque_active
+                                && sync_global->last_torque_ff != 0)
+                                tmc4671_write_reg_both(sync_global, 0xE5, 0);
+                            sync_global->last_vel_ff = 0;
+                            sync_global->last_torque_ff = 0;
+                            sync_global->ff_vel_active = 0;
+                            sync_global->ff_torque_active = 0;
+                        }
                     }
                 } else if (sync_global->ff_vel_gain_q16 > 0 || sync_global->ff_accel_gain_q16 > 0
                     || sync_global->ff_vel_active || sync_global->ff_torque_active) {
+                    sync_global->ft[0].underrun_ramp_rem = 0;
                     int32_t v_ff = 0;
                     int16_t t_ff = 0;
                     tmc4671_ff_step(sync_global, cur_delta_tgt, cur_has_vel,
@@ -1091,6 +1199,7 @@ void TIM6_DAC_IRQHandler(void) {
                 sync_global->div_active_ticks = 0;
                 // Entries queued for a drive that is not in position mode are not kept
                 sync_global->ft[0].head = sync_global->ft[0].tail;
+                sync_global->ft[0].underrun_ramp_rem = 0;
                 if (sync_global->ff_vel_active) {
                     tmc4671_write_reg_both(sync_global, 0xE7, 0);
                     sync_global->last_vel_ff = 0;
