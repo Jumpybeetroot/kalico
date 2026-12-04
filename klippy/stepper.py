@@ -57,6 +57,7 @@ class MCU_stepper:
         self._step_both_edge = self._req_step_both_edge = False
         self._mcu_position_offset = 0.0
         self._reset_cmd_tag = self._get_position_cmd = None
+        self._step_cmd_tag = self._dir_cmd_tag = None
         self._active_callbacks = []
         motion_queuing = printer.load_object(config, "motion_queuing")
         sname = self._name.split()[-1]
@@ -175,6 +176,8 @@ class MCU_stepper:
         dir_cmd_tag = self._mcu.lookup_command(
             "set_next_step_dir oid=%c dir=%c"
         ).get_command_tag()
+        self._step_cmd_tag = step_cmd_tag
+        self._dir_cmd_tag = dir_cmd_tag
         self._reset_cmd_tag = self._mcu.lookup_command(
             "reset_step_clock oid=%c clock=%u"
         ).get_command_tag()
@@ -183,14 +186,26 @@ class MCU_stepper:
             "stepper_position oid=%c pos=%i",
             oid=self._oid,
         )
-        max_error_ticks = self._mcu.seconds_to_clock(MAX_STEPCOMPRESS_ERROR)
+        self.set_max_error(MAX_STEPCOMPRESS_ERROR)
+
+    def set_max_error(self, max_error=None):
+        """Set step-compression timing tolerance in seconds (None = default)."""
+        if max_error is None:
+            max_error = MAX_STEPCOMPRESS_ERROR
+        else:
+            max_error = float(max_error)
+            if not math.isfinite(max_error) or max_error <= 0.0:
+                raise ValueError("max_error must be finite and positive")
+        if self._step_cmd_tag is None or self._dir_cmd_tag is None:
+            raise RuntimeError("stepper MCU config has not been built")
+        max_error_ticks = self._mcu.seconds_to_clock(max_error)
         ffi_main, ffi_lib = chelper.get_ffi()
         ffi_lib.stepcompress_fill(
             self._stepqueue,
             self._oid,
             max_error_ticks,
-            step_cmd_tag,
-            dir_cmd_tag,
+            self._step_cmd_tag,
+            self._dir_cmd_tag,
         )
 
     def get_oid(self):

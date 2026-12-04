@@ -593,3 +593,52 @@ def share_at(share, arm_measured, arm_wanted):
     if arm_measured == 0.0:
         raise ValueError("an accelerometer on the rocking axis does not see the second mode")
     return share * arm_wanted / arm_measured
+
+
+AXES_RATIO_WARN = 1.5
+AXES_MIN_SIGNAL_RMS = 50.0  # mm/s^2; below this the settling window is mostly quiet/noise
+
+
+def check_ring_axes(np, along, across, z, ratio_warn=AXES_RATIO_WARN,
+                    min_rms=AXES_MIN_SIGNAL_RMS):
+    """Check whether post-move ringing appears primarily along the tested axis.
+
+    Compares mean-removed RMS acceleration in the settling window along the
+    commanded axis vs. orthogonal XY (``across``) and ``z``. Returns ``None``
+    when the window is too short or quieter than ``min_rms`` (e.g. an already
+    well-cancelled move), else a dict with RMS values, ratios, and ``warn``
+    listing any off-axis direction exceeding ``ratio_warn`` times ``along``.
+    """
+    a_along = np.asarray(along, dtype=float)
+    a_across = np.asarray(across, dtype=float)
+    a_z = np.asarray(z, dtype=float)
+    if len(a_along) < MIN_RING_SAMPLES:
+        return None
+
+    def _rms(arr):
+        if len(arr) != len(a_along):
+            return 0.0
+        centered = arr - float(np.mean(arr))
+        return float(np.sqrt(np.mean(centered * centered)))
+
+    along_rms = _rms(a_along)
+    across_rms = _rms(a_across)
+    z_rms = _rms(a_z)
+    if max(along_rms, across_rms, z_rms) < float(min_rms):
+        return None
+    denom = max(along_rms, 1e-9)
+    r_across = across_rms / denom
+    r_z = z_rms / denom
+    warn = []
+    if r_across > ratio_warn:
+        warn.append("across")
+    if r_z > ratio_warn:
+        warn.append("z")
+    return {
+        "along_rms": along_rms,
+        "across_rms": across_rms,
+        "z_rms": z_rms,
+        "across_ratio": r_across,
+        "z_ratio": r_z,
+        "warn": warn,
+    }

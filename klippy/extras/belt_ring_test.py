@@ -203,11 +203,35 @@ class BeltRingTest:
                              % (getattr(chip, "name", "?"),))
         samples = aclient.get_samples()
         times = [s.time for s in samples]
-        values = [s.accel_x if axis_name == "x" else s.accel_y for s in samples]
+        along = [s.accel_x if axis_name == "x" else s.accel_y for s in samples]
+        across = [s.accel_y if axis_name == "x" else s.accel_x for s in samples]
+        z_vals = [getattr(s, "accel_z", 0.0) for s in samples]
         # Skip the smoother's own tail: one belt period after the planned end
         guard = max(1.0 / freq, 0.010)
-        return ring_analysis.window_samples(
-            np, times, values, t_end + guard, t_end + self.settle_time - 0.010, t_end)
+        t_start = t_end + guard
+        t_stop = t_end + self.settle_time - 0.010
+        t_win, y_win = ring_analysis.window_samples(
+            np, times, along, t_start, t_stop, t_end)
+        _, ac_win = ring_analysis.window_samples(
+            np, times, across, t_start, t_stop, t_end)
+        _, z_win = ring_analysis.window_samples(
+            np, times, z_vals, t_start, t_stop, t_end)
+        self._last_axes_check = ring_analysis.check_ring_axes(
+            np, y_win, ac_win, z_win)
+        return t_win, y_win
+
+    def _warn_axes_if_needed(self, gcmd, axis_name, check=None):
+        chk = self._last_axes_check if check is None else check
+        if not chk or not chk.get("warn"):
+            return
+        parts = []
+        if "across" in chk["warn"]:
+            parts.append("%.1fx stronger across %s" % (chk["across_ratio"], axis_name.upper()))
+        if "z" in chk["warn"]:
+            parts.append("%.1fx stronger in Z" % (chk["z_ratio"],))
+        gcmd.respond_info(
+            "WARNING: %s settling signal is %s than along %s - check accelerometer axes_map"
+            % (axis_name.upper(), " and ".join(parts), axis_name.upper()))
 
     def _test_speed(self, gcmd, accel, freq):
         toolhead = self.printer.lookup_object("toolhead")
@@ -247,9 +271,13 @@ class BeltRingTest:
             "Corner ring test on %s with %s, belt frequency about %.1f Hz"
             % (axis_name.upper(), status.get("shaper_type", "no input shaper"), freq))
         results = []
+        warned_axes = False
         for accel in accels:
             speed = self._test_speed(gcmd, accel, freq)
             t, y = self._ring_move(gcmd, axis_name, accel, speed, freq)
+            if not warned_axes and getattr(self, "_last_axes_check", None) and self._last_axes_check.get("warn"):
+                self._warn_axes_if_needed(gcmd, axis_name)
+                warned_axes = True
             fit = ring_analysis.fit_ring(np, t, y, freq, band=0.45)
             stretch_um = accel / (2.0 * math.pi * freq) ** 2 * 1e3
             if fit is None:
@@ -303,9 +331,16 @@ class BeltRingTest:
         tune_damping = bool(gcmd.get_int("DAMPING", 1, minval=0, maxval=1))
         speed = self._test_speed(gcmd, accel, freq0)
 
+        axes_warn = None
+
         def measure(freq, zeta, window):
+            nonlocal axes_warn
             self._set_shaper(axis_name, "smooth_flatness", freq, zeta, window)
-            return self._ring_move(gcmd, axis_name, accel, speed, freq0)
+            t_win, y_win = self._ring_move(gcmd, axis_name, accel, speed, freq0)
+            chk = getattr(self, "_last_axes_check", None)
+            if axes_warn is None and chk and chk.get("warn"):
+                axes_warn = chk
+            return t_win, y_win
 
         result = None
         try:
@@ -329,7 +364,10 @@ class BeltRingTest:
                 "No ringing could be measured on the %s axis. Raise ACCEL, widen SPAN, "
                 "or check the accelerometer" % (axis_name,))
         result.update({"axis": axis_name, "start_freq": freq0, "accel": accel,
-                       "speed": speed, "window": window0})
+                       "speed": speed, "window": window0,
+                       "axes_check": axes_warn})
+        if axes_warn is not None:
+            self._warn_axes_if_needed(gcmd, axis_name, axes_warn)
         return result
 
     def _report(self, gcmd, result, where=""):

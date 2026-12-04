@@ -518,3 +518,66 @@ def test_analyser_says_when_there_is_no_second_peak(analyzer, tmp_path):
     _write_psd(path, 0.06, 2.0, False)
     freqs, psds = analyzer.load_resonance_csv(path, column="psd_x")
     assert not analyzer.analyze_second_mode(freqs, psds, 2.0)["found"]
+
+
+def test_check_ring_axes_flags_swapped_or_z_axes():
+    t = np.linspace(0.0, 0.2, 400)
+    ring = 600.0 * np.exp(-20.0 * t) * np.sin(2.0 * math.pi * 100.0 * t)
+    small = 80.0 * np.exp(-20.0 * t) * np.sin(2.0 * math.pi * 100.0 * t)
+
+    ok = ra.check_ring_axes(np, ring + 150.0, small, small)
+    assert ok is not None
+    assert ok["warn"] == []
+    assert ok["across_ratio"] < 0.25
+    assert ok["z_ratio"] < 0.25
+
+    swapped = ra.check_ring_axes(np, small, ring, small)
+    assert swapped is not None
+    assert swapped["warn"] == ["across"]
+    assert swapped["across_ratio"] > 5.0
+
+    z_mix = ra.check_ring_axes(np, small, small, ring)
+    assert z_mix is not None
+    assert z_mix["warn"] == ["z"]
+    assert z_mix["z_ratio"] > 5.0
+
+    # Quiet / already well-cancelled move stays silent (no false alarm)
+    quiet = ra.check_ring_axes(np, np.zeros_like(t), 5.0 * np.sin(t), 5.0 * np.cos(t))
+    assert quiet is None
+
+
+def test_mcu_stepper_set_max_error_hook(monkeypatch):
+    import klippy.stepper as stepper_mod
+
+    calls = []
+
+    class FakeFFI:
+        def stepcompress_fill(self, sq, oid, ticks, step_tag, dir_tag):
+            calls.append((sq, oid, ticks, step_tag, dir_tag))
+
+    class FakeMCU:
+        def seconds_to_clock(self, s):
+            return int(round(s * 1_000_000))
+
+    monkeypatch.setattr(stepper_mod.chelper, "get_ffi", lambda: (None, FakeFFI()))
+
+    st = stepper_mod.MCU_stepper.__new__(stepper_mod.MCU_stepper)
+    st._mcu = FakeMCU()
+    st._stepqueue = "sq"
+    st._oid = 3
+    st._step_cmd_tag = 11
+    st._dir_cmd_tag = 12
+
+    st.set_max_error(0.000002)
+    assert calls[-1] == ("sq", 3, 2, 11, 12)
+
+    st.set_max_error(None)
+    assert calls[-1] == ("sq", 3, 25, 11, 12)
+
+    for bad in (0.0, -1e-6, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            st.set_max_error(bad)
+
+    st._step_cmd_tag = None
+    with pytest.raises(RuntimeError):
+        st.set_max_error(0.000005)
