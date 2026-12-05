@@ -34,6 +34,8 @@ journal-*.md
 /kimilist.md
 /*_review.md
 /issues.md
+/reports/
+/research_notes/
 
 # local agent/editor state
 /.atl/
