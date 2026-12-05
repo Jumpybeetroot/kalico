@@ -4234,6 +4234,229 @@ def run_recommend_advisor(args, hw_specs=None):
     print(f"  AWD_STAGE_5_FEEDFORWARD VEL_FF=1.0 ACCEL_FF={aff_avg:.1f} FF_LPF_HZ=150 FF_MAX_MA=1500")
 
 
+def path_kv_mode_response(np, freq, zeta, dt=PATH_DT):
+    """Exact discrete response of Kelvin-Voigt belt plant
+    ``G_KV(s) = (w^2 + 2*zeta*w*s) / (s^2 + 2*zeta*w*s + w^2)``
+    for piecewise-linear inputs sampled every ``dt``.
+    """
+    w = 2.0 * math.pi * freq
+    a, b = zeta * w, w * math.sqrt(1.0 - zeta * zeta)
+    n = int(min(16.0 / a, 0.6) / dt) + 2
+    t = dt * np.arange(-1, n + 1)
+    tp = np.maximum(t, 0.0)
+    ramp_gd = tp - 2.0 * zeta / w + np.exp(-a * tp) / (w * w) * (
+        2.0 * a * np.cos(b * tp) - (b - a * a / b) * np.sin(b * tp)
+    )
+    step_gd = 1.0 - np.exp(-a * tp) * (np.cos(b * tp) + (a / b) * np.sin(b * tp))
+    ramp_kv = ramp_gd + (2.0 * zeta / w) * step_gd
+    ramp_kv[t <= 0.0] = 0.0
+    return (ramp_kv[2:] - 2.0 * ramp_kv[1:-1] + ramp_kv[:-2]) / dt
+
+
+def path_kv_position_kernel(np, bell_smoother, freq, zeta, dt=PATH_DT):
+    """Discrete impulse response of the causal position-side Kelvin-Voigt inverse
+    ``w_m(t) = (1 + (D^2 / w_b^2) / (1 + (2*zeta/w_b)*D)) w_0(t)``.
+
+    Returns ``(samples, zero_index, l1_norm)``.
+    """
+    coeffs, t_sm = bell_smoother
+    w_b = 2.0 * math.pi * freq
+    tau_d = 2.0 * zeta / w_b
+    hst = 0.5 * t_sm
+    c_d2 = [k * (k - 1) * coeffs[k] for k in range(2, len(coeffs))]
+    half = int(math.ceil(hst / dt - 0.5))
+    tail_n = int(math.ceil(12.0 * tau_d / dt)) + 2 if tau_d > 1e-9 else 0
+
+    def sample_poly_cell(c_asc):
+        centres = dt * np.arange(-half, half + 1)
+        lo = np.clip(centres - 0.5 * dt, -hst, hst)
+        hi = np.clip(centres + 0.5 * dt, -hst, hst)
+        out_hi = np.zeros(len(centres))
+        out_lo = np.zeros(len(centres))
+        for k in range(len(c_asc) - 1, -1, -1):
+            out_hi = (out_hi + c_asc[k] / (k + 1.0)) * hi
+            out_lo = (out_lo + c_asc[k] / (k + 1.0)) * lo
+        return out_hi - out_lo
+
+    w0_s = sample_poly_cell(coeffs)
+    area = float(np.sum(w0_s))
+    w0_s /= area
+    w2_s = sample_poly_cell(c_d2) / (area * w_b * w_b)
+    w2_s -= np.mean(w2_s)
+    if tau_d > 1e-9:
+        k_idx = np.arange(0, tail_n + 1)
+        t_lo = np.maximum(0.0, (k_idx - 0.5) * dt)
+        t_hi = (k_idx + 0.5) * dt
+        h_exp = np.exp(-t_lo / tau_d) - np.exp(-t_hi / tau_d)
+        h_exp /= np.sum(h_exp)
+        lead_s = np.convolve(w2_s, h_exp)
+        tot_len = max(len(w0_s), len(lead_s))
+        w_m = np.zeros(tot_len)
+        w_m[:len(w0_s)] += w0_s
+        w_m[:len(lead_s)] += lead_s
+    else:
+        w_m = w0_s + w2_s
+    w_m /= np.sum(w_m)
+    return w_m, half, float(np.sum(np.abs(w_m)))
+
+
+def run_suite_kv_bench(sd, freq=100.0, speed=300.0, anchor_accel=25000.0,
+                       bed_spread=SIM_BED_SPREAD, zetas=(0.05, 0.08, 0.18),
+                       windows=(0.70, 0.65), second_share=0.30,
+                       second_ratio=PATH_SECOND_RATIO, features=None,
+                       stride=4, verbose=True):
+    """Benchmark position-side Kelvin-Voigt stretch inverse vs static 2nd-order
+    ``smooth_flatness`` across 2D fine-detail paths, +/-spread, and dual-mode plants.
+    """
+    import numpy as np
+
+    feats = features if features is not None else path_features()
+    shifts = (-bed_spread, 0.0, bed_spread)
+    prepped = []
+    for name, points in feats:
+        pts = np.asarray(points, dtype=float)
+        ideal = []
+        for p0, p1 in zip(pts[:-1], pts[1:]):
+            seg = p1 - p0
+            length2 = float(seg[0] * seg[0] + seg[1] * seg[1])
+            if length2 <= 0.0:
+                continue
+            count = max(int(math.ceil(math.sqrt(length2) / PATH_IDEAL_STEP_MM)), 1)
+            ideal.append(p0 + np.outer(np.linspace(0.0, 1.0, count, endpoint=False), seg))
+        ideal.append(pts[-1:])
+        prepped.append((name, points, pts, np.vstack(ideal)))
+
+    xy_cache = {}
+
+    def _get_xy(name, points, accel):
+        key = (name, round(accel, 3))
+        if key not in xy_cache:
+            xy_cache[key], _ = path_sample(np, path_plan_moves(points, accel, speed), accel)
+        return xy_cache[key]
+
+    def _plant(f_hz, z, ptype, mode):
+        if ptype == "gd":
+            belt = _path_mode_response(np, f_hz, z, PATH_DT)
+        elif ptype == "kv":
+            belt = path_kv_mode_response(np, f_hz, z, PATH_DT)
+        else:
+            g = _path_mode_response(np, f_hz, z, PATH_DT)
+            k = path_kv_mode_response(np, f_hz, z, PATH_DT)
+            m = max(len(g), len(k))
+            belt = np.zeros(m)
+            belt[:len(g)] += 0.5 * g
+            belt[:len(k)] += 0.5 * k
+        if mode is None or mode[2] <= 0.0:
+            return belt
+        m2 = _path_mode_response(np, mode[0], mode[1], PATH_DT)
+        both = _path_convolve(np, belt, m2)
+        both[:len(belt)] = (1.0 - mode[2]) * belt + mode[2] * both[:len(belt)]
+        both[len(belt):] *= mode[2]
+        return both
+
+    def _dist(th_xy, pts, ideal):
+        th_sub = th_xy[::stride]
+        keep = np.ones(len(th_sub), dtype=bool)
+        keep[1:] = np.hypot(*(th_sub[1:] - th_sub[:-1]).T) > 1e-5
+        th = th_sub[keep]
+        best = np.full(len(th), np.inf)
+        for p0, p1 in zip(pts[:-1], pts[1:]):
+            seg = p1 - p0
+            length2 = float(seg[0] * seg[0] + seg[1] * seg[1])
+            if length2 <= 0.0:
+                continue
+            frac = np.clip(
+                ((th[:, 0] - p0[0]) * seg[0] + (th[:, 1] - p0[1]) * seg[1]) / length2,
+                0.0, 1.0,
+            )
+            d = np.hypot(th[:, 0] - (p0[0] + frac * seg[0]), th[:, 1] - (p0[1] + frac * seg[1]))
+            best = np.minimum(best, d)
+        missed = 0.0
+        for i in range(0, len(ideal), 256):
+            chunk = ideal[i:i + 256]
+            d2 = (chunk[:, 0:1] - th[None, :, 0]) ** 2 + (chunk[:, 1:2] - th[None, :, 1]) ** 2
+            missed = max(missed, float(np.sqrt(d2.min(axis=1).max())))
+        return max(float(best.max()), missed)
+
+    def _eval(ker, zidx, belts, accel, sub_prepped):
+        errs = {}
+        k_len = len(ker)
+        for name, points, pts, ideal in sub_prepped:
+            xy = _get_xy(name, points, accel)
+            worst = 0.0
+            for belt in belts:
+                out = np.empty_like(xy)
+                for ax in range(2):
+                    x0 = xy[0, ax]
+                    sig = np.concatenate([xy[:, ax] - x0, np.full(k_len, xy[-1, ax] - x0)])
+                    mot = np.convolve(sig, ker)[zidx:zidx + len(xy)]
+                    out[:, ax] = _path_convolve(np, mot, belt)[:len(xy)] + x0
+                worst = max(worst, _dist(out, pts, ideal))
+            errs[name] = worst
+        return errs
+
+    def _bisect(ker, zidx, belts, anc_errs, sub_prepped):
+        ftol, slack_um = PATH_TOLERANCE
+        factors = PATH_FACTORS
+
+        def _ok(idx):
+            errs = _eval(ker, zidx, belts, anchor_accel * factors[idx], sub_prepped)
+            return all(errs[n] <= anc_errs[n] * ftol + slack_um * 1e-3 for n, _, _, _ in sub_prepped)
+
+        if not _ok(0):
+            return 0.0
+        lo, hi = 0, len(factors) - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _ok(mid):
+                lo = mid
+            else:
+                hi = mid - 1
+        return factors[lo]
+
+    rows = []
+    s_bell = 35.0 / 16.0
+    for zeta in zetas:
+        mzv_k, _ = path_kernel(np, sd.get_mzv_smoother(freq, zeta))
+        mzv_z = (len(mzv_k) - 1) // 2
+        candidates = []
+        for alpha in windows:
+            sf_k, _ = path_kernel(np, sd.get_flatness_smoother(freq, zeta, window_alpha=alpha))
+            candidates.append(("static_sf(%.2f)" % alpha, alpha, sf_k, (len(sf_k) - 1) // 2, float(np.sum(np.abs(sf_k)))))
+            bell = sd.init_smoother(
+                [-64.0 * s_bell, 0.0, 48.0 * s_bell, 0.0, -12.0 * s_bell, 0.0, 1.0 * s_bell],
+                alpha / freq, True,
+            )
+            kv_k, kv_z, kv_l1 = path_kv_position_kernel(np, bell, freq, zeta)
+            candidates.append(("kv_pos(%.2f)" % alpha, alpha, kv_k, kv_z, kv_l1))
+
+        scenarios = [("GD_1mode", "gd", None), ("KV_1mode", "kv", None), ("MIX_1mode", "mixed", None)]
+        if second_share > 0.0:
+            sec = {"freq": freq * second_ratio, "zeta": zeta, "share": second_share, "spread": PATH_SECOND_SPREAD}
+            scenarios += [("GD_2mode", "gd", sec), ("KV_2mode", "kv", sec)]
+
+        if verbose:
+            print(f"\n=== KV Position Inverse Benchmark (zeta={zeta:.2f}, +/-{bed_spread*100:.0f}%) ===")
+        for sc_name, ptype, sec in scenarios:
+            belts = [_plant(freq * (1.0 + sh), zeta, ptype, md) for sh, md in path_scenarios(shifts, sec)]
+            anc_errs = _eval(mzv_k, mzv_z, belts, anchor_accel, prepped)
+            for label, alpha, ker, zidx, l1 in candidates:
+                errs = _eval(ker, zidx, belts, anchor_accel, prepped)
+                usable = _bisect(ker, zidx, belts, anc_errs, prepped)
+                row = {
+                    "zeta": zeta, "scenario": sc_name, "label": label, "alpha": alpha,
+                    "err_um": max(errs.values()) * 1e3, "anchor_um": max(anc_errs.values()) * 1e3,
+                    "usable": usable, "l1": l1,
+                }
+                rows.append(row)
+                if verbose:
+                    print(
+                        f"  [{sc_name:8s}] {label:15s}: err={row['err_um']:5.1f}um "
+                        f"(mzv={row['anchor_um']:4.1f}um) usable={usable:4.2f}x L1={l1:.3f}"
+                    )
+    return rows
+
+
 def main():
     p = argparse.ArgumentParser(description="Coupled AWD CoreXY + C-in-the-Loop Simulator")
     p.add_argument("--1d", dest="run_1d", action="store_true", help="Run 1-axis loop benchmark")
@@ -4254,6 +4477,9 @@ def main():
     p.add_argument("--paths", action="store_true",
                    help="Run whole 2D paths with fine detail (short segments, zigzags, small "
                         "circles) against the calibrator's toolhead-side recommendation")
+    p.add_argument("--kv-bench", action="store_true",
+                   help="Run the Workstream 4C Go/No-Go benchmark comparing a position-side "
+                        "Kelvin-Voigt stretch inverse against static smooth_flatness")
     p.add_argument("--second-mode", type=float, default=0.0, metavar="SHARE",
                    help="--paths: put a second mode behind the belt that carries this share "
                         "(0-1) of the toolhead's motion, and add a two-mode kernel (default 0: off)")
@@ -4295,7 +4521,7 @@ def main():
     hw_specs = load_printdb_hardware_specs(motor_id=args.motor)
     run_all = not (args.run_1d or args.run_2d or args.bus or args.faults or args.recommend
                    or args.damping or args.machines or args.stretch or args.feedforward
-                   or args.chain or args.paths)
+                   or args.chain or args.paths or args.kv_bench)
     rot_mm = float(args.pulley) * hw_specs["belt_pitch_mm"]
     sd, bq, ts = _load_kalico_modules()
 
@@ -4355,6 +4581,12 @@ def main():
             run_suite_bus_48v(hw_specs=hw_specs)
         if args.recommend:
             run_recommend_advisor(args, hw_specs=hw_specs)
+        if args.kv_bench:
+            run_suite_kv_bench(
+                sd, freq=args.freq_y, speed=args.speed, bed_spread=args.freq_spread,
+                second_share=args.second_mode if args.second_mode > 0.0 else 0.30,
+                second_ratio=args.second_mode_ratio,
+            )
 
 
 if __name__ == "__main__":

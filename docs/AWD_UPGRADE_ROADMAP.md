@@ -117,17 +117,14 @@ Each stage lists **what the software feature does**, **what hardware capabilitie
 
 ---
 
-## Deferred Backlog — Next Software & Bring-Up Workstreams
+## Completed Software Workstreams & Hardware Bring-Up Backlog
 
-Workstreams **1–3** (curvature-aware junction planning, CoreXY `accel_envelope: box`, sagitta-bounded arcs, zero-stop $C^2$ quintic input-smoother crossfading, lagged-hotend MPC filament lookahead, Arachne width-change & volumetric flow caps), **4A** (dual-table `ft[0]`/`ft[1]` playback in `position_equalizer` + zero-extra-SPI velocity-scheduled field weakening in `0x65[15:0]` under vector burst safety), and **4D** (asymmetric accel-vs-braking limits `decel_accel_ratio`/`max_decel` via `trapq_append_asymmetric` + motor-speed-scaled piecewise velocity-tapered acceleration `accel_taper_*` in `toolhead.py`, `extruder.py`, `manual_stepper.py`, and `[feature_accel]`) are implemented and SIL-verified. The following items are intentionally deferred for follow-up PRs:
-
-### Software Motion-Planning & Control Backlog
-1. **Workstream 4B — Blended Retract + Ramp / Spiral Z-Hop (`klippy/extras/firmware_retraction.py`):**
-   - Overlap retraction/unretraction with ramped or helical/spiral Z-lift/drop and initial travel acceleration instead of forcing a full XY stop-and-ooze pause at every seam.
-   - Gate behind opt-in config parameters (e.g., `retract_blend_dist`, `z_hop_ramp_slope`) and verify zero blob/stringing regression in PrintSim SIL.
-2. **Workstream 4C — Position-Side Kelvin–Voigt Stretch Inverse Benchmark (`klippy/chelper/kin_shaper.c`):**
-   - Benchmark a position-side Kelvin–Voigt stretch inverse against the current static 2nd-order belt-stretch pre-lead across 2D fine-detail `--paths` and dual-mode (`--second-mode`) spectra in `scripts/sim_awd_corexy.py`.
-   - Ship only if it beats the current inverse smoother cleanly on worst-case corner rounding + ringing across `±5%` frequency spread without increasing motor-side L1 accel spikes.
+All software motion-planning and closed-loop control workstreams are complete and SIL-verified:
+- **Workstreams 1–3:** Curvature-aware junction planning (`curve_junction_deviation`), CoreXY `accel_envelope: box`, sagitta-bounded arcs (`arc_tolerance`), zero-stop $C^2$ quintic input-smoother crossfading (`blend_time`), lagged-hotend MPC `filament_lookahead_time`, and Arachne width-change & volumetric flow caps (`max_extrude_flow`).
+- **Workstream 4A:** Dual-table `ft[0]`/`ft[1]` playback in `position_equalizer` + zero-extra-SPI velocity-scheduled negative $i_d$ field weakening in `0x65[15:0]` under vector burst-current clamping.
+- **Workstream 4B:** Opt-in blended retraction/unretraction (`retract_blend_dist`, `unretract_blend_dist`) and sloped `ramp` / bed-bounds-safe tangent `spiral` Z-hop in `klippy/extras/firmware_retraction.py` (with `extruder.py` unretract-blend guard so strict 0.4 mm nozzle `max_extrude_cross_section` / `max_extrude_flow` checks remain intact; PrintSim 25 kHz SIL confirmed `-11.8%` elapsed time on multi-island seam jobs with zero stationary seam dwell).
+- **Workstream 4C (Benchmarked — No-Go for `kin_shaper.c`):** Added reproducible `--kv-bench` suite in `scripts/sim_awd_corexy.py`. Across all 8 fine-detail paths at `±5%` spread, a position-side 1-pole Kelvin–Voigt inverse yielded **0.00× usable-accel gain** at typical belt damping (`ζ = 0.05–0.08`) and **regressed single-mode usable accel by 15–21%** at high damping (`ζ = 0.18`, `1.75–1.88×` vs `2.12–2.38×`), so `kin_shaper.c` intentionally retains its finite-support polynomial inverse (see `docs/AWD_SIMULATION_AND_SMOOTHER_NOTES.md`).
+- **Workstream 4D:** Asymmetric accel-vs-braking limits (`decel_accel_ratio`, `max_decel`, per-feature `<feature>_decel_accel_ratio`) backed by `trapq_append_asymmetric` + conservative motor-speed-scaled piecewise velocity-tapered acceleration (`accel_taper_*`) across `toolhead.py`, kinematics, `extruder.py`, `manual_stepper.py`, and `[feature_accel]`.
 
 ### Pre-Production Hardware Bring-Up & Verification Backlog
 1. **Ouroboros STM32H723 Flash & Real-Bus Verification:**
