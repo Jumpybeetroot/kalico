@@ -16,6 +16,35 @@ from .kinematics import extruder as kinematics_extruder
 #   seconds), _r is ratio (scalar between 0.0 and 1.0)
 
 
+DEFAULT_ACCEL_TAPER_SEGMENTS = 4
+
+
+def build_accel_taper_bands(start_v, end_v, min_ratio, segments=DEFAULT_ACCEL_TAPER_SEGMENTS):
+    """Build conservative piecewise-constant velocity-taper bands.
+
+    Returns ``None`` when tapering is inactive, or a tuple of
+    ``(w_hi_sq_motor, ratio)`` pairs covering ``[0, start_v]`` at ratio ``1.0``
+    and ``segments`` equal velocity steps across ``(start_v, end_v]`` down to
+    ``min_ratio`` (evaluated at each band's right endpoint so commanded
+    acceleration never exceeds the linear torque-speed envelope).
+    """
+    if (
+        start_v <= 0.0
+        or min_ratio >= 1.0 - 1e-12
+        or end_v <= start_v
+        or segments < 1
+    ):
+        return None
+    bands = [(start_v * start_v, 1.0)]
+    dv = (end_v - start_v) / float(segments)
+    dr = (1.0 - min_ratio) / float(segments)
+    for k in range(1, segments + 1):
+        w_hi = start_v + k * dv
+        ratio = max(min_ratio, 1.0 - k * dr)
+        bands.append((w_hi * w_hi, ratio))
+    return tuple(bands)
+
+
 # Class to track each move request
 class Move:
     def __init__(self, toolhead, start_pos, end_pos, speed):
@@ -23,6 +52,8 @@ class Move:
         self.start_pos = tuple(start_pos)
         self.end_pos = tuple(end_pos)
         self.accel = toolhead.max_accel
+        self._decel_accel_ratio = getattr(toolhead, "decel_accel_ratio", 1.0)
+        self._max_decel = getattr(toolhead, "max_decel", None)
         self.junction_deviation = toolhead.junction_deviation
         self.curve_junction_deviation = getattr(
             toolhead, "curve_junction_deviation", 0.0
@@ -32,6 +63,11 @@ class Move:
             toolhead, "curve_max_angle_rad", 0.7853981633974483
         )
         self.timing_callbacks = []
+        self.accel_stages = None
+        self._taper_bands = None
+        self._taper_min_ratio = 1.0
+        self._taper_inv_s2 = 1.0
+        self._taper_v0_path2 = float("inf")
         velocity = min(speed, toolhead.max_velocity)
         self.is_kinematic_move = True
         self.axes_d = axes_d = [ep - sp for sp, ep in zip(start_pos, end_pos)]
@@ -49,30 +85,80 @@ class Move:
             if move_d:
                 inv_move_d = 1.0 / move_d
             self.accel = 99999999.9
+            self.decel = self.accel
             velocity = speed
             self.is_kinematic_move = False
         else:
             inv_move_d = 1.0 / move_d
+            self.decel = self._calc_decel(self.accel)
         self.axes_r = [d * inv_move_d for d in axes_d]
+        if self.is_kinematic_move:
+            taper_bands = getattr(toolhead, "_taper_bands", None)
+            if taper_bands is not None:
+                kin = getattr(toolhead, "kin", None)
+                calc_scale = getattr(kin, "calc_taper_speed_scale", None)
+                if calc_scale is not None:
+                    speed_scale = calc_scale(
+                        self.axes_r[0], self.axes_r[1], self.axes_r[2]
+                    )
+                else:
+                    speed_scale = math.hypot(self.axes_r[0], self.axes_r[1])
+                if speed_scale > 1e-9:
+                    self._taper_bands = taper_bands
+                    self._taper_min_ratio = getattr(
+                        toolhead, "accel_taper_min_ratio", 1.0
+                    )
+                    self._taper_inv_s2 = 1.0 / (speed_scale * speed_scale)
+                    self._taper_v0_path2 = (
+                        taper_bands[0][0] * self._taper_inv_s2
+                    )
         self.min_move_t = move_d / velocity
         # Junction speeds are tracked in velocity squared.  The
-        # delta_v2 is the maximum amount of this squared-velocity that
-        # can change in this move.
+        # delta_v2 / decel_delta_v2 are the maximum squared-velocity
+        # changes achievable during untapered accel and braking.
         self.max_start_v2 = 0.0
         self.max_cruise_v2 = velocity**2
         self.delta_v2 = 2.0 * move_d * self.accel
+        self.decel_delta_v2 = 2.0 * move_d * self.decel
         self.max_smoothed_v2 = 0.0
-        self.smooth_delta_v2 = 2.0 * move_d * toolhead.max_accel_to_decel
+        self.smooth_delta_v2 = min(
+            2.0 * move_d * toolhead.max_accel_to_decel, self.delta_v2
+        )
+        self.smooth_ratio = (
+            self.smooth_delta_v2 / self.delta_v2 if self.delta_v2 > 0.0 else 1.0
+        )
+        self.smooth_decel_delta_v2 = self.decel_delta_v2 * self.smooth_ratio
         self.next_junction_v2 = 999999999.9
 
-    def limit_speed(self, speed, accel):
+    def _calc_decel(self, accel):
+        decel = accel * self._decel_accel_ratio
+        if self._max_decel is not None and decel > self._max_decel:
+            decel = self._max_decel
+        return decel
+
+    def _update_deltas(self, preserve_mcr=False):
+        self.delta_v2 = 2.0 * self.move_d * self.accel
+        self.decel_delta_v2 = 2.0 * self.move_d * self.decel
+        if preserve_mcr:
+            self.smooth_delta_v2 = (
+                self.delta_v2 * (1.0 - self.toolhead.min_cruise_ratio)
+            )
+        else:
+            self.smooth_delta_v2 = min(self.smooth_delta_v2, self.delta_v2)
+        self.smooth_ratio = (
+            self.smooth_delta_v2 / self.delta_v2 if self.delta_v2 > 0.0 else 1.0
+        )
+        self.smooth_decel_delta_v2 = self.decel_delta_v2 * self.smooth_ratio
+
+    def limit_speed(self, speed, accel=None):
         speed2 = speed**2
         if speed2 < self.max_cruise_v2:
             self.max_cruise_v2 = speed2
             self.min_move_t = self.move_d / speed
-        self.accel = min(self.accel, accel)
-        self.delta_v2 = 2.0 * self.move_d * self.accel
-        self.smooth_delta_v2 = min(self.smooth_delta_v2, self.delta_v2)
+        if accel is not None:
+            self.accel = min(self.accel, accel)
+            self.decel = min(self.decel, accel)
+            self._update_deltas()
 
     def limit_xy_speed(
         self,
@@ -90,19 +176,123 @@ class Move:
             self.accel = accel
         else:
             self.accel = min(self.accel, accel)
-        self.delta_v2 = 2.0 * self.move_d * self.accel
+        self.decel = self._calc_decel(self.accel)
         if preserve_scv and self.accel > 0.0:
             scv2 = self.toolhead.square_corner_velocity**2
             self.junction_deviation = scv2 * (math.sqrt(2.0) - 1.0) / self.accel
-        if preserve_mcr:
-            self.smooth_delta_v2 = (
-                2.0
-                * self.move_d
-                * self.accel
-                * (1.0 - self.toolhead.min_cruise_ratio)
-            )
+        self._update_deltas(preserve_mcr=preserve_mcr)
+
+    def calc_accel_end_v2(self, start_v2, dist=None):
+        """Return max v^2 reachable from start_v2 after accelerating over dist."""
+        if dist is None:
+            dist = self.move_d
+        if dist <= 0.0:
+            return start_v2
+        bands = self._taper_bands
+        if bands is None:
+            return start_v2 + 2.0 * dist * self.accel
+        untapered = start_v2 + 2.0 * dist * self.accel
+        if untapered <= self._taper_v0_path2:
+            return untapered
+        rem_d = dist
+        cur_v2 = start_v2
+        inv_s2 = self._taper_inv_s2
+        accel = self.accel
+        for w_hi2_motor, ratio in bands:
+            hi_v2 = w_hi2_motor * inv_s2
+            if cur_v2 >= hi_v2:
+                continue
+            a_k = accel * ratio
+            max_dv2 = 2.0 * rem_d * a_k
+            span_v2 = hi_v2 - cur_v2
+            if max_dv2 <= span_v2:
+                return cur_v2 + max_dv2
+            rem_d -= span_v2 / (2.0 * a_k)
+            cur_v2 = hi_v2
+        return cur_v2 + 2.0 * rem_d * (accel * self._taper_min_ratio)
+
+    def calc_smoothed_accel_end_v2(self, start_v2):
+        return self.calc_accel_end_v2(start_v2, self.move_d * self.smooth_ratio)
+
+    def calc_accel_dist(self, start_v2, end_v2):
+        """Return exact distance required to accelerate from start_v2 to end_v2."""
+        if end_v2 <= start_v2:
+            return 0.0
+        bands = self._taper_bands
+        if bands is None or end_v2 <= self._taper_v0_path2:
+            return (end_v2 - start_v2) * (0.5 / self.accel)
+        dist = 0.0
+        cur_v2 = start_v2
+        inv_s2 = self._taper_inv_s2
+        accel = self.accel
+        for w_hi2_motor, ratio in bands:
+            hi_v2 = w_hi2_motor * inv_s2
+            if cur_v2 >= hi_v2:
+                continue
+            a_k = accel * ratio
+            if end_v2 <= hi_v2:
+                return dist + (end_v2 - cur_v2) / (2.0 * a_k)
+            dist += (hi_v2 - cur_v2) / (2.0 * a_k)
+            cur_v2 = hi_v2
+        return dist + (end_v2 - cur_v2) / (
+            2.0 * accel * self._taper_min_ratio
+        )
+
+    def calc_peak_v2(self, start_v2, end_v2, dist=None):
+        """Return triangular peak v^2 solving d_accel(start->v) + d_decel(v->end) = dist."""
+        if dist is None:
+            dist = self.move_d
+        accel = self.accel
+        decel = self.decel
+        bands = self._taper_bands
+        if bands is None:
+            if accel == decel:
+                return 0.5 * (start_v2 + end_v2 + 2.0 * dist * accel)
+            return (
+                decel * start_v2 + accel * (end_v2 + 2.0 * dist * decel)
+            ) / (accel + decel)
+        # Fast path when even the untapered peak stays below the taper knee
+        if accel == decel:
+            untapered_peak = 0.5 * (start_v2 + end_v2 + 2.0 * dist * accel)
         else:
-            self.smooth_delta_v2 = min(self.smooth_delta_v2, self.delta_v2)
+            untapered_peak = (
+                decel * start_v2 + accel * (end_v2 + 2.0 * dist * decel)
+            ) / (accel + decel)
+        if untapered_peak <= self._taper_v0_path2:
+            return untapered_peak
+        if end_v2 > start_v2:
+            lo_v2 = end_v2
+            used_d = self.calc_accel_dist(start_v2, end_v2)
+        elif start_v2 > end_v2:
+            lo_v2 = start_v2
+            used_d = (start_v2 - end_v2) * (0.5 / decel)
+        else:
+            lo_v2 = start_v2
+            used_d = 0.0
+        rem_d = dist - used_d
+        if rem_d <= 0.0:
+            return lo_v2
+        cur_v2 = lo_v2
+        inv_s2 = self._taper_inv_s2
+        for w_hi2_motor, ratio in bands:
+            hi_v2 = w_hi2_motor * inv_s2
+            if cur_v2 >= hi_v2:
+                continue
+            a_k = accel * ratio
+            inv_slope = (2.0 * a_k * decel) / (a_k + decel)
+            max_dv2 = rem_d * inv_slope
+            span_v2 = hi_v2 - cur_v2
+            if max_dv2 <= span_v2:
+                return cur_v2 + max_dv2
+            rem_d -= span_v2 / inv_slope
+            cur_v2 = hi_v2
+        a_tail = accel * self._taper_min_ratio
+        return cur_v2 + rem_d * ((2.0 * a_tail * decel) / (a_tail + decel))
+
+    def calc_smoothed_peak_v2(self, start_v2, end_v2):
+        return self.calc_peak_v2(
+            start_v2, end_v2, self.move_d * self.smooth_ratio
+        )
 
     def limit_next_junction_speed(self, speed):
         self.next_junction_v2 = min(self.next_junction_v2, speed**2)
@@ -125,7 +315,7 @@ class Move:
                 self.max_cruise_v2,
                 prev_move.max_cruise_v2,
                 prev_move.next_junction_v2,
-                prev_move.max_start_v2 + prev_move.delta_v2,
+                prev_move.calc_accel_end_v2(prev_move.max_start_v2),
             ]
             + ea_v2
         )
@@ -145,10 +335,15 @@ class Move:
             move_jd_v2 = R_jd * self.junction_deviation * self.accel
             pmove_jd_v2 = R_jd * prev_move.junction_deviation * prev_move.accel
             # Approximated circle must contact moves no further than mid-move
-            #   centripetal_v2 = .5 * self.move_d * self.accel * tan_theta_d2
+            #   centripetal_v2 = .5 * self.move_d * min(accel, decel) * tan_theta_d2
             quarter_tan_theta_d2 = 0.25 * sin_theta_d2 / cos_theta_d2
-            move_centripetal_v2 = self.delta_v2 * quarter_tan_theta_d2
-            pmove_centripetal_v2 = prev_move.delta_v2 * quarter_tan_theta_d2
+            move_centripetal_v2 = (
+                min(self.delta_v2, self.decel_delta_v2) * quarter_tan_theta_d2
+            )
+            pmove_centripetal_v2 = (
+                min(prev_move.delta_v2, prev_move.decel_delta_v2)
+                * quarter_tan_theta_d2
+            )
             geom_v2 = min(
                 move_jd_v2,
                 pmove_jd_v2,
@@ -190,6 +385,7 @@ class Move:
                             a_normal = calc_dir_a(nx, ny, nz)
                         else:
                             a_normal = min(self.accel, prev_move.accel)
+                        a_normal = min(a_normal, self.decel, prev_move.decel)
                         eff_ratio = min(
                             self.curve_accel_ratio,
                             prev_move.curve_accel_ratio,
@@ -211,24 +407,77 @@ class Move:
         # Apply limits
         self.max_start_v2 = max_start_v2
         self.max_smoothed_v2 = min(
-            max_start_v2, prev_move.max_smoothed_v2 + prev_move.smooth_delta_v2
+            max_start_v2,
+            prev_move.calc_smoothed_accel_end_v2(prev_move.max_smoothed_v2),
         )
 
     def set_junction(self, start_v2, cruise_v2, end_v2):
-        # Determine accel, cruise, and decel portions of the move distance
-        half_inv_accel = 0.5 / self.accel
-        accel_d = (cruise_v2 - start_v2) * half_inv_accel
-        decel_d = (cruise_v2 - end_v2) * half_inv_accel
-        cruise_d = self.move_d - accel_d - decel_d
         # Determine move velocities
         self.start_v = start_v = math.sqrt(start_v2)
         self.cruise_v = cruise_v = math.sqrt(cruise_v2)
         self.end_v = end_v = math.sqrt(end_v2)
-        # Determine time spent in each portion of move (time is the
-        # distance divided by average velocity)
-        self.accel_t = accel_d / ((start_v + cruise_v) * 0.5)
-        self.cruise_t = cruise_d / cruise_v
-        self.decel_t = decel_d / ((end_v + cruise_v) * 0.5)
+        # Determine accel, cruise, and decel portions of the move distance
+        bands = self._taper_bands
+        if (
+            bands is not None
+            and cruise_v2 > start_v2
+            and cruise_v2 > self._taper_v0_path2
+        ):
+            stages = []
+            cur_v2 = start_v2
+            cur_v = start_v
+            inv_s2 = self._taper_inv_s2
+            accel = self.accel
+            accel_d = 0.0
+            accel_t = 0.0
+            for w_hi2_motor, ratio in bands:
+                hi_v2 = w_hi2_motor * inv_s2
+                if cur_v2 >= hi_v2:
+                    continue
+                a_k = accel * ratio
+                if cruise_v2 <= hi_v2:
+                    dt = (cruise_v - cur_v) / a_k
+                    d_k = (cruise_v2 - cur_v2) * (0.5 / a_k)
+                    if dt > 0.0:
+                        stages.append((dt, cur_v, a_k))
+                        accel_t += dt
+                        accel_d += d_k
+                    cur_v2 = cruise_v2
+                    cur_v = cruise_v
+                    break
+                hi_v = math.sqrt(hi_v2)
+                dt = (hi_v - cur_v) / a_k
+                d_k = (hi_v2 - cur_v2) * (0.5 / a_k)
+                if dt > 0.0:
+                    stages.append((dt, cur_v, a_k))
+                    accel_t += dt
+                    accel_d += d_k
+                cur_v2 = hi_v2
+                cur_v = hi_v
+            if cur_v2 < cruise_v2:
+                a_tail = accel * self._taper_min_ratio
+                dt = (cruise_v - cur_v) / a_tail
+                d_k = (cruise_v2 - cur_v2) * (0.5 / a_tail)
+                if dt > 0.0:
+                    stages.append((dt, cur_v, a_tail))
+                    accel_t += dt
+                    accel_d += d_k
+            self.accel_stages = stages if stages else None
+            self.accel_t = accel_t
+        else:
+            self.accel_stages = None
+            accel_d = max(0.0, (cruise_v2 - start_v2) * (0.5 / self.accel))
+            self.accel_t = (
+                accel_d / ((start_v + cruise_v) * 0.5) if accel_d > 0.0 else 0.0
+            )
+        decel_d = max(0.0, (cruise_v2 - end_v2) * (0.5 / self.decel))
+        self.decel_t = (
+            decel_d / ((end_v + cruise_v) * 0.5) if decel_d > 0.0 else 0.0
+        )
+        cruise_d = self.move_d - accel_d - decel_d
+        if cruise_d < 0.0 and cruise_d > -1e-9:
+            cruise_d = 0.0
+        self.cruise_t = cruise_d / cruise_v if cruise_d > 0.0 else 0.0
 
 
 LOOKAHEAD_FLUSH_TIME = 0.250
@@ -265,14 +514,17 @@ class LookAheadQueue:
         next_end_v2 = next_smoothed_v2 = peak_cruise_v2 = 0.0
         for i in range(flush_count - 1, -1, -1):
             move = queue[i]
-            reachable_start_v2 = next_end_v2 + move.delta_v2
+            reachable_start_v2 = next_end_v2 + move.decel_delta_v2
             start_v2 = min(move.max_start_v2, reachable_start_v2)
-            reachable_smoothed_v2 = next_smoothed_v2 + move.smooth_delta_v2
+            reachable_smoothed_v2 = (
+                next_smoothed_v2 + move.smooth_decel_delta_v2
+            )
             smoothed_v2 = min(move.max_smoothed_v2, reachable_smoothed_v2)
             if smoothed_v2 < reachable_smoothed_v2:
                 # It's possible for this move to accelerate
                 if (
-                    smoothed_v2 + move.smooth_delta_v2 > next_smoothed_v2
+                    move.calc_smoothed_accel_end_v2(smoothed_v2)
+                    > next_smoothed_v2
                     or delayed
                 ):
                     # This move can decelerate or this is a full accel
@@ -282,7 +534,9 @@ class LookAheadQueue:
                         update_flush_count = False
                     peak_cruise_v2 = min(
                         move.max_cruise_v2,
-                        (smoothed_v2 + reachable_smoothed_v2) * 0.5,
+                        move.calc_smoothed_peak_v2(
+                            smoothed_v2, next_smoothed_v2
+                        ),
                     )
                     if delayed:
                         # Propagate peak_cruise_v2 to any delayed moves
@@ -296,7 +550,7 @@ class LookAheadQueue:
                         del delayed[:]
                 if not update_flush_count and i < flush_count:
                     cruise_v2 = min(
-                        (start_v2 + reachable_start_v2) * 0.5,
+                        move.calc_peak_v2(start_v2, next_end_v2),
                         move.max_cruise_v2,
                         peak_cruise_v2,
                     )
@@ -360,6 +614,45 @@ class ToolHead:
             "curve_max_angle", 45.0, minval=5.0, maxval=90.0
         )
         self.curve_max_angle_rad = math.radians(self.curve_max_angle)
+        self.max_decel = config.getfloat("max_decel", None, above=0.0)
+        default_decel_ratio = 1.0
+        if self.max_decel is not None and self.max_decel > self.max_accel:
+            default_decel_ratio = min(4.0, self.max_decel / self.max_accel)
+        self.decel_accel_ratio = config.getfloat(
+            "decel_accel_ratio",
+            default_decel_ratio,
+            above=0.0,
+            maxval=4.0,
+        )
+        self.accel_taper_start_velocity = config.getfloat(
+            "accel_taper_start_velocity", 0.0, minval=0.0
+        )
+        self.accel_taper_end_velocity = config.getfloat(
+            "accel_taper_end_velocity", 0.0, minval=0.0
+        )
+        self.accel_taper_min_ratio = config.getfloat(
+            "accel_taper_min_ratio", 1.0, above=0.0, maxval=1.0
+        )
+        self.accel_taper_segments = config.getint(
+            "accel_taper_segments",
+            DEFAULT_ACCEL_TAPER_SEGMENTS,
+            minval=1,
+            maxval=16,
+        )
+        if (
+            self.accel_taper_start_velocity > 0.0
+            and self.accel_taper_end_velocity > 0.0
+            and self.accel_taper_end_velocity <= self.accel_taper_start_velocity
+        ):
+            raise config.error(
+                "accel_taper_end_velocity (%.3f) must be greater than "
+                "accel_taper_start_velocity (%.3f)"
+                % (
+                    self.accel_taper_end_velocity,
+                    self.accel_taper_start_velocity,
+                )
+            )
+        self._taper_bands = None
         self.orig_cfg = {}
         self.orig_cfg["max_velocity"] = self.max_velocity
         self.orig_cfg["max_accel"] = self.max_accel
@@ -370,6 +663,15 @@ class ToolHead:
         )
         self.orig_cfg["curve_accel_ratio"] = self.curve_accel_ratio
         self.orig_cfg["curve_max_angle"] = self.curve_max_angle
+        self.orig_cfg["max_decel"] = self.max_decel
+        self.orig_cfg["decel_accel_ratio"] = self.decel_accel_ratio
+        self.orig_cfg["accel_taper_start_velocity"] = (
+            self.accel_taper_start_velocity
+        )
+        self.orig_cfg["accel_taper_end_velocity"] = (
+            self.accel_taper_end_velocity
+        )
+        self.orig_cfg["accel_taper_min_ratio"] = self.accel_taper_min_ratio
         self.junction_deviation = self.max_accel_to_decel = 0
         self._calc_junction_deviation()
         # Input stall detection
@@ -392,6 +694,9 @@ class ToolHead:
         )
         self.trapq = self.motion_queuing.allocate_trapq()
         self.trapq_append = self.motion_queuing.lookup_trapq_append()
+        self.trapq_append_asymmetric = (
+            self.motion_queuing.lookup_trapq_append_asymmetric()
+        )
         # Create kinematics class
         gcode = self.printer.lookup_object("gcode")
         self.Coord = gcode.Coord
@@ -464,6 +769,88 @@ class ToolHead:
                 self.print_time,
             )
 
+    def _append_move_to_trapq(self, next_move_time, move):
+        if move.accel_stages is None:
+            if move.decel == move.accel:
+                self.trapq_append(
+                    self.trapq,
+                    next_move_time,
+                    move.accel_t,
+                    move.cruise_t,
+                    move.decel_t,
+                    move.start_pos[0],
+                    move.start_pos[1],
+                    move.start_pos[2],
+                    move.axes_r[0],
+                    move.axes_r[1],
+                    move.axes_r[2],
+                    move.start_v,
+                    move.cruise_v,
+                    move.accel,
+                )
+            else:
+                self.trapq_append_asymmetric(
+                    self.trapq,
+                    next_move_time,
+                    move.accel_t,
+                    move.cruise_t,
+                    move.decel_t,
+                    move.start_pos[0],
+                    move.start_pos[1],
+                    move.start_pos[2],
+                    move.axes_r[0],
+                    move.axes_r[1],
+                    move.axes_r[2],
+                    move.start_v,
+                    move.cruise_v,
+                    move.accel,
+                    move.decel,
+                )
+            return
+        cur_t = next_move_time
+        sx, sy, sz = move.start_pos[0], move.start_pos[1], move.start_pos[2]
+        rx, ry, rz = move.axes_r[0], move.axes_r[1], move.axes_r[2]
+        for dt, v0, a_k in move.accel_stages:
+            self.trapq_append(
+                self.trapq,
+                cur_t,
+                dt,
+                0.0,
+                0.0,
+                sx,
+                sy,
+                sz,
+                rx,
+                ry,
+                rz,
+                v0,
+                v0 + a_k * dt,
+                a_k,
+            )
+            d_k = (v0 + 0.5 * a_k * dt) * dt
+            cur_t += dt
+            sx += rx * d_k
+            sy += ry * d_k
+            sz += rz * d_k
+        if move.cruise_t or move.decel_t:
+            self.trapq_append_asymmetric(
+                self.trapq,
+                cur_t,
+                0.0,
+                move.cruise_t,
+                move.decel_t,
+                sx,
+                sy,
+                sz,
+                rx,
+                ry,
+                rz,
+                move.cruise_v,
+                move.cruise_v,
+                move.accel,
+                move.decel,
+            )
+
     def _process_lookahead(self, lazy=False):
         moves = self.lookahead.flush(lazy=lazy)
         if not moves:
@@ -479,22 +866,7 @@ class ToolHead:
         with self.reactor.assert_no_pause():
             for move in moves:
                 if move.is_kinematic_move:
-                    self.trapq_append(
-                        self.trapq,
-                        next_move_time,
-                        move.accel_t,
-                        move.cruise_t,
-                        move.decel_t,
-                        move.start_pos[0],
-                        move.start_pos[1],
-                        move.start_pos[2],
-                        move.axes_r[0],
-                        move.axes_r[1],
-                        move.axes_r[2],
-                        move.start_v,
-                        move.cruise_v,
-                        move.accel,
-                    )
+                    self._append_move_to_trapq(next_move_time, move)
                 for e_index, ea in enumerate(self.extra_axes):
                     if move.axes_d[e_index + 3]:
                         ea.process_move(next_move_time, move, e_index + 3)
@@ -686,22 +1058,7 @@ class ToolHead:
         self._calc_print_time()
         start_time = end_time = self.print_time
         for move in moves:
-            self.trapq_append(
-                self.trapq,
-                end_time,
-                move.accel_t,
-                move.cruise_t,
-                move.decel_t,
-                move.start_pos[0],
-                move.start_pos[1],
-                move.start_pos[2],
-                move.axes_r[0],
-                move.axes_r[1],
-                move.axes_r[2],
-                move.start_v,
-                move.cruise_v,
-                move.accel,
-            )
+            self._append_move_to_trapq(end_time, move)
             end_time = end_time + move.accel_t + move.cruise_t + move.decel_t
         self.lookahead.reset()
         return start_time, end_time
@@ -759,6 +1116,11 @@ class ToolHead:
                 "curve_junction_deviation": self.curve_junction_deviation,
                 "curve_accel_ratio": self.curve_accel_ratio,
                 "curve_max_angle": self.curve_max_angle,
+                "max_decel": self.max_decel,
+                "decel_accel_ratio": self.decel_accel_ratio,
+                "accel_taper_start_velocity": self.accel_taper_start_velocity,
+                "accel_taper_end_velocity": self.accel_taper_end_velocity,
+                "accel_taper_min_ratio": self.accel_taper_min_ratio,
             }
         )
         return res
@@ -787,6 +1149,17 @@ class ToolHead:
         scv2 = self.square_corner_velocity**2
         self.junction_deviation = scv2 * (math.sqrt(2.0) - 1.0) / self.max_accel
         self.max_accel_to_decel = self.max_accel * (1.0 - self.min_cruise_ratio)
+        eff_end_v = (
+            self.accel_taper_end_velocity
+            if self.accel_taper_end_velocity > 0.0
+            else self.max_velocity
+        )
+        self._taper_bands = build_accel_taper_bands(
+            self.accel_taper_start_velocity,
+            eff_end_v,
+            self.accel_taper_min_ratio,
+            self.accel_taper_segments,
+        )
 
     def set_max_velocities(
         self,
@@ -797,6 +1170,11 @@ class ToolHead:
         curve_junction_deviation=None,
         curve_accel_ratio=None,
         curve_max_angle=None,
+        decel_accel_ratio=None,
+        max_decel=...,
+        accel_taper_start_velocity=None,
+        accel_taper_end_velocity=None,
+        accel_taper_min_ratio=None,
     ):
         if max_velocity is not None:
             self.max_velocity = max_velocity
@@ -813,6 +1191,16 @@ class ToolHead:
         if curve_max_angle is not None:
             self.curve_max_angle = curve_max_angle
             self.curve_max_angle_rad = math.radians(self.curve_max_angle)
+        if decel_accel_ratio is not None:
+            self.decel_accel_ratio = decel_accel_ratio
+        if max_decel is not ...:
+            self.max_decel = max_decel
+        if accel_taper_start_velocity is not None:
+            self.accel_taper_start_velocity = accel_taper_start_velocity
+        if accel_taper_end_velocity is not None:
+            self.accel_taper_end_velocity = accel_taper_end_velocity
+        if accel_taper_min_ratio is not None:
+            self.accel_taper_min_ratio = accel_taper_min_ratio
         self._calc_junction_deviation()
         return (
             self.max_velocity,
@@ -876,6 +1264,39 @@ class ToolHeadCommandHelper:
         curve_max_angle = gcmd.get_float(
             "CURVE_MAX_ANGLE", None, minval=5.0, maxval=90.0
         )
+        decel_accel_ratio = gcmd.get_float(
+            "DECEL_ACCEL_RATIO", None, above=0.0, maxval=4.0
+        )
+        max_decel_raw = gcmd.get_float("MAX_DECEL", None, minval=0.0)
+        max_decel_arg = (
+            ...
+            if max_decel_raw is None
+            else (None if max_decel_raw == 0.0 else max_decel_raw)
+        )
+        taper_start_v = gcmd.get_float(
+            "ACCEL_TAPER_START_VELOCITY", None, minval=0.0
+        )
+        taper_end_v = gcmd.get_float(
+            "ACCEL_TAPER_END_VELOCITY", None, minval=0.0
+        )
+        taper_min_ratio = gcmd.get_float(
+            "ACCEL_TAPER_MIN_RATIO", None, above=0.0, maxval=1.0
+        )
+        eff_start = (
+            taper_start_v
+            if taper_start_v is not None
+            else self.toolhead.accel_taper_start_velocity
+        )
+        eff_end = (
+            taper_end_v
+            if taper_end_v is not None
+            else self.toolhead.accel_taper_end_velocity
+        )
+        if eff_start > 0.0 and eff_end > 0.0 and eff_end <= eff_start:
+            raise gcmd.error(
+                "ACCEL_TAPER_END_VELOCITY (%.3f) must be greater than "
+                "ACCEL_TAPER_START_VELOCITY (%.3f)" % (eff_end, eff_start)
+            )
         kin = self.toolhead.get_kinematics()
         mv, ma, scv, mcr = self.toolhead.set_max_velocities(
             max_velocity,
@@ -885,6 +1306,11 @@ class ToolHeadCommandHelper:
             curve_junction_deviation=curve_jd,
             curve_accel_ratio=curve_accel_ratio,
             curve_max_angle=curve_max_angle,
+            decel_accel_ratio=decel_accel_ratio,
+            max_decel=max_decel_arg,
+            accel_taper_start_velocity=taper_start_v,
+            accel_taper_end_velocity=taper_end_v,
+            accel_taper_min_ratio=taper_min_ratio,
         )
         msg = [
             "max_velocity: %.6f" % mv,
@@ -949,6 +1375,33 @@ class ToolHeadCommandHelper:
                     "curve_max_angle: %.3f" % self.toolhead.curve_max_angle,
                 )
             )
+        if (
+            self.toolhead.decel_accel_ratio != 1.0
+            or self.toolhead.max_decel is not None
+            or decel_accel_ratio is not None
+            or max_decel_raw is not None
+        ):
+            msg.append(
+                "decel_accel_ratio: %.6f" % self.toolhead.decel_accel_ratio
+            )
+            if self.toolhead.max_decel is not None:
+                msg.append("max_decel: %.6f" % self.toolhead.max_decel)
+        if (
+            self.toolhead.accel_taper_start_velocity > 0.0
+            or taper_start_v is not None
+            or taper_end_v is not None
+            or taper_min_ratio is not None
+        ):
+            msg.extend(
+                (
+                    "accel_taper_start_velocity: %.3f"
+                    % self.toolhead.accel_taper_start_velocity,
+                    "accel_taper_end_velocity: %.3f"
+                    % self.toolhead.accel_taper_end_velocity,
+                    "accel_taper_min_ratio: %.6f"
+                    % self.toolhead.accel_taper_min_ratio,
+                )
+            )
 
         if get_danger_options().log_velocity_limit_changes:
             self.printer.set_rollover_info(
@@ -962,6 +1415,11 @@ class ToolHeadCommandHelper:
                 and curve_jd is None
                 and curve_accel_ratio is None
                 and curve_max_angle is None
+                and decel_accel_ratio is None
+                and max_decel_raw is None
+                and taper_start_v is None
+                and taper_end_v is None
+                and taper_min_ratio is None
             ):
                 gcmd.respond_info("\n".join(msg), log=False)
 
@@ -980,6 +1438,15 @@ class ToolHeadCommandHelper:
             ),
             curve_accel_ratio=orig_cfg.get("curve_accel_ratio", 0.5),
             curve_max_angle=orig_cfg.get("curve_max_angle", 45.0),
+            decel_accel_ratio=orig_cfg.get("decel_accel_ratio", 1.0),
+            max_decel=orig_cfg.get("max_decel", None),
+            accel_taper_start_velocity=orig_cfg.get(
+                "accel_taper_start_velocity", 0.0
+            ),
+            accel_taper_end_velocity=orig_cfg.get(
+                "accel_taper_end_velocity", 0.0
+            ),
+            accel_taper_min_ratio=orig_cfg.get("accel_taper_min_ratio", 1.0),
         )
         msg = [
             "max_velocity: %.6f" % mv,
@@ -1026,6 +1493,26 @@ class ToolHeadCommandHelper:
                     "curve_accel_ratio: %.6f"
                     % self.toolhead.curve_accel_ratio,
                     "curve_max_angle: %.3f" % self.toolhead.curve_max_angle,
+                )
+            )
+        if (
+            self.toolhead.decel_accel_ratio != 1.0
+            or self.toolhead.max_decel is not None
+        ):
+            msg.append(
+                "decel_accel_ratio: %.6f" % self.toolhead.decel_accel_ratio
+            )
+            if self.toolhead.max_decel is not None:
+                msg.append("max_decel: %.6f" % self.toolhead.max_decel)
+        if self.toolhead.accel_taper_start_velocity > 0.0:
+            msg.extend(
+                (
+                    "accel_taper_start_velocity: %.3f"
+                    % self.toolhead.accel_taper_start_velocity,
+                    "accel_taper_end_velocity: %.3f"
+                    % self.toolhead.accel_taper_end_velocity,
+                    "accel_taper_min_ratio: %.6f"
+                    % self.toolhead.accel_taper_min_ratio,
                 )
             )
         if get_danger_options().log_velocity_limit_changes:

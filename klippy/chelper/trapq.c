@@ -116,13 +116,16 @@ trapq_add_move(struct trapq *tq, struct move *m)
     tail_sentinel->print_time = 0.;
 }
 
-// Fill and add a move to the trapezoid velocity queue
+// Fill and add a move with independent accel and decel magnitudes to the
+// trapezoid velocity queue
 void __visible
-trapq_append(struct trapq *tq, double print_time
-             , double accel_t, double cruise_t, double decel_t
-             , double start_pos_x, double start_pos_y, double start_pos_z
-             , double axes_r_x, double axes_r_y, double axes_r_z
-             , double start_v, double cruise_v, double accel)
+trapq_append_asymmetric(struct trapq *tq, double print_time
+                        , double accel_t, double cruise_t, double decel_t
+                        , double start_pos_x, double start_pos_y
+                        , double start_pos_z
+                        , double axes_r_x, double axes_r_y, double axes_r_z
+                        , double start_v, double cruise_v
+                        , double accel, double decel)
 {
     struct coord start_pos = { .x=start_pos_x, .y=start_pos_y, .z=start_pos_z };
     struct coord axes_r = { .x=axes_r_x, .y=axes_r_y, .z=axes_r_z };
@@ -157,11 +160,25 @@ trapq_append(struct trapq *tq, double print_time
         m->print_time = print_time;
         m->move_t = decel_t;
         m->start_v = cruise_v;
-        m->half_accel = -.5 * accel;
+        m->half_accel = -.5 * decel;
         m->start_pos = start_pos;
         m->axes_r = axes_r;
         trapq_add_move(tq, m);
     }
+}
+
+// Fill and add a move to the trapezoid velocity queue
+void __visible
+trapq_append(struct trapq *tq, double print_time
+             , double accel_t, double cruise_t, double decel_t
+             , double start_pos_x, double start_pos_y, double start_pos_z
+             , double axes_r_x, double axes_r_y, double axes_r_z
+             , double start_v, double cruise_v, double accel)
+{
+    trapq_append_asymmetric(tq, print_time, accel_t, cruise_t, decel_t
+                            , start_pos_x, start_pos_y, start_pos_z
+                            , axes_r_x, axes_r_y, axes_r_z
+                            , start_v, cruise_v, accel, accel);
 }
 
 // Expire any moves older than `print_time` from the trapezoid velocity queue

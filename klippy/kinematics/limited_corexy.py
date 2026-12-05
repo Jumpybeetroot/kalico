@@ -224,16 +224,13 @@ class LimitedCoreXYKinematics(corexy.CoreXYKinematics):
             rx, ry, 0.0, toolhead_max_accel=th_max_a
         )
         allow_inc = self.accel_envelope == "box" and self.scale_per_axis
-        if self.preserve_xy_scv or allow_inc:
-            move.limit_xy_speed(
-                max_v,
-                xy_a,
-                preserve_scv=self.preserve_xy_scv,
-                preserve_mcr=self.preserve_xy_scv,
-                allow_accel_increase=allow_inc,
-            )
-        else:
-            move.limit_speed(max_v, xy_a)
+        move.limit_xy_speed(
+            max_v,
+            xy_a,
+            preserve_scv=self.preserve_xy_scv,
+            preserve_mcr=self.preserve_xy_scv,
+            allow_accel_increase=allow_inc,
+        )
         if abs(rz) > EPSILON:
             z_ratio = move_d / abs(move.axes_d[2])
             move.limit_speed(

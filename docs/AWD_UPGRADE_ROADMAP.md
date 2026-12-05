@@ -119,7 +119,7 @@ Each stage lists **what the software feature does**, **what hardware capabilitie
 
 ## Deferred Backlog — Next Software & Bring-Up Workstreams
 
-Workstreams **1–3** (curvature-aware junction planning, CoreXY `accel_envelope: box`, sagitta-bounded arcs, zero-stop $C^2$ quintic input-smoother crossfading, lagged-hotend MPC filament lookahead, Arachne width-change & volumetric flow caps) and **4A** (dual-table `ft[0]`/`ft[1]` playback in `position_equalizer` + zero-extra-SPI velocity-scheduled field weakening in `0x65[15:0]` under vector burst safety) are implemented and SIL-verified. The following items are intentionally deferred for follow-up PRs:
+Workstreams **1–3** (curvature-aware junction planning, CoreXY `accel_envelope: box`, sagitta-bounded arcs, zero-stop $C^2$ quintic input-smoother crossfading, lagged-hotend MPC filament lookahead, Arachne width-change & volumetric flow caps), **4A** (dual-table `ft[0]`/`ft[1]` playback in `position_equalizer` + zero-extra-SPI velocity-scheduled field weakening in `0x65[15:0]` under vector burst safety), and **4D** (asymmetric accel-vs-braking limits `decel_accel_ratio`/`max_decel` via `trapq_append_asymmetric` + motor-speed-scaled piecewise velocity-tapered acceleration `accel_taper_*` in `toolhead.py`, `extruder.py`, `manual_stepper.py`, and `[feature_accel]`) are implemented and SIL-verified. The following items are intentionally deferred for follow-up PRs:
 
 ### Software Motion-Planning & Control Backlog
 1. **Workstream 4B — Blended Retract + Ramp / Spiral Z-Hop (`klippy/extras/firmware_retraction.py`):**
@@ -128,9 +128,6 @@ Workstreams **1–3** (curvature-aware junction planning, CoreXY `accel_envelope
 2. **Workstream 4C — Position-Side Kelvin–Voigt Stretch Inverse Benchmark (`klippy/chelper/kin_shaper.c`):**
    - Benchmark a position-side Kelvin–Voigt stretch inverse against the current static 2nd-order belt-stretch pre-lead across 2D fine-detail `--paths` and dual-mode (`--second-mode`) spectra in `scripts/sim_awd_corexy.py`.
    - Ship only if it beats the current inverse smoother cleanly on worst-case corner rounding + ringing across `±5%` frequency spread without increasing motor-side L1 accel spikes.
-3. **Workstream 4D — Velocity-Dependent & Asymmetric Accel-vs-Braking Limits (`klippy/toolhead.py`, `klippy/chelper/trapq.c`):**
-   - Exploit torque-speed asymmetry: at high speed, back-EMF opposes acceleration ($v_q = R i_q + \omega_e \psi_f$) but *assists* braking ($i_q < 0$), leaving higher braking torque headroom than acceleration torque headroom.
-   - Add opt-in velocity-tapered acceleration and separate `max_decel` / braking-boost limits so corners stay sharp at low/mid speed while high-speed moves remain cleanly inside the 48 V FOC or open-loop torque-speed envelope without stepping down global `max_accel`.
 
 ### Pre-Production Hardware Bring-Up & Verification Backlog
 1. **Ouroboros STM32H723 Flash & Real-Bus Verification:**

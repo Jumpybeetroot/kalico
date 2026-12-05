@@ -33,6 +33,9 @@ class ManualStepper:
         self.motion_queuing = self.printer.load_object(config, "motion_queuing")
         self.trapq = self.motion_queuing.allocate_trapq()
         self.trapq_append = self.motion_queuing.lookup_trapq_append()
+        self.trapq_append_asymmetric = (
+            self.motion_queuing.lookup_trapq_append_asymmetric()
+        )
         self.rail.setup_itersolve("cartesian_stepper_alloc", b"x")
         self.rail.set_trapq(self.trapq)
         # Registered with toolhead as an axtra axis
@@ -191,24 +194,88 @@ class ManualStepper:
         axis_r = move.axes_r[ea_index]
         start_pos = move.start_pos[ea_index]
         accel = move.accel * axis_r
+        decel = getattr(move, "decel", move.accel) * axis_r
         start_v = move.start_v * axis_r
         cruise_v = move.cruise_v * axis_r
-        self.trapq_append(
-            self.trapq,
-            print_time,
-            move.accel_t,
-            move.cruise_t,
-            move.decel_t,
-            start_pos,
-            0.0,
-            0.0,
-            1.0,
-            0.0,
-            0.0,
-            start_v,
-            cruise_v,
-            accel,
-        )
+        accel_stages = getattr(move, "accel_stages", None)
+        if accel_stages is None:
+            if decel == accel:
+                self.trapq_append(
+                    self.trapq,
+                    print_time,
+                    move.accel_t,
+                    move.cruise_t,
+                    move.decel_t,
+                    start_pos,
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    start_v,
+                    cruise_v,
+                    accel,
+                )
+            else:
+                self.trapq_append_asymmetric(
+                    self.trapq,
+                    print_time,
+                    move.accel_t,
+                    move.cruise_t,
+                    move.decel_t,
+                    start_pos,
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    start_v,
+                    cruise_v,
+                    accel,
+                    decel,
+                )
+        else:
+            cur_t = print_time
+            cur_pos = start_pos
+            for dt, v0, a_k in accel_stages:
+                sv0 = v0 * axis_r
+                sa_k = a_k * axis_r
+                self.trapq_append(
+                    self.trapq,
+                    cur_t,
+                    dt,
+                    0.0,
+                    0.0,
+                    cur_pos,
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    sv0,
+                    sv0 + sa_k * dt,
+                    sa_k,
+                )
+                cur_pos += (sv0 + 0.5 * sa_k * dt) * dt
+                cur_t += dt
+            if move.cruise_t or move.decel_t:
+                self.trapq_append_asymmetric(
+                    self.trapq,
+                    cur_t,
+                    0.0,
+                    move.cruise_t,
+                    move.decel_t,
+                    cur_pos,
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    cruise_v,
+                    cruise_v,
+                    accel,
+                    decel,
+                )
         self.commanded_pos = move.end_pos[ea_index]
 
     def check_move(self, move, ea_index):

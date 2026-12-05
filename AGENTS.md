@@ -23,7 +23,7 @@ For detailed simulator studies, trade-off tables, and multi-mode smoother analys
 | `src/spicmds.c`, `src/stepper.c` | `spidev_transfer_tmc4671_read()` (500 ns post-address pause), `kalico_spi_active` collision counter, `awd_absolute_target_position_ptr`. |
 | `klippy/extras/tmc4671_sync.py`, `tmc4671_ff_table.py`, `kalico_follower_stepper.py` | Host `[tmc4671_sync]`, Follower trapq unlink/relink, SPI pause/resume wrappers, host feedforward table generator (`PlannedLoad`, `FFTableGenerator`, `FFTableSender`), `SYNC_START`/`STOP`/`TUNE`/`DUMP_SYNC`/`SPI_TEST`. |
 | `klippy/extras/tmc4671*.py`, `foc_motor.py` | Modular TMC4671 FOC driver (`andrewmcgr/tmc-4671` `8f2953e7`) with AWD `get_spi_oid()`, zero-SPI `get_status()`, named-register biquad writes, and `wait_moves()`. |
-| `klippy/chelper/{itersolve.c,kin_shaper.c}` | `itersolve_sample_positions()` and map-scaled belt-stretch smoother (`input_shaper_set_stretch_params`, `input_shaper_set_stretch_map`). |
+| `klippy/chelper/{itersolve.c,kin_shaper.c,trapq.c}` | `itersolve_sample_positions()`, map-scaled belt-stretch smoother & zero-stop $C^2$ shaper crossfade, and `trapq_append_asymmetric()` for asymmetric accel/decel & velocity-tapered ramps. |
 | `klippy/extras/{shaper_defs,shaper_calibrate,usable_accel,extruder_smoother}.py` | `smooth_flatness{,_zvd,_ei}`, `INPUT_SMOOTHERS`, `INVERSE_MODEL_SMOOTHERS`, `freq_spread` worst-case scoring, `USABLE_ACCEL=1` report, exact physical nozzle kernels. |
 | `klippy/extras/{belt_frequency_map,belt_frequency_check,belt_ring_test,ring_analysis}.py` | Bilinear `1/f²` bed belt-frequency map, pre-print drift check, `CORNER_RING_TEST`, `BELT_STRETCH_CALIBRATE`, ring fitting, mode split, `second_mode_share`. |
 | `scripts/{sim_awd_corexy,analyze_awd_resonances,analyze_belt_modes}.py` | 25 kHz coupled AWD physics + compiled C simulator (`--damping/--machines/--stretch/--feedforward/--chain/--paths/--second-mode`), `TEST_RESONANCES` CSV & dual-accelerometer mode analyzers. |
@@ -91,11 +91,12 @@ For detailed simulator studies, trade-off tables, and multi-mode smoother analys
 
 ```bash
 # 1. Host Python + C-compiled ISR, chelper & randomized planner fuzz tests (.venv has PrintDB installed)
-.venv/bin/pytest --noconftest test/test_curve_planner.py test/test_shaper_blend_and_thermal.py \
-    test/test_planner_invariants_fuzz.py test/test_feature_accel.py test/test_tmc4671_*.py \
-    test/test_smooth_flatness.py test/test_awd_host_boot.py test/test_belt_*.py \
-    test/test_usable_accel.py test/test_ring_analysis.py test/test_sim_*.py \
-    test/test_convex_smoother.py test/test_cpap_lookahead.py -v
+.venv/bin/pytest --noconftest test/test_asymmetric_taper_planner.py test/test_curve_planner.py \
+    test/test_shaper_blend_and_thermal.py test/test_planner_invariants_fuzz.py \
+    test/test_feature_accel.py test/test_tmc4671_*.py test/test_smooth_flatness.py \
+    test/test_awd_host_boot.py test/test_belt_*.py test/test_usable_accel.py \
+    test/test_ring_analysis.py test/test_sim_*.py test/test_convex_smoother.py \
+    test/test_cpap_lookahead.py -v
 
 # 2. Pre-hardware PrintSim SIL/FIL + real-klippy Motion-Planner A/B Pareto Gate (requires ../printsim)
 python3 scripts/run_printsim_sil_gate.py --fleet --html /tmp/kalico_planner_ab.html

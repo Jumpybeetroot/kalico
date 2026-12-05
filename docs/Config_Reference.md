@@ -264,6 +264,37 @@ max_accel:
 #   Exterior turn angle (in degrees, 5.0 to 90.0) above which junctions
 #   fall back completely to strict square_corner_velocity. Default is
 #   45.0.
+#decel_accel_ratio: 1.0
+#   Optional multiplier (0.0 < ratio <= 4.0) applied to XY move
+#   acceleration to determine braking deceleration (exploiting back-EMF
+#   torque asymmetry where braking headroom exceeds acceleration headroom
+#   at speed). Scales proportionally with M204 / SET_VELOCITY_LIMIT ACCEL
+#   and never increases Z-axis, extrude-only, or sharp-corner SCV limits.
+#   When max_decel is configured above max_accel and decel_accel_ratio is
+#   omitted, defaults to min(4.0, max_decel / max_accel). Default is 1.0
+#   (symmetric accel and decel).
+#max_decel:
+#   Optional hard upper ceiling (in mm/s^2) on XY braking deceleration.
+#   When omitted, braking is bounded by move_accel * decel_accel_ratio.
+#accel_taper_start_velocity: 0.0
+#   Optional motor-side knee velocity (in mm/s) above which XY
+#   acceleration tapers down across conservative piecewise-constant
+#   velocity bands to stay inside the motor torque-speed / bus-voltage
+#   envelope while preserving full low-speed corner acceleration. On
+#   CoreXY, diagonal moves scale by max(|rx+ry|, |rx-ry|) so motor speed
+#   is tracked accurately on 45-degree diagonals. Default is 0.0
+#   (disabled).
+#accel_taper_end_velocity: 0.0
+#   Motor-side velocity (in mm/s) at which tapered acceleration reaches
+#   accel_taper_min_ratio * accel. Must exceed accel_taper_start_velocity
+#   when non-zero; 0.0 tracks max_velocity. Default is 0.0.
+#accel_taper_min_ratio: 1.0
+#   Fraction (0.0 < ratio <= 1.0) of XY acceleration remaining at and
+#   above accel_taper_end_velocity. Default is 1.0 (no taper).
+#accel_taper_segments: 4
+#   Number of conservative piecewise-constant velocity bands (1 to 16)
+#   used to discretize the acceleration taper between
+#   accel_taper_start_velocity and accel_taper_end_velocity. Default is 4.
 ```
 
 ### [stepper]

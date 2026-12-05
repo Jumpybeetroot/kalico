@@ -19,7 +19,7 @@ import pytest
 from klippy.extras import gcode_arcs, shaper_defs
 from klippy.kinematics import extruder as kin_extruder
 from klippy.kinematics import limited_corexy
-from klippy.toolhead import LookAheadQueue, Move
+from klippy.toolhead import LookAheadQueue, Move, build_accel_taper_bands
 
 REPO = pathlib.Path(__file__).parents[1]
 CHELPER = REPO / "klippy" / "chelper"
@@ -114,6 +114,12 @@ class _MockToolHeadForFuzz:
         inst_width_v=4.0,
         max_extrude_flow=50.0,
         filament_diameter=1.75,
+        decel_accel_ratio=1.0,
+        max_decel=None,
+        taper_start_v=0.0,
+        taper_end_v=0.0,
+        taper_min_ratio=1.0,
+        taper_segments=4,
     ):
         self.kin = kin
         self.kin._toolhead = self
@@ -127,6 +133,23 @@ class _MockToolHeadForFuzz:
         self.curve_accel_ratio = float(curve_accel_ratio)
         self.curve_max_angle = float(curve_max_angle)
         self.curve_max_angle_rad = math.radians(self.curve_max_angle)
+        self.decel_accel_ratio = float(decel_accel_ratio)
+        self.max_decel = None if max_decel is None else float(max_decel)
+        self.accel_taper_start_velocity = float(taper_start_v)
+        self.accel_taper_end_velocity = float(taper_end_v)
+        self.accel_taper_min_ratio = float(taper_min_ratio)
+        self.accel_taper_segments = int(taper_segments)
+        eff_end = (
+            self.accel_taper_end_velocity
+            if self.accel_taper_end_velocity > 0.0
+            else self.max_velocity
+        )
+        self._taper_bands = build_accel_taper_bands(
+            self.accel_taper_start_velocity,
+            eff_end,
+            self.accel_taper_min_ratio,
+            self.accel_taper_segments,
+        )
         self.requested_accel_to_decel = self.max_accel * (1.0 - self.min_cruise_ratio)
         self.junction_deviation = 0.0
         self.max_accel_to_decel = 0.0
@@ -287,9 +310,26 @@ def _run_lookahead_and_verify_moves(th, moves_spec, *, check_envelope=True):
             assert math.isfinite(val), f"Move {idx} {val_name}={val} not finite"
             assert val >= -1e-12, f"Move {idx} {val_name}={val} < 0"
 
-        # 2. Exact trapezoidal distance conservation
+        # 2. Exact trapezoidal / piecewise-tapered distance conservation
+        if mv.accel_stages is not None:
+            accel_d = 0.0
+            stage_t = 0.0
+            cur_v = mv.start_v
+            for dt_s, v0_s, a_s in mv.accel_stages:
+                assert dt_s > 0.0
+                assert abs(v0_s - cur_v) <= 1e-6, (
+                    f"Move {idx} stage discontinuity: {v0_s} vs {cur_v}"
+                )
+                assert a_s <= mv.accel + 1e-3
+                accel_d += (v0_s + 0.5 * a_s * dt_s) * dt_s
+                stage_t += dt_s
+                cur_v = v0_s + a_s * dt_s
+            assert abs(cur_v - mv.cruise_v) <= 1e-6
+            assert abs(stage_t - mv.accel_t) <= 1e-9
+        else:
+            accel_d = 0.5 * (mv.start_v + mv.cruise_v) * mv.accel_t
         d_int = (
-            0.5 * (mv.start_v + mv.cruise_v) * mv.accel_t
+            accel_d
             + mv.cruise_v * mv.cruise_t
             + 0.5 * (mv.cruise_v + mv.end_v) * mv.decel_t
         )
@@ -303,13 +343,13 @@ def _run_lookahead_and_verify_moves(th, moves_spec, *, check_envelope=True):
         assert mv.start_v <= max_v + 1e-6
         assert mv.end_v <= max_v + 1e-6
 
-        # 4. Ramp acceleration matches mv.accel (never overshoots)
+        # 4. Ramp acceleration matches mv.accel / mv.decel (never overshoots)
         if mv.accel_t > 1e-9:
             a_eff = (mv.cruise_v - mv.start_v) / mv.accel_t
             assert a_eff <= mv.accel + 1e-3
         if mv.decel_t > 1e-9:
             d_eff = (mv.cruise_v - mv.end_v) / mv.decel_t
-            assert d_eff <= mv.accel + 1e-3
+            assert d_eff <= mv.decel + 1e-3
 
         # 5. Exact junction velocity continuity between consecutive moves
         if prev is not None:
@@ -331,7 +371,9 @@ def _run_lookahead_and_verify_moves(th, moves_spec, *, check_envelope=True):
             ax_comp = abs(rx) * mv.accel
             ay_comp = abs(ry) * mv.accel
             az_comp = abs(rz) * mv.accel
+            az_decel = abs(rz) * mv.decel
             assert az_comp <= kin.max_z_accel + 1e-2, f"Z accel exceeded: {az_comp}"
+            assert az_decel <= kin.max_z_accel + 1e-2, f"Z decel exceeded: {az_decel}"
             assert abs(rz) * mv.cruise_v <= kin.max_z_velocity + 1e-4, "Z vel exceeded"
 
             if kin.accel_envelope == "box":
@@ -448,6 +490,101 @@ def test_fuzz_randomized_3d_polylines_and_extrusion_invariants(envelope, curve_j
 
     processed = _run_lookahead_and_verify_moves(th, moves_spec, check_envelope=True)
     assert len(processed) >= 500
+
+
+@pytest.mark.parametrize("decel_ratio", [0.65, 1.35, 1.75])
+@pytest.mark.parametrize("taper_on", [False, True])
+def test_fuzz_asymmetric_decel_and_velocity_taper_invariants(decel_ratio, taper_on):
+    """500 randomized moves with asymmetric braking and velocity-tapered accel obey all invariants."""
+    rng = random.Random(20261205 + int(decel_ratio * 100) + (999 if taper_on else 0))
+    kin = _make_limited_corexy(
+        accel_envelope="box",
+        max_x_accel=65000.0,
+        max_y_accel=42000.0,
+        max_motor_x_accel=85000.0,
+        max_motor_y_accel=60000.0,
+        preserve_xy_scv=True,
+    )
+    v0 = 320.0 if taper_on else 0.0
+    v1 = 850.0 if taper_on else 0.0
+    rho = 0.40 if taper_on else 1.0
+    th = _MockToolHeadForFuzz(
+        kin,
+        max_velocity=850.0,
+        max_accel=55000.0,
+        mcr=0.15,
+        curve_jd=0.025,
+        curve_accel_ratio=0.45,
+        curve_max_angle=45.0,
+        inst_corner_v=1.0,
+        inst_width_v=4.0,
+        max_extrude_flow=60.0,
+        decel_accel_ratio=decel_ratio,
+        max_decel=80000.0 if decel_ratio > 1.5 else None,
+        taper_start_v=v0,
+        taper_end_v=v1,
+        taper_min_ratio=rho,
+        taper_segments=4,
+    )
+
+    x, y, z, e = 150.0, 150.0, 1.0, 0.0
+    heading = 0.0
+    moves_spec = []
+    for _ in range(500):
+        mode = rng.random()
+        if mode < 0.30:
+            # Long high-speed travel moves that cross the velocity taper knee
+            dx = rng.uniform(-90.0, 90.0)
+            dy = rng.uniform(-90.0, 90.0)
+            dz = 0.0
+            de = 0.0
+            spd = rng.uniform(450.0, 850.0)
+        elif mode < 0.65:
+            # Smooth curves & collinear speed ramps
+            heading += math.radians(rng.uniform(-18.0, 18.0))
+            step = rng.uniform(1.0, 25.0)
+            dx = step * math.cos(heading)
+            dy = step * math.sin(heading)
+            dz = rng.uniform(-0.03, 0.03) * step if rng.random() < 0.25 else 0.0
+            de = step * rng.uniform(0.02, 0.07)
+            spd = rng.uniform(150.0, 750.0)
+        elif mode < 0.88:
+            # Sharp corners & short infill reversals
+            heading += math.radians(rng.choice([45.0, 90.0, -90.0, 180.0]))
+            step = rng.uniform(0.3, 35.0)
+            dx = step * math.cos(heading)
+            dy = step * math.sin(heading)
+            dz = rng.uniform(-0.5, 0.5) if rng.random() < 0.2 else 0.0
+            de = step * 0.03 if rng.random() < 0.6 else 0.0
+            spd = rng.uniform(100.0, 850.0)
+        else:
+            # Pure retract / unretract
+            dx = dy = dz = 0.0
+            de = rng.choice([-0.8, 0.8])
+            spd = rng.uniform(30.0, 80.0)
+
+        nx = min(290.0, max(10.0, x + dx))
+        ny = min(290.0, max(10.0, y + dy))
+        nz = min(200.0, max(0.2, z + dz))
+        ne = e + de
+        if abs(nx - x) + abs(ny - y) + abs(nz - z) + abs(ne - e) < 1e-6:
+            continue
+        x, y, z, e = nx, ny, nz, ne
+        moves_spec.append(([x, y, z, e], spd))
+
+    processed = _run_lookahead_and_verify_moves(th, moves_spec, check_envelope=True)
+    assert len(processed) >= 400
+    if taper_on:
+        tapered_moves = [m for m in processed if m.accel_stages is not None]
+        assert len(tapered_moves) >= 10
+        for mv in tapered_moves:
+            scale = kin.calc_taper_speed_scale(mv.axes_r[0], mv.axes_r[1], mv.axes_r[2])
+            for dt_s, v0_s, a_s in mv.accel_stages:
+                v_hi_motor = (v0_s + a_s * dt_s) * scale
+                if v_hi_motor > v0 + 1e-6:
+                    frac = min(1.0, (v_hi_motor - v0) / (v1 - v0))
+                    a_env = mv.accel * (1.0 - (1.0 - rho) * frac)
+                    assert a_s <= a_env + 1e-2
 
 
 def test_fuzz_adaptive_arc_tolerance_sagitta_and_conservation():

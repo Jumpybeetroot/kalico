@@ -104,6 +104,9 @@ class CoreXYKinematics:
             self.max_z_velocity * z_ratio, self.max_z_accel * z_ratio
         )
 
+    def calc_taper_speed_scale(self, rx, ry, rz=0.0):
+        return max(abs(rx + ry), abs(rx - ry))
+
     def get_status(self, eventtime):
         axes = [a for a, (l, h) in zip("xyz", self.limits) if l <= h]
         return {

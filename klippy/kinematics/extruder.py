@@ -490,6 +490,9 @@ class PrinterExtruder:
         self.motion_queuing = self.printer.load_object(config, "motion_queuing")
         self.trapq = self.motion_queuing.allocate_trapq()
         self.trapq_append = self.motion_queuing.lookup_trapq_append()
+        self.trapq_append_asymmetric = (
+            self.motion_queuing.lookup_trapq_append_asymmetric()
+        )
 
         # Setup extruder stepper
         self.extruder_steppers = []
@@ -624,10 +627,10 @@ class PrinterExtruder:
         if (
             self.max_extrude_flow > 0.0
             and axis_r > 0.0
-            and (move.axes_d[0] or move.axes_d[1])
+            and move.is_kinematic_move
         ):
             max_flow_v = self.max_extrude_flow / (axis_r * self.filament_area)
-            move.limit_speed(max_flow_v, move.accel)
+            move.limit_speed(max_flow_v, None)
 
     def calc_junction(self, prev_move, move, ea_index):
         prev_r = prev_move.axes_r[ea_index]
@@ -646,6 +649,7 @@ class PrinterExtruder:
         axis_r = move.axes_r[ea_index]
         abs_axis_r = abs(axis_r)
         accel = move.accel * abs_axis_r
+        decel = getattr(move, "decel", move.accel) * abs_axis_r
         start_v = move.start_v * abs_axis_r
         cruise_v = move.cruise_v * abs_axis_r
         extr_pos = self.last_position
@@ -655,22 +659,88 @@ class PrinterExtruder:
         else:
             # Extrude-only move, do not apply pressure advance
             extr_r = [0.0, 0.0, axis_r]
-        self.trapq_append(
-            self.trapq,
-            print_time,
-            move.accel_t,
-            move.cruise_t,
-            move.decel_t,
-            extr_pos[0],
-            extr_pos[1],
-            extr_pos[2],
-            extr_r[0],
-            extr_r[1],
-            extr_r[2],
-            start_v,
-            cruise_v,
-            accel,
-        )
+        accel_stages = getattr(move, "accel_stages", None)
+        if accel_stages is None:
+            if decel == accel:
+                self.trapq_append(
+                    self.trapq,
+                    print_time,
+                    move.accel_t,
+                    move.cruise_t,
+                    move.decel_t,
+                    extr_pos[0],
+                    extr_pos[1],
+                    extr_pos[2],
+                    extr_r[0],
+                    extr_r[1],
+                    extr_r[2],
+                    start_v,
+                    cruise_v,
+                    accel,
+                )
+            else:
+                self.trapq_append_asymmetric(
+                    self.trapq,
+                    print_time,
+                    move.accel_t,
+                    move.cruise_t,
+                    move.decel_t,
+                    extr_pos[0],
+                    extr_pos[1],
+                    extr_pos[2],
+                    extr_r[0],
+                    extr_r[1],
+                    extr_r[2],
+                    start_v,
+                    cruise_v,
+                    accel,
+                    decel,
+                )
+        else:
+            cur_t = print_time
+            ep0, ep1, ep2 = extr_pos[0], extr_pos[1], extr_pos[2]
+            for dt, v0, a_k in accel_stages:
+                ev0 = v0 * abs_axis_r
+                ea_k = a_k * abs_axis_r
+                self.trapq_append(
+                    self.trapq,
+                    cur_t,
+                    dt,
+                    0.0,
+                    0.0,
+                    ep0,
+                    ep1,
+                    ep2,
+                    extr_r[0],
+                    extr_r[1],
+                    extr_r[2],
+                    ev0,
+                    ev0 + ea_k * dt,
+                    ea_k,
+                )
+                ed_k = (ev0 + 0.5 * ea_k * dt) * dt
+                cur_t += dt
+                ep0 += ed_k * extr_r[0]
+                ep1 += ed_k * extr_r[1]
+                ep2 += ed_k * extr_r[2]
+            if move.cruise_t or move.decel_t:
+                self.trapq_append_asymmetric(
+                    self.trapq,
+                    cur_t,
+                    0.0,
+                    move.cruise_t,
+                    move.decel_t,
+                    ep0,
+                    ep1,
+                    ep2,
+                    extr_r[0],
+                    extr_r[1],
+                    extr_r[2],
+                    cruise_v,
+                    cruise_v,
+                    accel,
+                    decel,
+                )
         extr_d = abs(move.axes_d[ea_index])
         for i in range(3):
             self.last_position[i] += extr_d * extr_r[i]

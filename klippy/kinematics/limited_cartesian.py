@@ -144,11 +144,10 @@ class LimitedCartKinematics(cartesian.CartKinematics):
         if self.scale_per_axis:
             _, toolhead_max_a = move.toolhead.get_max_velocity()
             max_a *= toolhead_max_a / self.xy_hypot_accel
+        move.limit_xy_speed(max_v, max_a)
         if z_r:
             z_r = abs(z_r)
-            max_v = min(max_v, z_max_v / z_r)
-            max_a = min(max_a, z_max_a / z_r)
-        move.limit_speed(max_v, max_a)
+            move.limit_speed(z_max_v / z_r, z_max_a / z_r)
 
 
 def load_kinematics(toolhead, config):
