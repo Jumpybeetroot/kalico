@@ -717,7 +717,11 @@ The following additional commands are also available.
 
 #### SET_RETRACTION
 `SET_RETRACTION [RETRACT_LENGTH=<mm>] [RETRACT_SPEED=<mm/s>]
-[UNRETRACT_EXTRA_LENGTH=<mm>] [UNRETRACT_SPEED=<mm/s>] [Z_HOP_HEIGHT=<mm>]`:
+[UNRETRACT_EXTRA_LENGTH=<mm>] [UNRETRACT_SPEED=<mm/s>] [Z_HOP_HEIGHT=<mm>]
+[Z_HOP_TYPE=<linear|ramp|spiral>] [RETRACT_BLEND_DIST=<mm>]
+[UNRETRACT_BLEND_DIST=<mm>] [Z_HOP_RAMP_SLOPE=<ratio>]
+[Z_HOP_SPIRAL_RADIUS=<mm>] [Z_HOP_SPIRAL_ANGLE=<deg>]
+[Z_HOP_SPIRAL_SEGMENTS=<count>]`:
 Adjust the parameters used by firmware retraction. RETRACT_LENGTH determines the
 length of filament to retract (the minimum as well as standard value is 0 mm).
 RETRACT_SPEED determines the speed of the filament retraction move (the minimum

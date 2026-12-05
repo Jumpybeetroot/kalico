@@ -2212,6 +2212,38 @@ allowing per-filament settings and runtime tuning.
 #   If True, when a change in Z is sent while toolhead is retracted,
 #   z_hop is cancelled until next retraction. Otherwise,
 #   `z_hop_height` is applied as an offset to all movements.
+#z_hop_type: linear
+#   Trajectory shape used for firmware Z-hop: "linear" (stock vertical
+#   lift and drop), "ramp" (defers lift and ramps up along the start of
+#   the next travel move at z_hop_ramp_slope while overlapping retraction,
+#   and overlaps Z-drop with unretraction on G11), or "spiral" (lifts and
+#   drops along a bed-bounds-safe tangent helix overlapped with
+#   retraction/unretraction). Default is "linear".
+#retract_blend_dist: 0.0
+#   Optional horizontal XY travel distance (in mm) over which G10
+#   retraction is blended into the start of the first travel move instead
+#   of pausing XY at the seam. Default is 0.0 (disabled).
+#unretract_blend_dist: 0.0
+#   Optional horizontal XY distance (in mm) over which G11 unretraction
+#   is blended into the start of the first move after Z reaches layer
+#   height. Default is 0.0 (disabled).
+#z_hop_ramp_slope: 0.25
+#   Rise/run slope (delta_Z / delta_XY, 0 < slope <= 10) for
+#   z_hop_type: ramp. For example, 0.25 lifts 0.4 mm over 1.6 mm of
+#   travel; 1.0 gives a 45-degree ramp. Default is 0.25.
+#z_hop_spiral_radius: 0.4
+#   Radius (in mm) of the tangent helical Z-hop loop when
+#   z_hop_type: spiral. Automatically clamped to remain inside the
+#   configured XY bed bounds (falling back to a vertical lift if
+#   clearance is below 0.05 mm). Default is 0.4.
+#z_hop_spiral_angle: 360.0
+#   Helical sweep angle (in degrees, 0 < angle <= 360) for G10 spiral
+#   Z-hop (360 degrees returns smoothly to the exact starting XY). G11
+#   always uses a 360-degree drop to land on the exact seam coordinate.
+#   Default is 360.0.
+#z_hop_spiral_segments: 8
+#   Number of chord segments (4 to 32) used to discretize each spiral
+#   Z-hop helix. Default is 8.
 ```
 
 ### [gcode_arcs]

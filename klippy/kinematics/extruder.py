@@ -486,6 +486,7 @@ class PrinterExtruder:
         self.max_extrude_flow = config.getfloat(
             "max_extrude_flow", 0.0, minval=0.0
         )
+        self._in_unretract_blend = False
         # Setup extruder trapq (trapezoidal motion queue)
         self.motion_queuing = self.printer.load_object(config, "motion_queuing")
         self.trapq = self.motion_queuing.allocate_trapq()
@@ -588,6 +589,9 @@ class PrinterExtruder:
     def stats(self, eventtime):
         return self.heater.stats(eventtime)
 
+    def set_unretract_blend(self, active):
+        self._in_unretract_blend = bool(active)
+
     def check_move(self, move, ea_index):
         if not self.heater.can_extrude:
             raise self.printer.command_error(
@@ -596,8 +600,13 @@ class PrinterExtruder:
             )
         axis_r = move.axes_r[ea_index]
         axis_d = move.axes_d[ea_index]
-        if (not move.axes_d[0] and not move.axes_d[1]) or axis_r < 0.0:
-            # Extrude only move (or retraction move) - limit accel and velocity
+        in_unretract = getattr(self, "_in_unretract_blend", False)
+        if (
+            (not move.axes_d[0] and not move.axes_d[1])
+            or axis_r < 0.0
+            or in_unretract
+        ):
+            # Extrude only move (or retraction / blended unretract) - limit accel and velocity
             if abs(axis_d) > self.max_e_dist:
                 raise self.printer.command_error(
                     "Extrude only move too long (%.3fmm vs %.3fmm)\n"
@@ -628,6 +637,7 @@ class PrinterExtruder:
             self.max_extrude_flow > 0.0
             and axis_r > 0.0
             and move.is_kinematic_move
+            and not in_unretract
         ):
             max_flow_v = self.max_extrude_flow / (axis_r * self.filament_area)
             move.limit_speed(max_flow_v, None)

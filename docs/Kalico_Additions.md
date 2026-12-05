@@ -17,7 +17,7 @@
 - Extrusion & thermal lookahead upgrades: `filament_lookahead_time` in `[extruder]` MPC control (`MPC_SET FILAMENT_LOOKAHEAD_TIME=...`), `instantaneous_width_change_velocity` for continuous Arachne walls, and `max_extrude_flow` (`SET_EXTRUDER_FLOW_LIMIT`) for firmware volumetric-flow capping
 - `--rotate-log-at-restart` can be added to your Kalico start script or service to force log rotation every restart.
 - [`[virtual_sdcard] with_subdirs`](./Config_Reference.md#virtual_sdcard) enables scanning of subdirectories for .gcode files, for the menu and M20/M23 commands
-- [`[firmware_retraction] z_hop_height`](./Config_Reference.md#firmware_retraction) adds an automatic z hop when using firmware retraction
+- [`[firmware_retraction] z_hop_height`](./Config_Reference.md#firmware_retraction) adds an automatic z hop when using firmware retraction, plus opt-in `retract_blend_dist`/`unretract_blend_dist` and sloped `ramp` / bed-bounds-safe `spiral` Z-hop modes (`z_hop_type`, `z_hop_ramp_slope`, `z_hop_spiral_radius`) to eliminate stationary seam dwell
 - [`[constants]` and `${constants.value}`](./Config_Reference.md#configuration-references) allow re-using values in your configuration
 - [`[include]` variables](./Config_Reference.md#include) let one included file be reused with different values, e.g. one board config for several toolhead MCUs
 
