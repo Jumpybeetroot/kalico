@@ -38,6 +38,8 @@ enum {
 #define TMC_SYNC_FF_LEARN_TICKS 4 // agreeing ticks needed to learn the table polarity
 #define TMC_SYNC_FF_UNDERRUN_RAMP_TICKS 6 // ticks to ramp 0x67/0x65 smoothly to 0 on underrun
 #define TMC_SYNC_FW_MAX_FLUX_LSB 1179 // ~1.5 A @ 1.272 mA/LSB safe hybrid-stepper FW cap
+#define TMC_SYNC_RECOIL_MAX_W2_Q16 262144u   // (2*pi*0.25)^2 ~ 2.47 < 4.0
+#define TMC_SYNC_RECOIL_MAX_DAMP_Q16 262144u // 2*1.0*(2*pi*0.25) ~ 3.14 < 4.0
 
 struct tmc4671_ff_entry {
     uint32_t clock;  // MCU clock at which the offsets below are the planned values
@@ -145,6 +147,14 @@ struct tmc4671_sync_s {
     uint32_t fw_slope_q16;           // Q16.16 flux LSB per (count/tick) above knee
     volatile uint16_t fw_max_flux_lsb; // clamp on -id_ff (<= TMC_SYNC_FW_MAX_FLUX_LSB)
     int16_t last_flux_ff;            // latest flux FF (<= 0) written to 0x65[15:0]
+    // Optional zero-extra-SPI in-ISR 2-mass planned rotor recoil cancellation
+    // (Stage 5A pin_rotor_ff for ff_source: internal). Disabled by default
+    // (ff_recoil_gain_q16 = 0 -> zero ISR overhead, zero extra SPI).
+    uint32_t ff_recoil_w2_q16;            // Q16.16 (2*pi*f_b / f_sync)^2 (<= 262144)
+    uint32_t ff_recoil_damp_q16;          // Q16.16 2*zeta*(2*pi*f_b / f_sync) (<= 262144)
+    volatile uint32_t ff_recoil_gain_q16; // Q16.16 torque_LSB per count/tick^2 (0 = off)
+    int64_t ff_recoil_defl_q16;           // Q16.16 belt deflection state (counts << 16)
+    int64_t ff_recoil_rate_q16;           // Q16.16 belt deflection rate (counts/tick << 16)
     // ft[0] is the leader's table; ft[1] is the follower's table (used in
     // feedforward mode and dual-table position_equalizer mode).
     struct tmc4671_ff_table ft[2];
@@ -260,6 +270,11 @@ void command_config_tmc4671_sync(uint32_t *args) {
     sync->fw_slope_q16 = 0;
     sync->fw_max_flux_lsb = 0;
     sync->last_flux_ff = 0;
+    sync->ff_recoil_w2_q16 = 0;
+    sync->ff_recoil_damp_q16 = 0;
+    sync->ff_recoil_gain_q16 = 0;
+    sync->ff_recoil_defl_q16 = 0;
+    sync->ff_recoil_rate_q16 = 0;
     tmc4671_ff_table_reset_all(sync);
     sync_global = sync;
 }
@@ -313,6 +328,10 @@ void command_tmc4671_sync_config_ff(uint32_t *args) {
     sync->ff_max_torque_lsb = max_torque;
     if (sync->ff_accel_gain_q16 == 0)
         sync->ff_accel_lpf_q16 = 0;
+    if (sync->ff_max_torque_lsb == 0) {
+        sync->ff_recoil_defl_q16 = 0;
+        sync->ff_recoil_rate_q16 = 0;
+    }
     sync->div_active_ticks = 0;
 }
 DECL_COMMAND(command_tmc4671_sync_config_ff,
@@ -333,6 +352,27 @@ void command_tmc4671_sync_config_fw(uint32_t *args) {
 }
 DECL_COMMAND(command_tmc4671_sync_config_fw,
              "tmc4671_sync_config_fw oid=%c vel_knee=%u slope_q16=%u max_flux_lsb=%hu");
+
+void command_tmc4671_sync_config_recoil(uint32_t *args) {
+    struct tmc4671_sync_s *sync = oid_lookup(args[0], command_config_tmc4671_sync);
+    uint32_t w2 = args[1];
+    if (w2 > TMC_SYNC_RECOIL_MAX_W2_Q16)
+        w2 = TMC_SYNC_RECOIL_MAX_W2_Q16;
+    uint32_t damp = args[2];
+    if (damp > TMC_SYNC_RECOIL_MAX_DAMP_Q16)
+        damp = TMC_SYNC_RECOIL_MAX_DAMP_Q16;
+    uint32_t gain = args[3];
+    // Disable gain first so an interleaved TIM6 tick never pairs updated
+    // oscillator coefficients with an active prior gain or stale states.
+    sync->ff_recoil_gain_q16 = 0;
+    sync->ff_recoil_w2_q16 = w2;
+    sync->ff_recoil_damp_q16 = damp;
+    sync->ff_recoil_defl_q16 = 0;
+    sync->ff_recoil_rate_q16 = 0;
+    sync->ff_recoil_gain_q16 = w2 > 0 ? gain : 0;
+}
+DECL_COMMAND(command_tmc4671_sync_config_recoil,
+             "tmc4671_sync_config_recoil oid=%c w2_q16=%u damp_q16=%u gain_q16=%u");
 
 void command_tmc4671_sync_config_guard(uint32_t *args) {
     struct tmc4671_sync_s *sync = oid_lookup(args[0], command_config_tmc4671_sync);
@@ -437,6 +477,8 @@ void command_tmc4671_sync_start(uint32_t *args) {
     sync->trim_accum_q16 = 0;
     sync->trim_counts = 0;
     sync->ff_accel_lpf_q16 = 0;
+    sync->ff_recoil_defl_q16 = 0;
+    sync->ff_recoil_rate_q16 = 0;
     sync->last_vel_ff = 0;
     sync->last_torque_ff = 0;
     sync->last_flux_ff = 0;
@@ -522,6 +564,7 @@ void command_tmc4671_sync_stop(uint32_t *args) {
             sync->ff_vel_active = 0;
         }
         if (sync->ff_torque_active || sync->ff_accel_gain_q16 > 0
+            || sync->ff_recoil_gain_q16 > 0
             || sync->fw_max_flux_lsb > 0
             || sync->ft[0].torque_active || sync->ft[1].torque_active) {
             uint8_t zero_t_l[5] = { 0xE5, 0x00, 0x00, 0x00, 0x00 };
@@ -541,6 +584,8 @@ void command_tmc4671_sync_stop(uint32_t *args) {
         }
     }
     sync->ff_accel_lpf_q16 = 0;
+    sync->ff_recoil_defl_q16 = 0;
+    sync->ff_recoil_rate_q16 = 0;
     sync->div_active_ticks = 0;
     sync->dual_table_seen = 0;
     sync->ft[0].underrun_ramp_rem = 0;
@@ -605,6 +650,58 @@ tmc4671_equalizer_step(struct tmc4671_sync_s *sync, int16_t tau_leader,
     return sync->trim_counts;
 }
 
+// Zero-extra-SPI in-ISR 2-mass planned rotor recoil oscillator (Stage 5A
+// pin_rotor_ff for ff_source: internal). Integrates the planned belt
+// deflection driven by the leader position target's 2nd difference (no extra
+// SPI reads, zero idle quantization noise) and returns signed torque FF LSB.
+static inline __attribute__((unused)) int64_t
+tmc4671_ff_recoil_step(struct tmc4671_sync_s *sync, int64_t accel_counts)
+{
+    uint32_t gain = sync->ff_recoil_gain_q16;
+    uint32_t w2_u = sync->ff_recoil_w2_q16;
+    if (gain == 0 || w2_u == 0)
+        return 0;
+    int64_t a_drv = accel_counts;
+    if (a_drv > 65536)
+        a_drv = 65536;
+    else if (a_drv < -65536)
+        a_drv = -65536;
+    int64_t a_drv_q16 = a_drv * 65536;
+    int64_t defl = sync->ff_recoil_defl_q16;
+    int64_t rate = sync->ff_recoil_rate_q16;
+    int64_t w2 = (int64_t)w2_u;
+    int64_t damp = (int64_t)sync->ff_recoil_damp_q16;
+    // 4 symplectic Euler substeps per tick (h = 1/4 tick)
+    for (int s = 0; s < 4; s++) {
+        int64_t a_load_q16 = ((w2 * defl) >> 16) + ((damp * rate) >> 16);
+        int64_t rdot_q16 = a_drv_q16 - a_load_q16;
+        rate += rdot_q16 >> 2;
+        defl += rate >> 2;
+    }
+    const int64_t state_lim = ((int64_t)16384) * 65536;
+    if (defl > state_lim)
+        defl = state_lim;
+    else if (defl < -state_lim)
+        defl = -state_lim;
+    if (rate > state_lim)
+        rate = state_lim;
+    else if (rate < -state_lim)
+        rate = -state_lim;
+    sync->ff_recoil_defl_q16 = defl;
+    sync->ff_recoil_rate_q16 = rate;
+    int64_t a_load_q16 = ((w2 * defl) >> 16) + ((damp * rate) >> 16);
+    const int64_t a_lim = ((int64_t)65536) * 65536;
+    if (a_load_q16 > a_lim)
+        a_load_q16 = a_lim;
+    else if (a_load_q16 < -a_lim)
+        a_load_q16 = -a_lim;
+    // Overflow-safe Q16.16 * Q16.16 >> 32 for any uint32 gain
+    int64_t a_hi = a_load_q16 >> 16;
+    int64_t a_lo = a_load_q16 - (a_hi * 65536);
+    int64_t g64 = (int64_t)gain;
+    return ((a_hi * g64) >> 16) + ((a_lo * g64) >> 32);
+}
+
 static inline __attribute__((unused)) void
 tmc4671_ff_step(struct tmc4671_sync_s *sync, int32_t delta_tgt, uint8_t has_vel,
                 int64_t accel_counts, uint8_t has_accel,
@@ -621,18 +718,32 @@ tmc4671_ff_step(struct tmc4671_sync_s *sync, int32_t delta_tgt, uint8_t has_vel,
     }
 
     int16_t t_ff = 0;
-    if (has_accel && sync->ff_accel_gain_q16 > 0 && sync->ff_max_torque_lsb > 0) {
-        int64_t a_q16 = accel_counts << 16;
-        int64_t a_filt_q16;
-        if (sync->ff_accel_lpf_alpha_q16 > 0) {
-            sync->ff_accel_lpf_q16 += ((a_q16 - sync->ff_accel_lpf_q16)
-                                       * (int64_t)sync->ff_accel_lpf_alpha_q16) >> 16;
-            a_filt_q16 = sync->ff_accel_lpf_q16;
+    uint8_t has_rot_ff = has_accel && sync->ff_accel_gain_q16 > 0;
+    uint8_t has_recoil_ff = has_accel && sync->ff_recoil_gain_q16 > 0
+                            && sync->ff_recoil_w2_q16 > 0;
+    if ((has_rot_ff || has_recoil_ff) && sync->ff_max_torque_lsb > 0) {
+        int64_t t64 = 0;
+        if (has_rot_ff) {
+            int64_t a_q16 = accel_counts * 65536;
+            int64_t a_filt_q16;
+            if (sync->ff_accel_lpf_alpha_q16 > 0) {
+                sync->ff_accel_lpf_q16 += ((a_q16 - sync->ff_accel_lpf_q16)
+                                           * (int64_t)sync->ff_accel_lpf_alpha_q16) >> 16;
+                a_filt_q16 = sync->ff_accel_lpf_q16;
+            } else {
+                sync->ff_accel_lpf_q16 = a_q16;
+                a_filt_q16 = a_q16;
+            }
+            t64 += (a_filt_q16 * (int64_t)sync->ff_accel_gain_q16) >> 32;
         } else {
-            sync->ff_accel_lpf_q16 = a_q16;
-            a_filt_q16 = a_q16;
+            sync->ff_accel_lpf_q16 = 0;
         }
-        int64_t t64 = (a_filt_q16 * (int64_t)sync->ff_accel_gain_q16) >> 32;
+        if (has_recoil_ff) {
+            t64 += tmc4671_ff_recoil_step(sync, accel_counts);
+        } else {
+            sync->ff_recoil_defl_q16 = 0;
+            sync->ff_recoil_rate_q16 = 0;
+        }
         int64_t t_lim = (int64_t)sync->ff_max_torque_lsb;
         if (t64 > t_lim)
             t64 = t_lim;
@@ -641,6 +752,8 @@ tmc4671_ff_step(struct tmc4671_sync_s *sync, int32_t delta_tgt, uint8_t has_vel,
         t_ff = (int16_t)t64;
     } else {
         sync->ff_accel_lpf_q16 = 0;
+        sync->ff_recoil_defl_q16 = 0;
+        sync->ff_recoil_rate_q16 = 0;
     }
 
     *vel_out = v_ff;
@@ -1098,6 +1211,8 @@ void TIM6_DAC_IRQHandler(void) {
             sync_global->ft[0].has_prev_target = 0;
             sync_global->ft[1].has_prev_target = 0;
             sync_global->ff_accel_lpf_q16 = 0;
+            sync_global->ff_recoil_defl_q16 = 0;
+            sync_global->ff_recoil_rate_q16 = 0;
             sync_global->div_active_ticks = 0;
             if (sync_global->max_pause_ticks > 0
                 && ++sync_global->pause_ticks_active >= sync_global->max_pause_ticks) {
@@ -1116,6 +1231,8 @@ void TIM6_DAC_IRQHandler(void) {
             sync_global->ft[0].has_prev_target = 0;
             sync_global->ft[1].has_prev_target = 0;
             sync_global->ff_accel_lpf_q16 = 0;
+            sync_global->ff_recoil_defl_q16 = 0;
+            sync_global->ff_recoil_rate_q16 = 0;
             return;
         }
 
@@ -1377,6 +1494,7 @@ void TIM6_DAC_IRQHandler(void) {
                         }
                     }
                 } else if (sync_global->ff_vel_gain_q16 > 0 || sync_global->ff_accel_gain_q16 > 0
+                    || sync_global->ff_recoil_gain_q16 > 0
                     || sync_global->fw_max_flux_lsb > 0
                     || sync_global->ff_vel_active || sync_global->ff_torque_active) {
                     sync_global->ft[0].underrun_ramp_rem = 0;
@@ -1400,7 +1518,8 @@ void TIM6_DAC_IRQHandler(void) {
                         sync_global->ft[0].last_vel = sync_global->ft[1].last_vel = 0;
                         sync_global->ft[0].vel_active = sync_global->ft[1].vel_active = 0;
                     }
-                    if (sync_global->ff_accel_gain_q16 > 0) {
+                    if (sync_global->ff_accel_gain_q16 > 0
+                        || sync_global->ff_recoil_gain_q16 > 0) {
                         uint32_t tf_off = tmc4671_pack_tf_offset(t_ff, id_ff);
                         tmc4671_write_reg_both(sync_global, 0xE5, tf_off);
                         sync_global->last_torque_ff = t_ff;
@@ -1451,6 +1570,8 @@ void TIM6_DAC_IRQHandler(void) {
                 sync_global->has_prev_leader_target = 0;
                 sync_global->has_prev_delta_target = 0;
                 sync_global->ff_accel_lpf_q16 = 0;
+                sync_global->ff_recoil_defl_q16 = 0;
+                sync_global->ff_recoil_rate_q16 = 0;
                 sync_global->div_active_ticks = 0;
                 // Entries queued for a drive that is not in position mode are not kept
                 sync_global->ft[0].head = sync_global->ft[0].tail;

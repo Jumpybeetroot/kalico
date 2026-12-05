@@ -34,7 +34,41 @@ MAX_POINTS = 8      # klippy/chelper/kin_shaper.c STRETCH_MAP_MAX
 DEFAULT_RESIDUAL_SPREAD = 0.03
 DEFAULT_PHYSICS_GRID_POINTS = 5
 DEFAULT_BELT_MARGIN_FRAC = 0.25
+DEFAULT_BELT_FIXED_SPAN_MM = 31.0
+MAX_CROSS_COUPLING = 0.95
 AXES = ("x", "y")
+
+
+def calc_corexy_branch_asymmetry(x_mm, y_mm, x_min, x_max, y_min, y_max,
+                                 fixed_span_mm=DEFAULT_BELT_FIXED_SPAN_MM):
+    """CoreXY off-diagonal / diagonal belt compliance ratio sigma_raw(x, y).
+
+    Uses Klipper's CoreXY convention:
+    * Belt p (``stepper_x``, ``x + y``): motors at ``(x_min, y_min)`` and
+      ``(x_max, y_max)``.
+    * Belt m (``stepper_y``, ``x - y``): motors at ``(x_max, y_min)`` and
+      ``(x_min, y_max)``.
+
+    Each belt's parallel branch stiffness scales as ``1/L_front + 1/L_rear``.
+    Returns ``(k_(x-y) - k_(x+y)) / (k_(x-y) + k_(x+y))`` in ``(-1, 1)``:
+    zero along both bed centerlines, negative at FL/RR, and positive at FR/RL.
+    """
+    if fixed_span_mm <= 0.0:
+        raise ValueError("fixed_span_mm must be positive")
+    if x_max < x_min or y_max < y_min:
+        raise ValueError("axis max must be >= axis min")
+    if x_max == x_min or y_max == y_min:
+        return 0.0
+    xc = min(max(float(x_mm), float(x_min)), float(x_max))
+    yc = min(max(float(y_mm), float(y_min)), float(y_max))
+    f = float(fixed_span_mm)
+    lp_front = f + (xc - x_min) + (yc - y_min)
+    lp_rear = f + (x_max - xc) + (y_max - yc)
+    lm_front = f + (x_max - xc) + (yc - y_min)
+    lm_rear = f + (xc - x_min) + (y_max - yc)
+    kp = (1.0 / lp_front) + (1.0 / lp_rear)
+    km = (1.0 / lm_front) + (1.0 / lm_rear)
+    return (km - kp) / (km + kp)
 
 
 def linspace(lo, hi, count):
@@ -286,7 +320,11 @@ class BeltFrequencyGrid:
     """The map itself, without any printer objects (also used by the tests)."""
 
     def __init__(self, xs, ys, freq_x, freq_y,
-                 residual_spread=DEFAULT_RESIDUAL_SPREAD):
+                 residual_spread=DEFAULT_RESIDUAL_SPREAD,
+                 corexy_cross_coupling_gain=0.0,
+                 belt_fixed_span_mm=DEFAULT_BELT_FIXED_SPAN_MM,
+                 cross_xy=None,
+                 x_bounds=None, y_bounds=None):
         self.xs = [float(v) for v in xs]
         self.ys = [float(v) for v in ys]
         self.freqs = {"x": [float(v) for v in freq_x],
@@ -300,6 +338,44 @@ class BeltFrequencyGrid:
         self.compliance = {axis: [1.0 / (f * f) for f in vals]
                            for axis, vals in self.freqs.items()}
         self.residual_spread = float(residual_spread)
+        gain = float(corexy_cross_coupling_gain)
+        if not (-1.0 <= gain <= 1.0):
+            raise ValueError(
+                "corexy_cross_coupling_gain must be in [-1.0, 1.0]")
+        fixed = float(belt_fixed_span_mm)
+        if fixed <= 0.0:
+            raise ValueError("belt_fixed_span_mm must be positive")
+        self.corexy_cross_coupling_gain = gain
+        self.belt_fixed_span_mm = fixed
+        xb = ((float(x_bounds[0]), float(x_bounds[1]))
+              if x_bounds is not None else (self.xs[0], self.xs[-1]))
+        yb = ((float(y_bounds[0]), float(y_bounds[1]))
+              if y_bounds is not None else (self.ys[0], self.ys[-1]))
+        if xb[1] < xb[0] or yb[1] < yb[0]:
+            raise ValueError("cross-coupling bounds must have max >= min")
+        self._cross_xy = None
+        if cross_xy is not None:
+            vals = [float(v) for v in cross_xy]
+            if len(vals) != len(self.xs) * len(self.ys):
+                raise ValueError(
+                    "cross_xy must hold %d values (x_points times y_points)"
+                    % (len(self.xs) * len(self.ys),))
+            if any(abs(v) > MAX_CROSS_COUPLING for v in vals):
+                raise ValueError(
+                    "cross_xy entries must be within +/-%.2f"
+                    % (MAX_CROSS_COUPLING,))
+            if any(v != 0.0 for v in vals):
+                self._cross_xy = vals
+        elif gain != 0.0:
+            vals = [
+                max(-MAX_CROSS_COUPLING, min(MAX_CROSS_COUPLING,
+                    gain * calc_corexy_branch_asymmetry(
+                        x, y, xb[0], xb[1], yb[0], yb[1],
+                        fixed_span_mm=fixed)))
+                for y in self.ys for x in self.xs
+            ]
+            if any(v != 0.0 for v in vals):
+                self._cross_xy = vals
 
     def get_points(self):
         return list(self.xs), list(self.ys)
@@ -333,6 +409,16 @@ class BeltFrequencyGrid:
         """
         return [(ref_freq / f) ** 2 - 1.0 for f in self.freqs[axis]]
 
+    def cross_coupling_grid(self):
+        """Row-major CoreXY off-diagonal stretch grid sigma(x, y), or None."""
+        return list(self._cross_xy) if self._cross_xy is not None else None
+
+    def get_cross_coupling(self, x, y):
+        """Bilinear lookup of CoreXY cross-coupling ratio sigma(x, y)."""
+        if self._cross_xy is None:
+            return 0.0
+        return bilinear(self.xs, self.ys, self._cross_xy, x, y)
+
 
 class BeltFrequencyMap(BeltFrequencyGrid):
     def __init__(self, config):
@@ -345,6 +431,16 @@ class BeltFrequencyMap(BeltFrequencyGrid):
         self.physics_models = None
         residual = config.getfloat(
             "residual_spread", DEFAULT_RESIDUAL_SPREAD, minval=0.0, maxval=0.5)
+        cross_gain = config.getfloat(
+            "corexy_cross_coupling_gain", 0.0, minval=-1.0, maxval=1.0)
+        fixed_span = config.getfloat(
+            "belt_fixed_span_mm", DEFAULT_BELT_FIXED_SPAN_MM,
+            minval=1.0, maxval=2000.0)
+        try:
+            cross_raw = config.getfloatlist("cross_xy", None)
+        except KeyError:
+            cross_raw = None
+        cross_xy = list(cross_raw) if cross_raw is not None else None
 
         if self.physics_fit:
             xs, ys, freqs, self.physics_models = self._load_physics_fit(config)
@@ -357,7 +453,14 @@ class BeltFrequencyMap(BeltFrequencyGrid):
         err = check_grid(list(xs), list(ys), freqs)
         if err is not None:
             raise config.error("[belt_frequency_map]: " + err)
-        BeltFrequencyGrid.__init__(self, xs, ys, freqs["x"], freqs["y"], residual)
+        try:
+            BeltFrequencyGrid.__init__(
+                self, xs, ys, freqs["x"], freqs["y"], residual,
+                corexy_cross_coupling_gain=cross_gain,
+                belt_fixed_span_mm=fixed_span,
+                cross_xy=cross_xy)
+        except ValueError as exc:
+            raise config.error("[belt_frequency_map]: " + str(exc))
         gcode = self.printer.lookup_object("gcode")
         gcode.register_command(
             "BELT_FREQUENCY_MAP", self.cmd_BELT_FREQUENCY_MAP,
@@ -416,12 +519,16 @@ class BeltFrequencyMap(BeltFrequencyGrid):
             pos = toolhead.get_position()
             x = pos[0] if x is None else x
             y = pos[1] if y is None else y
+        cross_msg = ""
+        if self._cross_xy is not None:
+            cross_msg = " CoreXY cross-coupling sigma = %+.4f." % (
+                self.get_cross_coupling(x, y),)
         gcmd.respond_info(
             "Belt frequency at X%.1f Y%.1f: x = %.1f Hz, y = %.1f Hz. Map spread: "
-            "x +/-%.1f%%, y +/-%.1f%%; residual after the map +/-%.1f%%."
+            "x +/-%.1f%%, y +/-%.1f%%; residual after the map +/-%.1f%%.%s"
             % (x, y, self.get_freq("x", x, y), self.get_freq("y", x, y),
                self.get_spread("x") * 100.0, self.get_spread("y") * 100.0,
-               self.residual_spread * 100.0))
+               self.residual_spread * 100.0, cross_msg))
 
     def get_status(self, eventtime=None):
         status = {
@@ -429,6 +536,8 @@ class BeltFrequencyMap(BeltFrequencyGrid):
             "freq_x": list(self.freqs["x"]), "freq_y": list(self.freqs["y"]),
             "residual_spread": self.residual_spread,
             "physics_fit": self.physics_fit,
+            "corexy_cross_coupling_gain": self.corexy_cross_coupling_gain,
+            "has_cross_coupling": self._cross_xy is not None,
         }
         return status
 

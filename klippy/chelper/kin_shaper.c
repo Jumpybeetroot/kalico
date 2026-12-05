@@ -7,6 +7,7 @@
 
 #include <math.h> // sqrt, exp
 #include <stddef.h> // offsetof
+#include <stdint.h> // uint8_t
 #include <stdlib.h> // malloc
 #include <string.h> // memset
 #include "compiler.h" // __visible
@@ -182,9 +183,11 @@ smoother_calc_position(const struct move *m, int axis, double move_time
 // less) of it the local belt frequency needs: gain = (f_ref / f_local)^2 - 1.
 struct stretch_map {
     int nx, ny;
+    uint8_t has_cross;
     double xs[STRETCH_MAP_MAX], ys[STRETCH_MAP_MAX];
     double gain_x[STRETCH_MAP_MAX * STRETCH_MAP_MAX];
     double gain_y[STRETCH_MAP_MAX * STRETCH_MAP_MAX];
+    double cross_xy[STRETCH_MAP_MAX * STRETCH_MAP_MAX];
 };
 
 // One complete axis shaping configuration (discrete shaper or polynomial
@@ -269,13 +272,17 @@ stretch_term(const struct input_shaper *is, const struct move *m, int axis
     return gain * smoother_calc_position(m, axis, move_time, st);
 }
 
-// Evaluate one axis configuration (shaper or smoother + optional stretch map)
+// Evaluate one axis configuration (shaper or smoother + optional stretch map).
+// If st_tot_out is non-NULL, stores the full local diagonal belt-stretch term
+// (1 + gain) * st(t) so CoreXY mode-space cross-coupling can apply sigma * st_tot
+// onto the orthogonal axis without re-integrating the stretch kernel.
 static double
-eval_axis_cfg(const struct input_shaper *is, const struct shaper_axis_cfg *cfg
-              , const struct move *m, int axis, double move_time
-              , double other_coord)
+eval_axis_cfg_ex(const struct input_shaper *is, const struct shaper_axis_cfg *cfg
+                 , const struct move *m, int axis, double move_time
+                 , double other_coord, double *st_tot_out)
 {
     double pos;
+    double st_tot = 0.;
     if (cfg->sp.num_pulses)
         pos = shaper_calc_position(m, axis, move_time, &cfg->sp);
     else if (cfg->sm.hst)
@@ -287,18 +294,24 @@ eval_axis_cfg(const struct input_shaper *is, const struct shaper_axis_cfg *cfg
         double sy = axis == 'y' ? pos : other_coord;
         const double *grid = axis == 'x' ? is->smap.gain_x : is->smap.gain_y;
         double gain = stretch_map_lookup(&is->smap, grid, sx, sy);
-        if (gain)
-            pos += gain * smoother_calc_position(m, axis, move_time, &cfg->st);
+        if (gain || st_tot_out) {
+            double st_val = smoother_calc_position(m, axis, move_time, &cfg->st);
+            if (gain)
+                pos += gain * st_val;
+            st_tot = (1.0 + gain) * st_val;
+        }
     }
+    if (st_tot_out)
+        *st_tot_out = st_tot;
     return pos;
 }
 
 // Evaluate a time-scheduled axis with C^2 quintic smoothstep crossfading
 static double
-eval_axis_scheduled(const struct input_shaper *is
-                    , const struct shaper_schedule *sched
-                    , const struct move *m, int axis, double move_time
-                    , double other_coord)
+eval_axis_scheduled_ex(const struct input_shaper *is
+                       , const struct shaper_schedule *sched
+                       , const struct move *m, int axis, double move_time
+                       , double other_coord, double *st_tot_out)
 {
     double t = m->print_time + move_time;
     int i = sched->count - 1;
@@ -306,16 +319,32 @@ eval_axis_scheduled(const struct input_shaper *is
         --i;
     const struct shaper_transition *tr = &sched->entries[i];
     if (i == 0 || !tr->inv_blend || t >= tr->end_time)
-        return eval_axis_cfg(is, &tr->cfg, m, axis, move_time, other_coord);
+        return eval_axis_cfg_ex(is, &tr->cfg, m, axis, move_time
+                                , other_coord, st_tot_out);
     double u = (t - tr->start_time) * tr->inv_blend;
     if (u < 0.) u = 0.;
     else if (u > 1.) u = 1.;
     double u3 = u * u * u;
     double lam = u3 * (10.0 + u * (-15.0 + 6.0 * u));
-    double p0 = eval_axis_cfg(is, &sched->entries[i - 1].cfg, m, axis
-                              , move_time, other_coord);
-    double p1 = eval_axis_cfg(is, &tr->cfg, m, axis, move_time, other_coord);
+    double st0 = 0., st1 = 0.;
+    double p0 = eval_axis_cfg_ex(is, &sched->entries[i - 1].cfg, m, axis
+                                 , move_time, other_coord
+                                 , st_tot_out ? &st0 : NULL);
+    double p1 = eval_axis_cfg_ex(is, &tr->cfg, m, axis, move_time
+                                 , other_coord, st_tot_out ? &st1 : NULL);
+    if (st_tot_out)
+        *st_tot_out = st0 + lam * (st1 - st0);
     return p0 + lam * (p1 - p0);
+}
+
+static inline double
+eval_axis_scheduled(const struct input_shaper *is
+                    , const struct shaper_schedule *sched
+                    , const struct move *m, int axis, double move_time
+                    , double other_coord)
+{
+    return eval_axis_scheduled_ex(is, sched, m, axis, move_time
+                                  , other_coord, NULL);
 }
 
 // Optimized calc_position when only x axis is needed
@@ -375,28 +404,57 @@ shaper_xy_calc_position(struct stepper_kinematics *sk, struct move *m
     if (unlikely(is->sched_x.count || is->sched_y.count)) {
         struct coord raw = move_get_coord(m, move_time);
         is->m.start_pos = raw;
+        double st_x_tot = 0., st_y_tot = 0.;
+        uint8_t want_cross = is->smap.nx && is->smap.has_cross;
         if (is->sched_x.count) {
-            is->m.start_pos.x = eval_axis_scheduled(
-                is, &is->sched_x, m, 'x', move_time, raw.y);
+            is->m.start_pos.x = eval_axis_scheduled_ex(
+                is, &is->sched_x, m, 'x', move_time, raw.y
+                , want_cross ? &st_x_tot : NULL);
         } else if (is->sp_x.num_pulses || is->sm_x.hst) {
             is->m.start_pos.x = is->sp_x.num_pulses
                 ? shaper_calc_position(m, 'x', move_time, &is->sp_x)
                 : smoother_calc_position(m, 'x', move_time, &is->sm_x);
-            if (unlikely(is->st_x.hst && is->smap.nx))
-                is->m.start_pos.x += stretch_term(
-                    is, m, 'x', move_time, is->m.start_pos.x, raw.y);
+            if (unlikely(is->st_x.hst && is->smap.nx)) {
+                double gx = stretch_map_lookup(
+                    &is->smap, is->smap.gain_x, is->m.start_pos.x, raw.y);
+                if (gx || want_cross) {
+                    double st_val = smoother_calc_position(
+                        m, 'x', move_time, &is->st_x);
+                    if (gx)
+                        is->m.start_pos.x += gx * st_val;
+                    st_x_tot = (1.0 + gx) * st_val;
+                }
+            }
         }
         if (is->sched_y.count) {
-            is->m.start_pos.y = eval_axis_scheduled(
-                is, &is->sched_y, m, 'y', move_time, is->m.start_pos.x);
+            is->m.start_pos.y = eval_axis_scheduled_ex(
+                is, &is->sched_y, m, 'y', move_time, is->m.start_pos.x
+                , want_cross ? &st_y_tot : NULL);
         } else if (is->sp_y.num_pulses || is->sm_y.hst) {
             is->m.start_pos.y = is->sp_y.num_pulses
                 ? shaper_calc_position(m, 'y', move_time, &is->sp_y)
                 : smoother_calc_position(m, 'y', move_time, &is->sm_y);
-            if (unlikely(is->st_y.hst && is->smap.nx))
-                is->m.start_pos.y += stretch_term(
-                    is, m, 'y', move_time, is->m.start_pos.x
+            if (unlikely(is->st_y.hst && is->smap.nx)) {
+                double gy = stretch_map_lookup(
+                    &is->smap, is->smap.gain_y, is->m.start_pos.x
                     , is->m.start_pos.y);
+                if (gy || want_cross) {
+                    double st_val = smoother_calc_position(
+                        m, 'y', move_time, &is->st_y);
+                    if (gy)
+                        is->m.start_pos.y += gy * st_val;
+                    st_y_tot = (1.0 + gy) * st_val;
+                }
+            }
+        }
+        if (unlikely(want_cross && (st_x_tot != 0. || st_y_tot != 0.))) {
+            double sigma = stretch_map_lookup(
+                &is->smap, is->smap.cross_xy
+                , is->m.start_pos.x, is->m.start_pos.y);
+            if (sigma) {
+                is->m.start_pos.x += sigma * st_y_tot;
+                is->m.start_pos.y += sigma * st_x_tot;
+            }
         }
         return is->orig_sk->calc_position_cb(is->orig_sk, &is->m, DUMMY_T);
     }
@@ -415,10 +473,36 @@ shaper_xy_calc_position(struct stepper_kinematics *sk, struct move *m
     if (unlikely(is->smap.nx && (is->st_x.hst || is->st_y.hst))) {
         // Both stretch terms are looked up at the same (smoothed) position
         double x = is->m.start_pos.x, y = is->m.start_pos.y;
-        if (is->st_x.hst)
-            is->m.start_pos.x += stretch_term(is, m, 'x', move_time, x, y);
-        if (is->st_y.hst)
-            is->m.start_pos.y += stretch_term(is, m, 'y', move_time, x, y);
+        if (unlikely(is->smap.has_cross)) {
+            double sigma = stretch_map_lookup(&is->smap, is->smap.cross_xy, x, y);
+            if (is->st_x.hst) {
+                double gx = stretch_map_lookup(&is->smap, is->smap.gain_x, x, y);
+                if (gx || sigma) {
+                    double st_x_val = smoother_calc_position(
+                        m, 'x', move_time, &is->st_x);
+                    if (gx)
+                        is->m.start_pos.x += gx * st_x_val;
+                    if (sigma)
+                        is->m.start_pos.y += sigma * (1.0 + gx) * st_x_val;
+                }
+            }
+            if (is->st_y.hst) {
+                double gy = stretch_map_lookup(&is->smap, is->smap.gain_y, x, y);
+                if (gy || sigma) {
+                    double st_y_val = smoother_calc_position(
+                        m, 'y', move_time, &is->st_y);
+                    if (gy)
+                        is->m.start_pos.y += gy * st_y_val;
+                    if (sigma)
+                        is->m.start_pos.x += sigma * (1.0 + gy) * st_y_val;
+                }
+            }
+        } else {
+            if (is->st_x.hst)
+                is->m.start_pos.x += stretch_term(is, m, 'x', move_time, x, y);
+            if (is->st_y.hst)
+                is->m.start_pos.y += stretch_term(is, m, 'y', move_time, x, y);
+        }
     }
     return is->orig_sk->calc_position_cb(is->orig_sk, &is->m, DUMMY_T);
 }
@@ -791,6 +875,61 @@ input_shaper_set_stretch_map(struct stepper_kinematics *sk, int nx, int ny
     memcpy(is->smap.gain_y, gain_y, nx * ny * sizeof(double));
     is->smap.ny = ny;
     is->smap.nx = nx;
+    return 0;
+}
+
+// Set (nx, ny >= 1) or clear (nx == 0) the CoreXY off-diagonal belt-stretch
+// cross-coupling grid sigma(x, y). Must match an active stretch_map grid when
+// one is set, or installs xs/ys with zero diagonal gains when none is set.
+int __visible
+input_shaper_set_cross_map(struct stepper_kinematics *sk, int nx, int ny
+                           , double xs[], double ys[], double cross_xy[])
+{
+    struct input_shaper *is = container_of(sk, struct input_shaper, sk);
+    is->smap.has_cross = 0;
+    memset(is->smap.cross_xy, 0, sizeof(is->smap.cross_xy));
+    if (!nx)
+        return 0;
+    if (nx < 1 || ny < 1 || nx > STRETCH_MAP_MAX || ny > STRETCH_MAP_MAX)
+        return -1;
+    int i;
+    for (i = 1; i < nx; ++i)
+        if (!(xs[i] > xs[i-1]))
+            return -1;
+    for (i = 1; i < ny; ++i)
+        if (!(ys[i] > ys[i-1]))
+            return -1;
+    if (is->smap.nx) {
+        if (is->smap.nx != nx || is->smap.ny != ny)
+            return -1;
+        for (i = 0; i < nx; ++i) {
+            double d = is->smap.xs[i] - xs[i];
+            if (d > 1e-9 || d < -1e-9)
+                return -1;
+        }
+        for (i = 0; i < ny; ++i) {
+            double d = is->smap.ys[i] - ys[i];
+            if (d > 1e-9 || d < -1e-9)
+                return -1;
+        }
+    } else {
+        memset(&is->smap, 0, sizeof(is->smap));
+        memcpy(is->smap.xs, xs, nx * sizeof(double));
+        memcpy(is->smap.ys, ys, ny * sizeof(double));
+        is->smap.ny = ny;
+        is->smap.nx = nx;
+    }
+    int ntot = nx * ny;
+    uint8_t nonzero = 0;
+    for (i = 0; i < ntot; ++i) {
+        double v = cross_xy[i];
+        if (v > 0.95 || v < -0.95 || !(v == v))
+            return -1;
+        is->smap.cross_xy[i] = v;
+        if (v != 0.)
+            nonzero = 1;
+    }
+    is->smap.has_cross = nonzero;
     return 0;
 }
 

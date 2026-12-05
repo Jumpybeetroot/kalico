@@ -34,6 +34,8 @@ AWD_MOTOR_ENDS = ("rear", "front")
 DEFAULT_RAIL_FRICTION_V0_MM_S = 5.0
 DEFAULT_AWD_SPAN_FIXED_MM = 31.0
 DEFAULT_COGGING_ROTATION_DISTANCE_MM = 40.0
+DEFAULT_MODE_SPACE_BELT_SHARE = 0.70
+MAX_MODE_SPACE_SIGMA = 0.90
 
 
 def parse_cogging_harmonics(text):
@@ -309,6 +311,77 @@ class AWDSpanWeighting:
         return 2.0 * self.weight(x_mm, y_mm)
 
 
+def calc_corexy_branch_asymmetry(x_mm, y_mm, x_min, x_max, y_min, y_max,
+                                 fixed_span_mm=DEFAULT_AWD_SPAN_FIXED_MM):
+    """CoreXY off-diagonal / diagonal belt compliance ratio ``sigma_raw(x, y)``.
+
+    Matches ``calc_awd_span_weights`` and ``belt_frequency_map.py`` geometry:
+    * Belt p (``stepper_x``, ``x + y``): motors at ``(x_min, y_min)`` and
+      ``(x_max, y_max)``.
+    * Belt m (``stepper_y``, ``x - y``): motors at ``(x_max, y_min)`` and
+      ``(x_min, y_max)``.
+
+    Returns ``(k_(x-y) - k_(x+y)) / (k_(x-y) + k_(x+y))`` in ``(-1, 1)``:
+    zero along the bed centerlines, negative at FL/RR, and positive at FR/RL.
+    """
+    if fixed_span_mm <= 0.0:
+        raise ValueError("fixed_span_mm must be positive")
+    if x_max < x_min or y_max < y_min:
+        raise ValueError("axis max must be >= axis min")
+    if x_max == x_min or y_max == y_min:
+        return 0.0
+    xc = min(max(float(x_mm), float(x_min)), float(x_max))
+    yc = min(max(float(y_mm), float(y_min)), float(y_max))
+    f = float(fixed_span_mm)
+    lp_front = f + (xc - x_min) + (yc - y_min)
+    lp_rear = f + (x_max - xc) + (y_max - yc)
+    lm_front = f + (x_max - xc) + (yc - y_min)
+    lm_rear = f + (xc - x_min) + (y_max - yc)
+    kp = (1.0 / lp_front) + (1.0 / lp_rear)
+    km = (1.0 / lm_front) + (1.0 / lm_rear)
+    return (km - kp) / (km + kp)
+
+
+class CoreXYModeSpaceCoupling:
+    """CoreXY mode-space belt-branch cross-coupling ratio ``sigma(x, y)`` (Track 3B).
+
+    Callable mapping toolhead ``(x_mm, y_mm)`` to the effective off-diagonal
+    belt compliance ratio ``belt_share * (k_(x-y) - k_(x+y)) / (k_(x-y) + k_(x+y))``,
+    clamped to ``[-0.90, 0.90]``. Returns ``0.0`` for Cartesian kinematics or
+    when ``belt_share == 0.0``.
+    """
+
+    def __init__(self, x_min, x_max, y_min, y_max,
+                 belt_share=DEFAULT_MODE_SPACE_BELT_SHARE,
+                 fixed_span_mm=DEFAULT_AWD_SPAN_FIXED_MM,
+                 kinematics="corexy"):
+        if kinematics not in SUPPORTED_KINEMATICS:
+            raise ValueError("kinematics must be one of %s" % (SUPPORTED_KINEMATICS,))
+        if fixed_span_mm <= 0.0:
+            raise ValueError("fixed_span_mm must be positive")
+        if x_max < x_min or y_max < y_min:
+            raise ValueError("axis max must be >= axis min")
+        share = float(belt_share)
+        if not (-1.0 <= share <= 1.0):
+            raise ValueError("belt_share must be in [-1.0, 1.0]")
+        self.x_min = float(x_min)
+        self.x_max = float(x_max)
+        self.y_min = float(y_min)
+        self.y_max = float(y_max)
+        self.belt_share = share
+        self.fixed_span_mm = float(fixed_span_mm)
+        self.kinematics = kinematics
+
+    def __call__(self, x_mm, y_mm):
+        if self.kinematics != "corexy" or self.belt_share == 0.0:
+            return 0.0
+        raw = calc_corexy_branch_asymmetry(
+            x_mm, y_mm, self.x_min, self.x_max, self.y_min, self.y_max,
+            fixed_span_mm=self.fixed_span_mm)
+        val = self.belt_share * raw
+        return max(-MAX_MODE_SPACE_SIGMA, min(MAX_MODE_SPACE_SIGMA, val))
+
+
 class BeltStretchFilter:
     """Belt inverse stretch filter mapping desired load motion to belt stretch ``u``.
 
@@ -471,7 +544,9 @@ class FFTableGenerator:
                  span_weight=None, rail_friction_ff_n=0.0,
                  rail_friction_ma_per_n=0.0,
                  rail_friction_v0_mm_s=DEFAULT_RAIL_FRICTION_V0_MM_S,
-                 cogging_lut=None):
+                 cogging_lut=None,
+                 recoil_gain=1.0,
+                 mode_space_coupling=None):
         if kinematics not in SUPPORTED_KINEMATICS:
             raise ValueError("feedforward table supports %s kinematics only"
                              % (" and ".join(SUPPORTED_KINEMATICS),))
@@ -485,6 +560,9 @@ class FFTableGenerator:
             raise ValueError("rail friction parameters must not be negative")
         if rail_friction_v0_mm_s <= 0.0:
             raise ValueError("rail_friction_v0_mm_s must be positive")
+        recoil = float(recoil_gain)
+        if not (0.0 <= recoil <= 1.5):
+            raise ValueError("recoil_gain must be in [0.0, 1.5]")
         self.h = tick_time / SAMPLES_PER_TICK
         self.entry_every = SAMPLES_PER_TICK * int(entry_ticks)
         self.vel_scale = vel_per_mm_s * vel_gain
@@ -516,6 +594,13 @@ class FFTableGenerator:
         self.rail_friction_v0_mm_s = float(rail_friction_v0_mm_s)
         # Phase 4C: per-motor cogging & BEMF harmonic LUT (callable(pos_mm) -> mA)
         self.cogging_lut = cogging_lut
+        # Track 3A: planned two-mass belt-reaction rotor recoil cancellation gain
+        # (1.0 = exact planned pinning, 0.0 = rotor-only A/B baseline).
+        self.recoil_gain = recoil
+        # Track 3B: CoreXY off-diagonal belt-branch coupling sigma(x, y) (None = off)
+        self.mode_space_coupling = (
+            mode_space_coupling if kinematics == "corexy" else None
+        )
         # Largest change of a planned position between two samples that is still motion
         self.max_step = max_speed * self.h
         self.jumps = 0
@@ -629,11 +714,23 @@ class FFTableGenerator:
                 continue
             ax = (c0[0] - 2.0 * c1[0] + c2[0]) / (h * h)
             ay = (c0[1] - 2.0 * c1[1] + c2[1]) / (h * h)
+            sigma = (
+                max(-MAX_MODE_SPACE_SIGMA,
+                    min(MAX_MODE_SPACE_SIGMA,
+                        float(self.mode_space_coupling(c1[0], c1[1]))))
+                if self.mode_space_coupling is not None
+                else 0.0
+            )
             if sf_x is not None:
                 if self.belt_freq is not None:
                     sf_x.set_freq(self.belt_freq("x", c1[0], c1[1]))
                     sf_y.set_freq(self.belt_freq("y", c1[0], c1[1]))
-                u0 = (sf_x.advance(ax, h), sf_y.advance(ay, h))
+                u_rx = sf_x.advance(ax, h)
+                u_ry = sf_y.advance(ay, h)
+                if sigma != 0.0:
+                    u0 = (u_rx + sigma * u_ry, u_ry + sigma * u_rx)
+                else:
+                    u0 = (u_rx, u_ry)
             if k % self.entry_every == 0:
                 vel = (p0 - p2) / (2.0 * h)
                 acc = (p0 - 2.0 * p1 + p2) / (h * h)
@@ -652,6 +749,18 @@ class FFTableGenerator:
                     load_ax, load_ay = ax, ay
                 elif self.belt_inverse_mode == "off":
                     load_ax, load_ay = ax, ay
+                elif sigma != 0.0:
+                    inv_det = 1.0 / (1.0 - sigma * sigma)
+                    wx2 = load_x.omega * load_x.omega
+                    wy2 = load_y.omega * load_y.omega
+                    load_ax = inv_det * (
+                        wx2 * (load_x.defl - sigma * load_y.defl)
+                        + load_x.damping * (load_x.defl_rate - sigma * load_y.defl_rate)
+                    )
+                    load_ay = inv_det * (
+                        wy2 * (load_y.defl - sigma * load_x.defl)
+                        + load_y.damping * (load_y.defl_rate - sigma * load_x.defl_rate)
+                    )
                 else:
                     load_ax, load_ay = load_x.accel(), load_y.accel()
                 span_scale = (self.span_weight(c1[0], c1[1])
@@ -667,7 +776,8 @@ class FFTableGenerator:
                     fric_ma = self.rail_friction_ma_per_n * (sx * fx + sy * fy)
                 torque_ma = 1e-3 * (
                     self.rotor_gain * acc
-                    + span_scale * (sx * lgx * load_ax + sy * lgy * load_ay)
+                    + self.recoil_gain * span_scale
+                    * (sx * lgx * load_ax + sy * lgy * load_ay)
                 ) + span_scale * fric_ma
                 if cogging_active:
                     torque_ma += self.cogging_lut(p1)
@@ -687,8 +797,28 @@ class FFTableGenerator:
                 if self.belt_freq is not None:
                     load_x.set_freq(self.belt_freq("x", c1[0], c1[1]))
                     load_y.set_freq(self.belt_freq("y", c1[0], c1[1]))
-                load_x.advance(ax, h)
-                load_y.advance(ay, h)
+                if sigma != 0.0:
+                    hs = h / LOAD_SUBSTEPS
+                    wx2 = load_x.omega * load_x.omega
+                    wy2 = load_y.omega * load_y.omega
+                    cx, cy = load_x.damping, load_y.damping
+                    inv_det = 1.0 / (1.0 - sigma * sigma)
+                    for _ in range(LOAD_SUBSTEPS):
+                        ax_l = inv_det * (
+                            wx2 * (load_x.defl - sigma * load_y.defl)
+                            + cx * (load_x.defl_rate - sigma * load_y.defl_rate)
+                        )
+                        ay_l = inv_det * (
+                            wy2 * (load_y.defl - sigma * load_x.defl)
+                            + cy * (load_y.defl_rate - sigma * load_x.defl_rate)
+                        )
+                        load_x.defl_rate += (ax - ax_l) * hs
+                        load_y.defl_rate += (ay - ay_l) * hs
+                        load_x.defl += load_x.defl_rate * hs
+                        load_y.defl += load_y.defl_rate * hs
+                else:
+                    load_x.advance(ax, h)
+                    load_y.advance(ay, h)
             p2, p1 = p1, p0
             c2, c1 = c1, c0
         self.own = [p2, p1]

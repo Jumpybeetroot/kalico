@@ -901,7 +901,15 @@ class InputShaper:
                     )
                 else:
                     gains[axis] = [0.0] * (len(xs) * len(ys))
-            map_payload = (list(xs), list(ys), gains["x"], gains["y"])
+            get_cross = getattr(belt_map, "cross_coupling_grid", None)
+            cross_grid = get_cross() if get_cross is not None else None
+            map_payload = (
+                list(xs),
+                list(ys),
+                gains["x"],
+                gains["y"],
+                list(cross_grid) if cross_grid is not None else None,
+            )
         changed_axes = []
         for snap in snaps:
             axis = snap[1]
@@ -1013,10 +1021,15 @@ class InputShaper:
                             res,
                         )
                 if need_map_install:
-                    xs_m, ys_m, gx_m, gy_m = map_payload
+                    xs_m, ys_m, gx_m, gy_m, cross_m = map_payload
                     ffi_lib.input_shaper_set_stretch_map(
                         is_sk, len(xs_m), len(ys_m), xs_m, ys_m, gx_m, gy_m
                     )
+                    set_cross = getattr(
+                        ffi_lib, "input_shaper_set_cross_map", None
+                    )
+                    if cross_m is not None and set_cross is not None:
+                        set_cross(is_sk, len(xs_m), len(ys_m), xs_m, ys_m, cross_m)
 
         self.toolhead.register_lookahead_callback(_apply_at)
         return True
@@ -1122,6 +1135,11 @@ class InputShaper:
         ffi_lib.input_shaper_set_stretch_map(
             is_sk, len(xs), len(ys), xs, ys, gains["x"], gains["y"]
         )
+        get_cross = getattr(belt_map, "cross_coupling_grid", None)
+        cross_grid = get_cross() if get_cross is not None else None
+        set_cross = getattr(ffi_lib, "input_shaper_set_cross_map", None)
+        if cross_grid is not None and set_cross is not None:
+            set_cross(is_sk, len(xs), len(ys), xs, ys, cross_grid)
 
     def set_stretch_map_enabled(self, enabled):
         """Use (default) or ignore the [belt_frequency_map] in the step

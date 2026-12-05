@@ -22,6 +22,9 @@ FF_TORQUE_HW_CEILING_LSB = 2750
 # src/tmc4671_sync.c (~1.5 A @ 1.272 mA/LSB safe hybrid-stepper FW cap).
 FW_FLUX_HW_CEILING_LSB = 1179
 FW_FLUX_MAX_MA = 1500.0
+# Hard ceilings on Q16.16 in-ISR recoil oscillator coefficients (src/tmc4671_sync.c)
+RECOIL_MAX_W2_Q16 = 262144
+RECOIL_MAX_DAMP_Q16 = 262144
 REG_PID_TORQUE_FLUX_LIMITS = 0x5E
 # CHIPINFO_SI_TYPE reads ASCII "4671" on a responding TMC4671.
 CHIPINFO_SI_TYPE_TMC4671 = 0x34363731
@@ -380,6 +383,67 @@ def calc_field_weakening_params(
     return vel_knee_counts, slope_q16, max_flux_lsb
 
 
+def calc_recoil_params(
+    sync_rate,
+    freq_hz=0.0,
+    damping_ratio=0.05,
+    load_ma_per_m_s2=0.0,
+    rotation_distance=40.0,
+    current_scale_ma_lsb=1.272,
+    pos_poles=1.0,
+):
+    """Compute MCU integer params ``(w2_q16, damp_q16, gain_q16)`` for the
+    zero-extra-SPI in-ISR 2-mass planned rotor recoil oscillator
+    (``pin_rotor_ff`` for ``ff_source: internal``).
+
+    Setting ``load_ma_per_m_s2=0.0`` disables the oscillator cleanly
+    (returns ``(0, 0, 0)``, zero ISR overhead).
+    """
+    if sync_rate < 100:
+        raise ValueError("sync_rate must be at least 100 Hz")
+    if rotation_distance <= 0.0:
+        raise ValueError("rotation_distance must be positive")
+    if current_scale_ma_lsb <= 0.0:
+        raise ValueError("current_scale_ma_lsb must be positive")
+    if pos_poles <= 0.0:
+        raise ValueError("pos_poles must be positive")
+    if not (0.0 <= load_ma_per_m_s2 <= 200.0):
+        raise ValueError(
+            f"ff_pin_rotor_load_ma_per_m_s2 ({load_ma_per_m_s2}) must be in [0.0, 200.0]"
+        )
+    if not (0.0 <= damping_ratio <= 1.0):
+        raise ValueError(
+            f"ff_pin_rotor_damping_ratio ({damping_ratio}) must be in [0.0, 1.0]"
+        )
+    if freq_hz < 0.0 or freq_hz > 0.25 * sync_rate:
+        raise ValueError(
+            f"ff_pin_rotor_freq_hz ({freq_hz}) must be in [0.0, {0.25 * sync_rate}] Hz"
+        )
+    if load_ma_per_m_s2 == 0.0:
+        return 0, 0, 0
+    if freq_hz <= 0.0:
+        raise ValueError(
+            "ff_pin_rotor_freq_hz must be positive when ff_pin_rotor_load_ma_per_m_s2 > 0"
+        )
+
+    w_hat = 2.0 * math.pi * float(freq_hz) / float(sync_rate)
+    w2_q16 = max(1, min(RECOIL_MAX_W2_Q16, int(round((w_hat * w_hat) * 65536.0))))
+    damp_q16 = max(
+        0,
+        min(RECOIL_MAX_DAMP_Q16, int(round((2.0 * float(damping_ratio) * w_hat) * 65536.0))),
+    )
+    k_lsb_per_cnt_tick2 = (
+        (float(load_ma_per_m_s2) / float(current_scale_ma_lsb))
+        * (float(rotation_distance) * 1e-3)
+        * (float(sync_rate) ** 2)
+        / (float(TMC4671_COUNTS_PER_REV) * float(pos_poles))
+    )
+    gain_q16 = max(1, int(round(k_lsb_per_cnt_tick2 * 65536.0)))
+    if gain_q16 > 0xFFFFFFFF:
+        raise ValueError("computed ff_recoil_gain_q16 exceeds uint32 range")
+    return w2_q16, damp_q16, gain_q16
+
+
 def calc_fw_flux_headroom_lsb(burst_current_ma, drivers):
     """Return the largest |PID_FLUX_OFFSET| (LSB) that keeps every driver
     at or under the motor burst rating under vector stator current
@@ -615,6 +679,19 @@ class TMC4671Sync:
             raise config.error(
                 f"[tmc4671_sync {self.name}]: ff_field_weakening_max_ma needs "
                 f"sync_mode: position_equalizer or feedforward")
+        # Optional zero-extra-SPI in-ISR 2-mass planned rotor recoil oscillator
+        # (Stage 5A pin_rotor_ff for ff_source: internal). Default OFF (0.0).
+        self.ff_pin_rotor_freq_hz = config.getfloat(
+            "ff_pin_rotor_freq_hz", 0.0, minval=0.0, maxval=2500.0)
+        self.ff_pin_rotor_damping_ratio = config.getfloat(
+            "ff_pin_rotor_damping_ratio", 0.05, minval=0.0, maxval=1.0)
+        self.ff_pin_rotor_load_ma_per_m_s2 = config.getfloat(
+            "ff_pin_rotor_load_ma_per_m_s2", 0.0, minval=0.0, maxval=200.0)
+        if (self.ff_pin_rotor_load_ma_per_m_s2 > 0.0
+                and self.sync_mode == SYNC_MODE_TORQUE_MIRROR):
+            raise config.error(
+                f"[tmc4671_sync {self.name}]: ff_pin_rotor_load_ma_per_m_s2 needs "
+                f"sync_mode: position_equalizer")
         # Motor burst current rating, the one ceiling for torque feedforward.
         # The chip adds the 0x65 offset after its torque limiter (datasheet
         # Figure 32), so the clamp is trimmed to (burst - PID_TORQUE_FLUX_LIMITS)
@@ -627,6 +704,12 @@ class TMC4671Sync:
         self._torque_limits = {"leader": (None, None), "follower": (None, None)}
         self._ff_max_torque_lsb_requested = 0
         self._ff_accel_gain_q16_requested = 0
+        self._ff_recoil_gain_q16_requested = 0
+        self.ff_recoil_w2_q16 = 0
+        self.ff_recoil_damp_q16 = 0
+        self.ff_recoil_gain_q16 = 0
+        self._recoil_sent_nonzero = False
+        self.cmd_sync_config_recoil = None
         self.ff_torque_headroom_lsb = 0
         self._fw_max_flux_lsb_requested = 0
         self.fw_vel_knee_counts = 0
@@ -645,6 +728,15 @@ class TMC4671Sync:
             "ff_table_load_x_ma_per_m_s2", 0.0, minval=0.0, maxval=200.0)
         self.ff_table_load_y_ma_per_m_s2 = config.getfloat(
             "ff_table_load_y_ma_per_m_s2", 0.0, minval=0.0, maxval=200.0)
+        # Track 3A: planned two-mass belt reaction pinning gain in host_table
+        # (1.0 = full planned recoil cancellation; 0.0 = rotor-only A/B).
+        self.ff_table_recoil_gain = config.getfloat(
+            "ff_table_recoil_gain", 1.0, minval=0.0, maxval=1.5)
+        # Track 3B: CoreXY mode-space belt-branch decoupling in host_table
+        # (default off; pairs with [belt_frequency_map] corexy_cross_coupling_gain).
+        self.mode_space_ff = config.getboolean("mode_space_ff", False)
+        self.mode_space_belt_share = config.getfloat(
+            "mode_space_belt_share", 0.70, minval=-1.0, maxval=1.0)
         self.ff_table_belt_freq_x = config.getfloat(
             "ff_table_belt_freq_x", None, above=0.0)
         self.ff_table_belt_freq_y = config.getfloat(
@@ -797,6 +889,9 @@ class TMC4671Sync:
             "ff_field_weakening_vel_mm_s": self.ff_field_weakening_vel_mm_s,
             "ff_field_weakening_full_vel_mm_s": self.ff_field_weakening_full_vel_mm_s,
             "ff_field_weakening_max_ma": self.ff_field_weakening_max_ma,
+            "ff_pin_rotor_freq_hz": self.ff_pin_rotor_freq_hz,
+            "ff_pin_rotor_damping_ratio": self.ff_pin_rotor_damping_ratio,
+            "ff_pin_rotor_load_ma_per_m_s2": self.ff_pin_rotor_load_ma_per_m_s2,
             "torque_divergence_ma": self.torque_divergence_ma,
             "torque_divergence_ms": self.torque_divergence_ms,
         }
@@ -898,6 +993,19 @@ class TMC4671Sync:
             rotation_distance=self.equalizer_rotation_distance,
             current_scale_ma_lsb=self.equalizer_current_scale_ma_lsb,
         )
+        (
+            self.ff_recoil_w2_q16,
+            self.ff_recoil_damp_q16,
+            self._ff_recoil_gain_q16_requested,
+        ) = calc_recoil_params(
+            self.sync_rate,
+            freq_hz=self.ff_pin_rotor_freq_hz,
+            damping_ratio=self.ff_pin_rotor_damping_ratio,
+            load_ma_per_m_s2=self.ff_pin_rotor_load_ma_per_m_s2,
+            rotation_distance=self.equalizer_rotation_distance,
+            current_scale_ma_lsb=self.equalizer_current_scale_ma_lsb,
+            pos_poles=self.ff_pos_poles,
+        )
         self._apply_ff_torque_headroom()
         self.div_thresh_lsb, self.div_ticks = calc_divergence_guard_params(
             self.sync_rate,
@@ -944,6 +1052,12 @@ class TMC4671Sync:
             self.ff_max_torque_lsb,
             self.ff_accel_gain_q16,
         ) = self._ff_torque_values(self._torque_limits, self.fw_max_flux_lsb)
+        self.ff_recoil_gain_q16 = (
+            self._ff_recoil_gain_q16_requested
+            if (self.ff_max_torque_lsb > 0
+                and self.sync_mode == SYNC_MODE_POSITION_EQUALIZER)
+            else 0
+        )
 
     def _ff_clamp_ma(self):
         return self.ff_max_torque_lsb * self.equalizer_current_scale_ma_lsb
@@ -995,6 +1109,8 @@ class TMC4671Sync:
         smoother = self._smoother_accel_factor()
         kin = self._kinematics_accel_factor()
         accel_ff = self.ff_accel_ma_per_m_s2 if self.ff_accel_gain_q16 > 0 else 0.0
+        if getattr(self, "ff_recoil_gain_q16", 0) > 0:
+            accel_ff += getattr(self, "ff_pin_rotor_load_ma_per_m_s2", 0.0)
         coverage = calc_ff_accel_coverage_mm_s2(
             self._ff_clamp_ma(), accel_ff, smoother * kin)
         return coverage, smoother, kin
@@ -1016,9 +1132,12 @@ class TMC4671Sync:
         max_accel = getattr(toolhead, 'max_accel', None)
         if max_accel is None or float(max_accel) <= coverage:
             return None
+        accel_ff = self.ff_accel_ma_per_m_s2 if self.ff_accel_gain_q16 > 0 else 0.0
+        if getattr(self, "ff_recoil_gain_q16", 0) > 0:
+            accel_ff += getattr(self, "ff_pin_rotor_load_ma_per_m_s2", 0.0)
         return (f"TMC4671 Sync '{self.name}': torque feedforward saturates "
                 f"above {coverage:.0f} mm/s^2 (clamp {self._ff_clamp_ma():.0f} "
-                f"mA at {self.ff_accel_ma_per_m_s2:.1f} mA/(m/s^2), input "
+                f"mA at {accel_ff:.1f} mA/(m/s^2), input "
                 f"smoother motor acceleration {smoother:.2f}x, kinematics "
                 f"{kin:.2f}x), but max_accel is {float(max_accel):.0f} "
                 f"mm/s^2. Beyond that the feedforward is clipped and the "
@@ -1046,17 +1165,25 @@ class TMC4671Sync:
 
     def _ff_table_torque_requested(self):
         """True when the host table is the source and has a torque gain set."""
+        load_active = (
+            self.ff_table_recoil_gain > 0.0
+            and (self.ff_table_load_x_ma_per_m_s2 > 0.0
+                 or self.ff_table_load_y_ma_per_m_s2 > 0.0)
+        )
         return (self.ff_source == "host_table"
                 and (self.ff_table_rotor_ma_per_m_s2 > 0.0
-                     or self.ff_table_load_x_ma_per_m_s2 > 0.0
-                     or self.ff_table_load_y_ma_per_m_s2 > 0.0
+                     or load_active
                      or self.rail_friction_ff_n > 0.0
                      or self._cogging_lut_active()))
 
+    def _recoil_requested(self):
+        return self._ff_recoil_gain_q16_requested > 0
+
     def _ff_torque_requested(self):
-        """True when torque feedforward is asked for: ACCEL_FF (or a host-table
-        torque gain) together with FF_MAX_MA."""
+        """True when torque feedforward is asked for: ACCEL_FF, in-ISR recoil
+        FF, or a host-table torque gain together with FF_MAX_MA."""
         return ((self._ff_accel_gain_q16_requested > 0
+                 or self._ff_recoil_gain_q16_requested > 0
                  or self._ff_table_torque_requested())
                 and self._ff_max_torque_lsb_requested > 0)
 
@@ -1459,6 +1586,16 @@ class TMC4671Sync:
                 )
             else:
                 cogging_lut = None
+            mode_space_coupling = (
+                mod.CoreXYModeSpaceCoupling(
+                    x_min, x_max, y_min, y_max,
+                    belt_share=self.mode_space_belt_share,
+                    fixed_span_mm=self.awd_span_fixed_mm,
+                    kinematics=setup["kinematics"],
+                )
+                if (self.mode_space_ff and setup["kinematics"] == "corexy")
+                else None
+            )
             gen = mod.FFTableGenerator(
                 tick, vel_per_mm_s, self.ff_velocity_gain,
                 self.ff_table_rotor_ma_per_m_s2,
@@ -1474,7 +1611,9 @@ class TMC4671Sync:
                 rail_friction_ff_n=self.rail_friction_ff_n,
                 rail_friction_ma_per_n=rail_friction_ma_per_n,
                 rail_friction_v0_mm_s=self.rail_friction_v0_mm_s,
-                cogging_lut=cogging_lut)
+                cogging_lut=cogging_lut,
+                recoil_gain=self.ff_table_recoil_gain,
+                mode_space_coupling=mode_space_coupling)
             sender = mod.FFTableSender(
                 lambda clock, vel, torque, minclock, _m=index: self.queue_ff_entry(
                     clock, vel, torque, minclock=minclock, motor=_m),
@@ -1546,6 +1685,17 @@ class TMC4671Sync:
         ])
         self._fw_sent_nonzero = self.fw_max_flux_lsb > 0
 
+    def _send_recoil_config(self):
+        if self.cmd_sync_config_recoil is None:
+            return
+        self.cmd_sync_config_recoil.send([
+            self.sync_oid,
+            self.ff_recoil_w2_q16,
+            self.ff_recoil_damp_q16,
+            self.ff_recoil_gain_q16,
+        ])
+        self._recoil_sent_nonzero = self.ff_recoil_gain_q16 > 0
+
     def _settle_reduced_ff_clamp(self):
         """Wait until the MCU has applied a reduced torque-FF clamp.
 
@@ -1582,18 +1732,27 @@ class TMC4671Sync:
         limits[role] = (worst, scale)
         _, fw_max_flux = self._fw_values(limits)
         _, max_torque, accel_gain = self._ff_torque_values(limits, fw_max_flux)
+        recoil_gain = (
+            self._ff_recoil_gain_q16_requested
+            if (max_torque > 0 and self.sync_mode == SYNC_MODE_POSITION_EQUALIZER)
+            else 0
+        )
         ff_changed = (max_torque, accel_gain) != (self.ff_max_torque_lsb,
                                                   self.ff_accel_gain_q16)
+        recoil_changed = recoil_gain != self.ff_recoil_gain_q16
         fw_changed = fw_max_flux != self.fw_max_flux_lsb
-        if ff_changed or fw_changed:
+        if ff_changed or recoil_changed or fw_changed:
             lowered_ff = max_torque < self.ff_max_torque_lsb
             lowered_fw = fw_max_flux < self.fw_max_flux_lsb
             self._apply_ff_torque_headroom(limits)
             if fw_changed:
                 self._send_fw_config()
+            if recoil_changed:
+                self._send_recoil_config()
             if ff_changed:
                 self._send_ff_config()
             if ((lowered_ff and (self._ff_accel_gain_q16_requested
+                                 or self._ff_recoil_gain_q16_requested
                                  or self._ff_table_torque_requested()))
                     or (lowered_fw and self._fw_requested())):
                 self._settle_reduced_ff_clamp()
@@ -1607,12 +1766,20 @@ class TMC4671Sync:
             limits[role] = (live, scale)
             _, fw_max_flux = self._fw_values(limits)
             _, max_torque, accel_gain = self._ff_torque_values(limits, fw_max_flux)
+            recoil_gain = (
+                self._ff_recoil_gain_q16_requested
+                if (max_torque > 0 and self.sync_mode == SYNC_MODE_POSITION_EQUALIZER)
+                else 0
+            )
             ff_changed = (max_torque, accel_gain) != (self.ff_max_torque_lsb,
                                                       self.ff_accel_gain_q16)
+            recoil_changed = recoil_gain != self.ff_recoil_gain_q16
             fw_changed = fw_max_flux != self.fw_max_flux_lsb
             self._apply_ff_torque_headroom(limits)
             if fw_changed:
                 self._send_fw_config()
+            if recoil_changed:
+                self._send_recoil_config()
             if ff_changed:
                 self._send_ff_config()
             reason = self._ff_torque_blocked_reason()
@@ -1954,6 +2121,28 @@ class TMC4671Sync:
                 f"[tmc4671_sync {self.name}]: MCU firmware does not support "
                 f"tmc4671_sync_config_fw; re-flash MCU firmware to enable "
                 f"field weakening"
+            )
+        recoil_cmd_fmt = (
+            "tmc4671_sync_config_recoil oid=%c w2_q16=%u damp_q16=%u"
+            " gain_q16=%u"
+        )
+        if try_lookup is not None:
+            self.cmd_sync_config_recoil = try_lookup(recoil_cmd_fmt)
+        else:
+            self.cmd_sync_config_recoil = mcu.lookup_command(recoil_cmd_fmt)
+        if self.cmd_sync_config_recoil is not None:
+            mcu.add_config_cmd(
+                f"tmc4671_sync_config_recoil oid={self.sync_oid} "
+                f"w2_q16={self.ff_recoil_w2_q16} "
+                f"damp_q16={self.ff_recoil_damp_q16} "
+                f"gain_q16={self.ff_recoil_gain_q16}"
+            )
+            self._recoil_sent_nonzero = self.ff_recoil_gain_q16 > 0
+        elif self._recoil_requested():
+            raise self.printer.command_error(
+                f"[tmc4671_sync {self.name}]: MCU firmware does not support "
+                f"tmc4671_sync_config_recoil; re-flash MCU firmware to enable "
+                f"in-ISR rotor recoil cancellation"
             )
         self.cmd_sync_config_guard = mcu.lookup_command(
             "tmc4671_sync_config_guard oid=%c div_thresh_lsb=%hu div_ticks=%hu"
@@ -2314,6 +2503,16 @@ class TMC4671Sync:
                 f"headroom {self.fw_flux_headroom_lsb * self.equalizer_current_scale_ma_lsb:.0f}mA)"
             )
         )
+        recoil_text = (
+            "off"
+            if self.ff_recoil_gain_q16 == 0 and not self._recoil_requested()
+            else (
+                f"f={self.ff_pin_rotor_freq_hz:.1f}Hz "
+                f"zeta={self.ff_pin_rotor_damping_ratio:.3f} "
+                f"load={self.ff_pin_rotor_load_ma_per_m_s2:.1f}mA/(m/s^2) "
+                f"(q16={self.ff_recoil_gain_q16})"
+            )
+        )
         gcmd.respond_info(f"TMC4671 Sync '{self.name}' Stats (mode={self.sync_mode_name}):\n"
                            f"Cycles: {cycle_count}\n"
                            f"Overruns: {overrun_count}\n"
@@ -2335,6 +2534,7 @@ class TMC4671Sync:
                            f"lpf={self.ff_accel_lpf_hz:.0f}Hz, clamp=+/-{self._ff_clamp_ma():.0f}mA "
                            f"of {self.ff_max_torque_ma:.0f}mA requested, "
                            f"burst headroom {self.ff_torque_headroom_lsb * self.equalizer_current_scale_ma_lsb:.0f}mA)\n"
+                           f"Pin-Rotor Recoil FF: {recoil_text}\n"
                            f"Field Weakening: {fw_text}\n"
                            f"Feedforward accel coverage: {self._ff_accel_coverage_text()}\n"
                            f"{self._ff_table_text()}"
@@ -2360,6 +2560,8 @@ class TMC4671Sync:
             "ff_max_velocity_rpm", "ff_max_torque_ma",
             "ff_field_weakening_vel_mm_s", "ff_field_weakening_full_vel_mm_s",
             "ff_field_weakening_max_ma",
+            "ff_pin_rotor_freq_hz", "ff_pin_rotor_damping_ratio",
+            "ff_pin_rotor_load_ma_per_m_s2",
             "torque_divergence_ma", "torque_divergence_ms",
         )
         saved_tunables = {k: getattr(self, k) for k in tunables}
@@ -2385,6 +2587,9 @@ class TMC4671Sync:
                 self.ff_field_weakening_vel_mm_s = d["ff_field_weakening_vel_mm_s"]
                 self.ff_field_weakening_full_vel_mm_s = d["ff_field_weakening_full_vel_mm_s"]
                 self.ff_field_weakening_max_ma = d["ff_field_weakening_max_ma"]
+                self.ff_pin_rotor_freq_hz = d["ff_pin_rotor_freq_hz"]
+                self.ff_pin_rotor_damping_ratio = d["ff_pin_rotor_damping_ratio"]
+                self.ff_pin_rotor_load_ma_per_m_s2 = d["ff_pin_rotor_load_ma_per_m_s2"]
                 self.torque_divergence_ma = d["torque_divergence_ma"]
                 self.torque_divergence_ms = d["torque_divergence_ms"]
             elif preset_key == "baseline":
@@ -2397,6 +2602,7 @@ class TMC4671Sync:
                 self.equalizer_gain_override = None
                 self.ff_velocity_gain = 0.0
                 self.ff_accel_ma_per_m_s2 = 0.0
+                self.ff_pin_rotor_load_ma_per_m_s2 = 0.0
                 self.ff_field_weakening_max_ma = 0.0
             elif preset_key == "hardened":
                 # Recommended anti-runout hardened defaults (FF/FW off)
@@ -2408,6 +2614,7 @@ class TMC4671Sync:
                 self.equalizer_gain_override = None
                 self.ff_velocity_gain = 0.0
                 self.ff_accel_ma_per_m_s2 = 0.0
+                self.ff_pin_rotor_load_ma_per_m_s2 = 0.0
                 self.ff_field_weakening_max_ma = 0.0
             elif preset_key == "mirror_only":
                 # Pure dual-position mirroring with equalizer trim and FF/FW disabled
@@ -2419,6 +2626,7 @@ class TMC4671Sync:
                 self.equalizer_gain_override = None
                 self.ff_velocity_gain = 0.0
                 self.ff_accel_ma_per_m_s2 = 0.0
+                self.ff_pin_rotor_load_ma_per_m_s2 = 0.0
                 self.ff_field_weakening_max_ma = 0.0
             else:
                 raise gcmd.error(
@@ -2469,6 +2677,15 @@ class TMC4671Sync:
         fw_max_ma = gcmd.get_float("FW_MAX_MA", None, minval=0.0, maxval=FW_FLUX_MAX_MA)
         if fw_max_ma is not None:
             self.ff_field_weakening_max_ma = fw_max_ma
+        recoil_freq = gcmd.get_float("RECOIL_FREQ", None, minval=0.0, maxval=2500.0)
+        if recoil_freq is not None:
+            self.ff_pin_rotor_freq_hz = recoil_freq
+        recoil_damp = gcmd.get_float("RECOIL_DAMP", None, minval=0.0, maxval=1.0)
+        if recoil_damp is not None:
+            self.ff_pin_rotor_damping_ratio = recoil_damp
+        recoil_load = gcmd.get_float("RECOIL_LOAD_FF", None, minval=0.0, maxval=200.0)
+        if recoil_load is not None:
+            self.ff_pin_rotor_load_ma_per_m_s2 = recoil_load
         div_ma = gcmd.get_float("DIV_MA", None, minval=0.0, maxval=7000.0)
         if div_ma is not None:
             self.torque_divergence_ma = div_ma
@@ -2488,6 +2705,18 @@ class TMC4671Sync:
                 raise gcmd.error(
                     f"TMC4671 Sync '{self.name}': MCU firmware does not "
                     f"support tmc4671_sync_config_fw"
+                )
+            if (self.ff_pin_rotor_load_ma_per_m_s2 > 0.0
+                    and self.sync_mode == SYNC_MODE_TORQUE_MIRROR):
+                raise gcmd.error(
+                    f"TMC4671 Sync '{self.name}': in-ISR rotor recoil FF needs "
+                    f"sync_mode: position_equalizer"
+                )
+            if (self.ff_pin_rotor_load_ma_per_m_s2 > 0.0
+                    and self.cmd_sync_config_recoil is None):
+                raise gcmd.error(
+                    f"TMC4671 Sync '{self.name}': MCU firmware does not "
+                    f"support tmc4671_sync_config_recoil"
                 )
             try:
                 self._recompute_equalizer_params()
@@ -2528,6 +2757,10 @@ class TMC4671Sync:
                     or fw_max_ma is not None or self.fw_max_flux_lsb > 0
                     or self._fw_sent_nonzero):
                 self._send_fw_config()
+            if (recoil_freq is not None or recoil_damp is not None
+                    or recoil_load is not None or self.ff_recoil_gain_q16 > 0
+                    or self._recoil_sent_nonzero):
+                self._send_recoil_config()
             if div_ma is not None or div_ms is not None or (preset is not None and preset.strip().lower() == "config"):
                 self.cmd_sync_config_guard.send([
                     self.sync_oid,
@@ -2678,6 +2911,9 @@ class TMC4671Sync:
             self._send_ff_config()
             if self._fw_requested() or self.fw_max_flux_lsb > 0 or self._fw_sent_nonzero:
                 self._send_fw_config()
+            if (self._recoil_requested() or self.ff_recoil_gain_q16 > 0
+                    or self._recoil_sent_nonzero):
+                self._send_recoil_config()
 
             # For position_equalizer mode, latch the exact encoder/target offset
             # while stationary so engaging sync at any bed position has zero jump.

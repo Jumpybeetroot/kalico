@@ -2654,6 +2654,20 @@ freq_y:
 #residual_spread: 0.03
 #   Belt frequency error the map is assumed to leave, as a +/-
 #   fraction. The default is 0.03.
+#corexy_cross_coupling_gain: 0.0
+#   Optional CoreXY mode-space off-diagonal belt-stretch decoupling
+#   gain in [-1.0, 1.0] (typically ~0.70, the belt share of total axis
+#   compliance; flip sign if physical A/B belt routing is mirrored).
+#   Adds sigma(x, y) * u_y to X and sigma(x, y) * u_x to Y in the step
+#   generator when smooth_flatness is active, eliminating corner belt
+#   stiffness asymmetry crosstalk. The default is 0.0 (disabled).
+#belt_fixed_span_mm: 31.0
+#   Fixed idler-to-carriage belt span (mm) used to compute the CoreXY
+#   branch stiffness asymmetry sigma(x, y). The default is 31.0.
+#cross_xy:
+#   Optional explicit row-major grid of CoreXY off-diagonal coupling
+#   ratios sigma(x, y) (same dimensions as freq_x / freq_y, entries in
+#   [-0.95, 0.95]), overriding corexy_cross_coupling_gain.
 ```
 
 ### [belt_ring_test]

@@ -218,6 +218,8 @@ defs_kin_shaper = """
     int input_shaper_set_stretch_map(struct stepper_kinematics *sk
         , int nx, int ny, double xs[], double ys[]
         , double gain_x[], double gain_y[]);
+    int input_shaper_set_cross_map(struct stepper_kinematics *sk
+        , int nx, int ny, double xs[], double ys[], double cross_xy[]);
     void input_shaper_set_min_scan_window(struct stepper_kinematics *sk
         , double min_pre, double min_post);
     int input_shaper_schedule_slots_free(struct stepper_kinematics *sk
