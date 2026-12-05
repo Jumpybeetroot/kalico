@@ -2291,6 +2291,35 @@ Support for gcode arc (G2/G3) commands.
 #min_segment_length: 0.1
 #   Minimum segment length in mm when arc_tolerance is enabled.
 #   Default is 0.1mm.
+#shaper_pre_expand: False
+#   When True, expand planar XY (G17) G2/G3 arc radii outward per axis
+#   by k_axis * v_eff^2 / R (using the active X/Y input shaper or
+#   smoother radial shrinkage coefficient and LookAheadQueue-consistent
+#   arc speed) to cancel post-shaper radial shrinkage on small holes and
+#   fillets without slowing down. Commanded extrusion (E) still matches
+#   the nominal arc circumference, and start/end points are preserved
+#   exactly via a smooth cosine blend. Default is False (stock-identical).
+#shaper_pre_expand_gain: 1.0
+#   Multiplier applied to the analytical radial expansion (0.0 to 2.0).
+#   Default is 1.0.
+#shaper_pre_expand_max_mm: 0.25
+#   Absolute safety cap (in mm) on per-axis radial pre-expansion.
+#   Default is 0.25mm.
+#shaper_pre_expand_max_ratio: 0.20
+#   Maximum radial pre-expansion as a fraction of nominal arc radius
+#   (0.0 to 0.5). Default is 0.20.
+#shaper_pre_expand_ramp_fraction: 0.12
+#   Fraction of arc length at both endpoints over which radial
+#   pre-expansion smoothly ramps in and out with a C^1 cosine profile
+#   (0.0 to 0.5) to preserve tangent continuity into adjacent straight
+#   moves. Default is 0.12.
+#shaper_pre_expand_include_belt: True
+#   When True, subtract the belt's outward centrifugal stretch
+#   (1 - 2*zeta^2) / wn^2 from the motor-side 0.5*mu2 shrinkage so
+#   expansion targets the true physical toolhead radius (for
+#   smooth_flatness*, this collapses to the pure toolhead bell). Set to
+#   False only when belt stretch is already cancelled separately (e.g.,
+#   host_table kelvin_voigt). Default is True.
 ```
 
 ### [respond]

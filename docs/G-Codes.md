@@ -880,6 +880,12 @@ enabled:
   [E<pos>] [F<speed>] I<value> J<value>|I<value> K<value>|J<value> K<value>`
 - Arc Plane Select: G17 (XY plane), G18 (XZ plane), G19 (YZ plane)
 
+#### SET_ARC_PRE_EXPAND
+`SET_ARC_PRE_EXPAND [ENABLE=<0|1>] [GAIN=<value>] [MAX_MM=<value>] [MAX_RATIO=<value>] [RAMP_FRACTION=<value>] [INCLUDE_BELT=<0|1>]`:
+Enable, disable, or tune opt-in post-shaper G2/G3 radial arc pre-expansion at
+runtime. With no parameters, reports the active configuration. See
+[`[gcode_arcs]`](Config_Reference.md#gcode_arcs) for details.
+
 ### [gcode_macro]
 
 The following command is available when a

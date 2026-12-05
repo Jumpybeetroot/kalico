@@ -4726,6 +4726,578 @@ def run_suite_shaped_corner_bench(
     return rows
 
 
+def run_suite_track5c_bench(
+    sd,
+    bed_spread=SIM_BED_SPREAD,
+    verbose=True,
+):
+    """Run the Track 5C quantitative Go/No-Go bake-off for BOTH halves:
+      Half 1 (GO): Post-shaper G2/G3 arc/circle pre-expansion (`gcode_arcs.py`)
+                   with exact net toolhead shrinkage vs. naive motor-only mu2
+                   and Track 5A slowdown on R = 1.5, 2.5, 5.0 mm circles across
+                   AWD smooth_flatness, AWD smooth_mzv, and 2WD Voron smooth_mzv
+                   at +/-bed_spread, checking radial accuracy & E conservation.
+      Half 2 (NO-GO): 2D A/B belt-space shaping vs. Cartesian X/Y shaping on a
+                   coupled 2-DOF CoreXY belt-carriage plant (eigenmode rotation
+                   + 5-path sweep at bed center kA=kB and +/-15% kA/kB corner).
+    """
+    import types
+    import numpy as np
+
+    # Import real Kalico ArcSupport & input_shaper helper without side effects
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from klippy.extras import gcode_arcs, input_shaper as is_mod
+
+    shifts = (-bed_spread, 0.0, bed_spread) if bed_spread else (0.0,)
+
+    def _plan_and_sample_2d(
+        points,
+        speed,
+        ax_max,
+        ay_max,
+        scv=PATH_SCV,
+        min_cruise_ratio=PATH_MIN_CRUISE_RATIO,
+        curve_jd=0.025,
+        curve_accel_ratio=0.5,
+        curve_max_angle_deg=45.0,
+        shaped_dev_mm=0.0,
+        moments_x=None,
+        moments_y=None,
+        dt=PATH_DT,
+    ):
+        moves = []
+        for (x0, y0), (x1, y1) in zip(points[:-1], points[1:]):
+            dist = math.hypot(x1 - x0, y1 - y0)
+            if dist > 1e-9:
+                moves.append(
+                    {
+                        "start": (x0, y0),
+                        "dir": ((x1 - x0) / dist, (y1 - y0) / dist),
+                        "dist": dist,
+                    }
+                )
+
+        def dir_accel(rx, ry):
+            a = float("inf")
+            if abs(rx) > 1e-12:
+                a = min(a, ax_max / abs(rx))
+            if abs(ry) > 1e-12:
+                a = min(a, ay_max / abs(ry))
+            return a
+
+        smooth_r = 1.0 - min_cruise_ratio
+        cmax_rad = math.radians(curve_max_angle_deg)
+        max_cruise_v2 = speed * speed
+
+        for mv in moves:
+            rx, ry = mv["dir"]
+            a = dir_accel(rx, ry)
+            mv["accel"] = mv["decel"] = a
+            mv["jd"] = scv * scv * (math.sqrt(2.0) - 1.0) / a
+            mv["delta_v2"] = mv["decel_delta_v2"] = 2.0 * mv["dist"] * a
+            mv["smooth_delta_v2"] = mv["smooth_decel_delta_v2"] = mv["delta_v2"] * smooth_r
+            mv["max_start_v2"] = mv["max_smoothed_v2"] = 0.0
+
+        for i in range(1, len(moves)):
+            prev, cur = moves[i - 1], moves[i]
+            u1x, u1y = prev["dir"]
+            u2x, u2y = cur["dir"]
+            max_start_v2 = min(max_cruise_v2, prev["max_start_v2"] + prev["delta_v2"])
+            cos_theta = -(u1x * u2x + u1y * u2y)
+            sin_half = math.sqrt(max(0.5 * (1.0 - cos_theta), 0.0))
+            cos_half = math.sqrt(max(0.5 * (1.0 + cos_theta), 0.0))
+            if 1.0 - sin_half > 0.0 and cos_half > 0.0:
+                r_jd = sin_half / (1.0 - sin_half)
+                q_tan = 0.25 * sin_half / cos_half
+                m_cent = cur["delta_v2"] * q_tan
+                p_cent = prev["delta_v2"] * q_tan
+                geom_v2 = min(
+                    r_jd * cur["jd"] * cur["accel"],
+                    r_jd * prev["jd"] * prev["accel"],
+                    m_cent,
+                    p_cent,
+                )
+                alpha = math.acos(max(-1.0, min(1.0, -cos_theta)))
+                curve_cent_cap = None
+                if curve_jd > 0.0 and 1e-9 < alpha < cmax_rad:
+                    dux, duy = u2x - u1x, u2y - u1y
+                    nlen = math.hypot(dux, duy)
+                    if nlen > 1e-12:
+                        a_norm = min(dir_accel(dux / nlen, duy / nlen), cur["decel"], prev["decel"])
+                        a_curve = a_norm * curve_accel_ratio
+                        curve_cent_cap = min(cur["dist"], prev["dist"]) * 2.0 * a_curve * q_tan
+                        cv2 = min(r_jd * curve_jd * a_curve, curve_cent_cap)
+                        if cv2 > geom_v2:
+                            u = 1.0 - alpha / cmax_rad
+                            geom_v2 = geom_v2 + (u * u * (3.0 - 2.0 * u)) * (cv2 - geom_v2)
+
+                if shaped_dev_mm > 0.0 and moments_x and moments_y:
+                    h1x, h2xp, h2xn, mu2x, _, _ = moments_x
+                    h1y, h2yp, h2yn, mu2y, _, _ = moments_y
+                    dux, duy = u2x - u1x, u2y - u1y
+                    bax = cur["accel"] * h2xn * u2x - prev["decel"] * h2xp * u1x
+                    bay = cur["accel"] * h2yn * u2y - prev["decel"] * h2yp * u1y
+                    bvx, bvy = h1x * dux, h1y * duy
+                    qa = bvx * bvx + bvy * bvy
+                    if qa > 1e-18:
+                        qb = bvx * bax + bvy * bay
+                        qc = (bax * bax + bay * bay) - shaped_dev_mm * shaped_dev_mm
+                        v_sh = 0.0 if qc >= 0.0 else max(0.0, (-qb + math.sqrt(max(0.0, qb * qb - qa * qc))) / qa)
+                        nlen = math.hypot(dux, duy)
+                        if alpha > 1e-9 and nlen > 1e-12:
+                            mu2_e = math.hypot(mu2x * (dux / nlen), mu2y * (duy / nlen))
+                            if mu2_e > 1e-18:
+                                r_eff = 0.5 * min(cur["dist"], prev["dist"]) / max(cos_half / max(sin_half, 1e-9), 1e-9)
+                                v_sh = min(v_sh, math.sqrt(2.0 * r_eff * shaped_dev_mm / mu2_e))
+                        sc_v2 = min(v_sh * v_sh, m_cent, p_cent)
+                        if curve_cent_cap is not None:
+                            sc_v2 = min(sc_v2, curve_cent_cap)
+                        geom_v2 = sc_v2
+                max_start_v2 = min(max_start_v2, geom_v2)
+            cur["max_start_v2"] = max_start_v2
+            cur["max_smoothed_v2"] = min(max_start_v2, prev["max_smoothed_v2"] + prev["smooth_delta_v2"])
+
+        def peak_v2(mv, s2, e2, dist):
+            return 0.5 * (s2 + e2 + 2.0 * dist * mv["accel"])
+
+        def set_j(mv, s2, c2, e2):
+            mv["start_v"] = math.sqrt(max(0.0, s2))
+            mv["cruise_v"] = math.sqrt(max(0.0, c2))
+            mv["end_v"] = math.sqrt(max(0.0, e2))
+
+        delayed = []
+        next_end_v2 = next_sm_v2 = peak_c_v2 = 0.0
+        for mv in reversed(moves):
+            reach_s2 = next_end_v2 + mv["decel_delta_v2"]
+            s2 = min(mv["max_start_v2"], reach_s2)
+            reach_sm2 = next_sm_v2 + mv["smooth_decel_delta_v2"]
+            sm2 = min(mv["max_smoothed_v2"], reach_sm2)
+            if sm2 < reach_sm2:
+                if sm2 + mv["smooth_delta_v2"] > next_sm_v2 or delayed:
+                    peak_c_v2 = min(max_cruise_v2, peak_v2(mv, sm2, next_sm_v2, mv["dist"] * smooth_r))
+                    if delayed:
+                        mc = peak_c_v2
+                        for m, ms2, me2 in reversed(delayed):
+                            mc = min(mc, ms2)
+                            set_j(m, min(ms2, mc), mc, min(me2, mc))
+                        del delayed[:]
+                c2 = min(peak_v2(mv, s2, next_end_v2, mv["dist"]), max_cruise_v2, peak_c_v2)
+                set_j(mv, min(s2, c2), c2, min(next_end_v2, c2))
+            else:
+                delayed.append((mv, s2, next_end_v2))
+            next_end_v2, next_sm_v2 = s2, sm2
+
+        spans, t0 = [], 0.0
+        for mv in moves:
+            vs, vc, ve, a = mv["start_v"], mv["cruise_v"], mv["end_v"], mv["accel"]
+            at = (vc - vs) / a if vc > vs else 0.0
+            dt_ = (vc - ve) / a if vc > ve else 0.0
+            ad = (vc * vc - vs * vs) / (2.0 * a) if vc > vs else 0.0
+            dd = (vc * vc - ve * ve) / (2.0 * a) if vc > ve else 0.0
+            ct = max(mv["dist"] - ad - dd, 0.0) / vc if vc > 1e-9 else 0.0
+            spans.append((t0, at, ct, dt_, ad))
+            t0 += at + ct + dt_
+
+        t = np.arange(-PATH_PAD, t0 + PATH_PAD, dt)
+        xy = np.empty((len(t), 2))
+        xy[:] = moves[0]["start"]
+        last = moves[-1]
+        xy[t >= t0] = (
+            last["start"][0] + last["dir"][0] * last["dist"],
+            last["start"][1] + last["dir"][1] * last["dist"],
+        )
+        for mv, (tb, at, ct, dt_, ad) in zip(moves, spans):
+            sel = (t >= tb) & (t < tb + at + ct + dt_)
+            tt = t[sel] - tb
+            vs, vc, a = mv["start_v"], mv["cruise_v"], mv["accel"]
+            td = tt - at - ct
+            s = np.where(
+                tt < at,
+                vs * tt + 0.5 * a * tt * tt,
+                np.where(td < 0.0, ad + vc * (tt - at), ad + vc * ct + vc * td - 0.5 * a * td * td),
+            )
+            s = np.clip(s, 0.0, mv["dist"])
+            xy[sel, 0] = mv["start"][0] + mv["dir"][0] * s
+            xy[sel, 1] = mv["start"][1] + mv["dir"][1] * s
+        return t, xy, t0
+
+    def _emit_arc_via_real_gcode_arcs(
+        radius,
+        speed_mm_s,
+        ax_max,
+        ay_max,
+        mx,
+        my,
+        fx,
+        zx,
+        fy,
+        zy,
+        pre_expand=False,
+        include_belt=True,
+        ramp_fraction=0.12,
+        shaped_dev_mm=0.0,
+        laps=3,
+    ):
+        """Invoke real Kalico ArcSupport.cmd_G3 to generate segmented XY + E."""
+        class _MiniGCodeCmd:
+            def __init__(self, params):
+                self._p = dict(params)
+            def get_float(self, k, default=None, **_kw):
+                return float(self._p[k]) if (k in self._p and self._p[k] is not None) else default
+            def get_int(self, k, default=None, **_kw):
+                return int(self._p[k]) if (k in self._p and self._p[k] is not None) else default
+            def get_command_parameters(self):
+                return dict(self._p)
+            def respond_info(self, _msg):
+                pass
+            def error(self, msg):
+                return RuntimeError(msg)
+
+        class _MiniGCode:
+            def register_command(self, *_a, **_kw):
+                pass
+            def create_gcode_command(self, _c, _cl, params):
+                return _MiniGCodeCmd(params)
+
+        class _MiniGCodeMove:
+            def __init__(self, pos):
+                self.pos = list(pos)
+                self.pts = [(pos[0], pos[1])]
+                self.e_total = 0.0
+            def get_status(self):
+                return {
+                    "absolute_coordinates": True,
+                    "absolute_extrude": False,
+                    "gcode_position": list(self.pos),
+                    "speed": speed_mm_s * 60.0,
+                    "speed_factor": 1.0,
+                }
+            def cmd_G1(self, gcmd):
+                p = gcmd.get_command_parameters()
+                self.pos[0] = p.get("X", self.pos[0])
+                self.pos[1] = p.get("Y", self.pos[1])
+                self.pos[2] = p.get("Z", self.pos[2])
+                self.e_total += float(p.get("E", 0.0))
+                self.pts.append((self.pos[0], self.pos[1]))
+
+        class _MiniKin:
+            def calc_directional_accel(self, rx, ry, _rz=0.0):
+                a = float("inf")
+                if abs(rx) > 1e-12:
+                    a = min(a, ax_max / abs(rx))
+                if abs(ry) > 1e-12:
+                    a = min(a, ay_max / abs(ry))
+                return a
+
+        class _MiniToolHead:
+            square_corner_velocity = PATH_SCV
+            min_cruise_ratio = PATH_MIN_CRUISE_RATIO
+            curve_junction_deviation = 0.025
+            curve_accel_ratio = 0.5
+            curve_max_angle_rad = math.radians(45.0)
+            shaped_corner_deviation = shaped_dev_mm
+            _shaper_corner_moments = (mx, my)
+            def get_max_velocity(self):
+                return (700.0, max(ax_max, ay_max))
+            def get_kinematics(self):
+                return _MiniKin()
+
+        class _MiniInputShaper:
+            def get_radial_shrinkage_coeffs(self, include_belt=True):
+                return (
+                    is_mod._calc_radial_shrinkage_coeff(mx, fx, zx, include_belt),
+                    is_mod._calc_radial_shrinkage_coeff(my, fy, zy, include_belt),
+                )
+
+        gm = _MiniGCodeMove((radius, 0.0, 0.0, 0.0))
+        objs = {
+            "gcode": _MiniGCode(),
+            "gcode_move": gm,
+            "toolhead": _MiniToolHead(),
+            "input_shaper": _MiniInputShaper(),
+        }
+        printer = types.SimpleNamespace(
+            lookup_object=lambda name, default=None: objs.get(name, default),
+            load_object=lambda _cfg, name: objs[name],
+        )
+        cfg_vals = {
+            "resolution": 0.5,
+            "arc_tolerance": 0.005,
+            "min_segment_length": 0.05,
+            "shaper_pre_expand": pre_expand,
+            "shaper_pre_expand_gain": 1.0,
+            "shaper_pre_expand_max_mm": 0.25,
+            "shaper_pre_expand_max_ratio": 0.20,
+            "shaper_pre_expand_ramp_fraction": ramp_fraction,
+            "shaper_pre_expand_include_belt": include_belt,
+        }
+        cfg = types.SimpleNamespace(
+            get_printer=lambda: printer,
+            getfloat=lambda k, d=None, **_kw: float(cfg_vals.get(k, d)),
+            getboolean=lambda k, d=None: bool(cfg_vals.get(k, d)),
+        )
+        arcs = gcode_arcs.ArcSupport(cfg)
+        e_per_lap = 2.0 * math.pi * radius * 0.0375  # 0.45 x 0.20 mm bead / 2.405 mm^2
+        for _ in range(laps):
+            arcs.cmd_G3(
+                _MiniGCodeCmd(
+                    {
+                        "X": radius,
+                        "Y": 0.0,
+                        "I": -radius,
+                        "J": 0.0,
+                        "E": e_per_lap,
+                        "F": speed_mm_s * 60.0,
+                    }
+                )
+            )
+        return gm.pts, gm.e_total, e_per_lap * laps
+
+    # ------------------------------------------------------------------
+    # HALF 1 (GO): Post-shaper Arc/Circle Pre-Expansion
+    # ------------------------------------------------------------------
+    printers_h1 = [
+        ("AWD_Flatness(181/115Hz,100k/50k)", "flatness", 180.6, 0.104, 114.6, 0.066, 100000.0, 50000.0, 300.0),
+        ("AWD_MZV(181/115Hz,98k/42k)",      "mzv",      180.6, 0.104, 114.6, 0.066,  98000.0, 42000.0, 300.0),
+        ("2WD_Voron_MZV(56/39Hz,10k/5k)",   "mzv",       56.0, 0.080,  39.0, 0.080,  10000.0,  5000.0, 200.0),
+    ]
+    half1_rows = []
+    if verbose:
+        print(f"\n=== Track 5C Half 1 (GO): Post-Shaper Arc/Circle Pre-Expansion (+/-{bed_spread*100:.0f}% spread) ===")
+    for pname, stype, fx, zx, fy, zy, ax_max, ay_max, spd in printers_h1:
+        if stype == "flatness":
+            smx = sd.get_flatness_smoother(fx, zx, window_alpha=0.70)
+            smy = sd.get_flatness_smoother(fy, zy, window_alpha=0.70)
+        else:
+            smx = sd.get_mzv_smoother(fx, zx)
+            smy = sd.get_mzv_smoother(fy, zy)
+        mx = sd.calc_smoother_corner_moments(smx[0], smx[1], normalized=True)
+        my = sd.calc_smoother_corner_moments(smy[0], smy[1], normalized=True)
+        kx, _ = path_kernel(np, smx)
+        ky, _ = path_kernel(np, smy)
+        belts_x = [path_belt_response(np, fx * (1.0 + sh), zx) for sh in shifts]
+        belts_y = [path_belt_response(np, fy * (1.0 + sh), zy) for sh in shifts]
+        if verbose:
+            print(f"\n  [{pname}]")
+            print(f"  {'R(mm)':>5} | {'Strategy':<22} | {'time':>7} | {'mean_dR':>8} | {'max|dR|':>8} | {'E_err':>8}")
+            print("  " + "-" * 72)
+        for R in (1.5, 2.5, 5.0):
+            variants = [
+                ("Baseline",          False, True,  0.00, 0.000),
+                ("Track5A_Slow(20u)", False, True,  0.00, 0.020),
+                ("Naive_MotorMu2",    True,  False, 0.12, 0.000),
+                ("PreExpand_NetTH",   True,  True,  0.12, 0.000),
+            ]
+            for vlabel, do_exp, inc_belt, rfrac, sdev in variants:
+                pts, e_tot, e_nom = _emit_arc_via_real_gcode_arcs(
+                    R, spd, ax_max, ay_max, mx, my, fx, zx, fy, zy,
+                    pre_expand=do_exp, include_belt=inc_belt,
+                    ramp_fraction=rfrac, shaped_dev_mm=sdev, laps=3,
+                )
+                t_s, xy, t0 = _plan_and_sample_2d(
+                    pts, spd, ax_max, ay_max,
+                    shaped_dev_mm=sdev, moments_x=mx, moments_y=my,
+                )
+                mot = np.empty_like(xy)
+                for ax_i, ker in ((0, kx), (1, ky)):
+                    half = (len(ker) - 1) // 2
+                    x0 = xy[0, ax_i]
+                    sig = np.concatenate([xy[:, ax_i] - x0, np.full(len(ker), xy[-1, ax_i] - x0)])
+                    mot[:, ax_i] = np.convolve(sig, ker)[half : half + len(xy)] + x0
+                mid = (t_s >= 0.35 * t0) & (t_s <= 0.70 * t0)
+                worst_dr = 0.0
+                mean_dr_0 = 0.0
+                for sh, bx, by in zip(shifts, belts_x, belts_y):
+                    th_x = _path_convolve(np, mot[:, 0] - mot[0, 0], bx)[: len(mot)] + mot[0, 0]
+                    th_y = _path_convolve(np, mot[:, 1] - mot[0, 1], by)[: len(mot)] + mot[0, 1]
+                    dr = (np.hypot(th_x[mid], th_y[mid]) - R) * 1e3
+                    worst_dr = max(worst_dr, float(np.max(np.abs(dr))))
+                    if sh == 0.0:
+                        mean_dr_0 = float(np.mean(dr))
+                e_err = abs(e_tot - e_nom)
+                row = {
+                    "printer": pname,
+                    "radius_mm": R,
+                    "strategy": vlabel,
+                    "time_ms": t0 * 1e3,
+                    "mean_dr_um": mean_dr_0,
+                    "max_abs_dr_um": worst_dr,
+                    "e_err_mm": e_err,
+                }
+                half1_rows.append(row)
+                if verbose:
+                    print(
+                        f"  {R:5.1f} | {vlabel:<22} | {t0*1e3:6.1f}ms | "
+                        f"{mean_dr_0:+7.1f}u | {worst_dr:7.1f}u | {e_err:7.1e}"
+                    )
+
+    # ------------------------------------------------------------------
+    # HALF 2 (NO-GO): 2D A/B Belt-Space Shaping vs Cartesian X/Y Shaping
+    # ------------------------------------------------------------------
+    def _sim_coupled_corexy(t, mot_a, mot_b, m_x, m_y, k_a, k_b, c_a, c_b):
+        dt = float(t[1] - t[0])
+        n = len(t)
+        va_m = np.gradient(mot_a, dt)
+        vb_m = np.gradient(mot_b, dt)
+        x = 0.5 * (mot_a[0] + mot_b[0])
+        y = 0.5 * (mot_a[0] - mot_b[0])
+        vx = vy = 0.0
+        xh = np.empty(n)
+        yh = np.empty(n)
+
+        def deriv(xi, yi, vxi, vyi, am, bm, vam, vbm):
+            fa = k_a * (am - (xi + yi)) + c_a * (vam - (vxi + vyi))
+            fb = k_b * (bm - (xi - yi)) + c_b * (vbm - (vxi - vyi))
+            return vxi, vyi, (fa + fb) / m_x, (fa - fb) / m_y
+
+        for i in range(n):
+            xh[i], yh[i] = x, y
+            if i + 1 >= n:
+                break
+            am0, bm0, vam0, vbm0 = mot_a[i], mot_b[i], va_m[i], vb_m[i]
+            am1, bm1, vam1, vbm1 = mot_a[i + 1], mot_b[i + 1], va_m[i + 1], vb_m[i + 1]
+            amm, bmm = 0.5 * (am0 + am1), 0.5 * (bm0 + bm1)
+            vamm, vbmm = 0.5 * (vam0 + vam1), 0.5 * (vbm0 + vbm1)
+            k1 = deriv(x, y, vx, vy, am0, bm0, vam0, vbm0)
+            k2 = deriv(x + 0.5 * dt * k1[0], y + 0.5 * dt * k1[1], vx + 0.5 * dt * k1[2], vy + 0.5 * dt * k1[3], amm, bmm, vamm, vbmm)
+            k3 = deriv(x + 0.5 * dt * k2[0], y + 0.5 * dt * k2[1], vx + 0.5 * dt * k2[2], vy + 0.5 * dt * k2[3], amm, bmm, vamm, vbmm)
+            k4 = deriv(x + dt * k3[0], y + dt * k3[1], vx + dt * k3[2], vy + dt * k3[3], am1, bm1, vam1, vbm1)
+            x += (dt / 6.0) * (k1[0] + 2.0 * k2[0] + 2.0 * k3[0] + k4[0])
+            y += (dt / 6.0) * (k1[1] + 2.0 * k2[1] + 2.0 * k3[1] + k4[1])
+            vx += (dt / 6.0) * (k1[2] + 2.0 * k2[2] + 2.0 * k3[2] + k4[2])
+            vy += (dt / 6.0) * (k1[3] + 2.0 * k2[3] + 2.0 * k3[3] + k4[3])
+        return xh, yh
+
+    def _conv_zp(sig, ker):
+        half = (len(ker) - 1) // 2
+        s0 = sig[0]
+        padded = np.concatenate([sig - s0, np.full(len(ker), sig[-1] - s0)])
+        return np.convolve(padded, ker)[half : half + len(sig)] + s0
+
+    machines_h2 = [
+        ("AWD_Trident(222/125Hz)",   0.662, 222.0, 125.0, 0.080, 0.066, 80000.0, 50000.0, 300.0),
+        ("AWD_Ouroboros(181/115Hz)", 0.712, 180.6, 114.6, 0.104, 0.066, 80000.0, 50000.0, 300.0),
+        ("2WD_Voron(56/39Hz)",       0.865,  56.0,  39.0, 0.080, 0.080, 10000.0,  5000.0, 200.0),
+    ]
+    paths_h2 = [
+        ("90deg_XY_L",  [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0)]),
+        ("45deg_AB_L",  [(0.0, 0.0), (14.142, 14.142), (0.0, 28.284)]),
+        ("45deg_Acute", [(0.0, 0.0), (20.0, 0.0), (5.858, 14.142)]),
+        ("Square_20",   [(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0), (0.0, 0.0)]),
+        ("Notch_1mm",   [(0.0, 0.0), (10.0, 0.0), (10.0, 1.0), (11.0, 1.0), (11.0, 0.0), (21.0, 0.0)]),
+    ]
+    half2_eigen = []
+    half2_rows = []
+    if verbose:
+        print(f"\n=== Track 5C Half 2 (NO-GO): 2D A/B Belt-Space vs. Cartesian X/Y Shaping (+/-{bed_spread*100:.0f}%) ===")
+
+    dt_h2 = 0.0001  # 10 kHz RK4 (40x above 222 Hz, fast & accurate)
+    for mname, my, fx, fy, zx, zy, ax_max, ay_max, spd in machines_h2:
+        wy, wx = 2.0 * math.pi * fy, 2.0 * math.pi * fx
+        k0 = 0.5 * my * wy * wy
+        mx_eff = 2.0 * k0 / (wx * wx)
+        z_avg = 0.5 * (zx + zy)
+        c0 = z_avg * math.sqrt(2.0 * k0 * my)
+
+        for asym in (0.0, 0.15):
+            ka, kb = k0 * (1.0 + asym), k0 * (1.0 - asym)
+            K_mat = np.array([[ka + kb, ka - kb], [ka - kb, ka + kb]])
+            Minvh = np.diag([1.0 / math.sqrt(mx_eff), 1.0 / math.sqrt(my)])
+            vals, vecs = np.linalg.eigh(Minvh @ K_mat @ Minvh)
+            freqs = np.sqrt(vals) / (2.0 * math.pi)
+            v0, v1 = Minvh @ vecs[:, 0], Minvh @ vecs[:, 1]
+            ang_y = math.degrees(math.atan2(abs(v0[0]), abs(v0[1])))
+            ang_x = math.degrees(math.atan2(abs(v1[1]), abs(v1[0])))
+            half2_eigen.append(
+                {
+                    "machine": mname,
+                    "asym": asym,
+                    "f_lo_hz": float(freqs[0]),
+                    "f_hi_hz": float(freqs[1]),
+                    "rot_x_deg": ang_x,
+                    "rot_y_deg": ang_y,
+                }
+            )
+            if verbose:
+                print(
+                    f"  Eigen {mname:<25} | kA/kB={asym*100:2.0f}% | "
+                    f"modes=({freqs[0]:5.1f}, {freqs[1]:5.1f}) Hz | rot_from_XY=({ang_x:4.1f}, {ang_y:4.1f}) deg"
+                )
+
+        sm_x_mzv = sd.get_mzv_smoother(fx, zx)
+        sm_y_mzv = sd.get_mzv_smoother(fy, zy)
+        sm_x_flt = sd.get_flatness_smoother(fx, zx, window_alpha=0.70)
+        sm_y_flt = sd.get_flatness_smoother(fy, zy, window_alpha=0.70)
+        kx_mzv, _ = path_kernel(np, sm_x_mzv, dt=dt_h2)
+        ky_mzv, _ = path_kernel(np, sm_y_mzv, dt=dt_h2)
+        kx_flt, _ = path_kernel(np, sm_x_flt, dt=dt_h2)
+        ky_flt, _ = path_kernel(np, sm_y_flt, dt=dt_h2)
+        ka_geo, _ = path_kernel(np, sd.get_mzv_smoother(math.sqrt(fx * fy), z_avg), dt=dt_h2)
+        ka_2ei, _ = path_kernel(np, sd.get_2hump_ei_smoother(fy, z_avg), dt=dt_h2)
+        ka_2m = np.convolve(kx_mzv, ky_mzv)
+        ka_2m /= np.sum(ka_2m)
+
+        strats = [
+            ("Cart_XY:smooth_mzv",       "xy", kx_mzv, ky_mzv),
+            ("Cart_XY:smooth_flatness",  "xy", kx_flt, ky_flt),
+            ("Belt_AB:smooth_mzv(fy)",   "ab", ky_mzv, ky_mzv),
+            ("Belt_AB:smooth_mzv(geo)",  "ab", ka_geo, ka_geo),
+            ("Belt_AB:smooth_2hump_ei",  "ab", ka_2ei, ka_2ei),
+            ("Belt_AB:2mode_mzv(fx*fy)", "ab", ka_2m,  ka_2m),
+        ]
+        # Pre-plan trajectories once per machine
+        planned = {
+            pn: _plan_and_sample_2d(pts, spd, ax_max, ay_max, dt=dt_h2)
+            for pn, pts in paths_h2
+        }
+        for asym_lbl, asym in (("Center(kA=kB)", 0.0), ("Corner(+/-15%)", 0.15)):
+            if verbose:
+                print(f"\n  [{mname} — {asym_lbl}]")
+                print(f"  {'Strategy':<28} | {'90degXY':>7} | {'45degAB':>7} | {'Worst5':>7}")
+                print("  " + "-" * 58)
+            for slbl, space, k1, k2 in strats:
+                per_path = {}
+                for pn, pts in paths_h2:
+                    t_s, xy, _ = planned[pn]
+                    if space == "xy":
+                        mx_c = _conv_zp(xy[:, 0], k1)
+                        my_c = _conv_zp(xy[:, 1], k2)
+                        ma_c, mb_c = mx_c + my_c, mx_c - my_c
+                    else:
+                        ma_c = _conv_zp(xy[:, 0] + xy[:, 1], k1)
+                        mb_c = _conv_zp(xy[:, 0] - xy[:, 1], k2)
+                    worst_p = 0.0
+                    for df in shifts:
+                        k_sc = (1.0 + df) ** 2
+                        xh, yh = _sim_coupled_corexy(
+                            t_s, ma_c, mb_c, mx_eff, my,
+                            k0 * (1.0 + asym) * k_sc, k0 * (1.0 - asym) * k_sc,
+                            c0 * (1.0 + asym) * (1.0 + df), c0 * (1.0 - asym) * (1.0 + df),
+                        )
+                        st, ms = path_distance(np, np.column_stack([xh, yh])[::2], pts)
+                        worst_p = max(worst_p, st * 1e3, ms * 1e3)
+                    per_path[pn] = worst_p
+                worst_all = max(per_path.values())
+                half2_rows.append(
+                    {
+                        "machine": mname,
+                        "corner": asym_lbl,
+                        "strategy": slbl,
+                        "err_90xy_um": per_path["90deg_XY_L"],
+                        "err_45ab_um": per_path["45deg_AB_L"],
+                        "worst_um": worst_all,
+                    }
+                )
+                if verbose:
+                    print(
+                        f"  {slbl:<28} | {per_path['90deg_XY_L']:6.1f}u | "
+                        f"{per_path['45deg_AB_L']:6.1f}u | {worst_all:6.1f}u"
+                    )
+
+    return {"half1": half1_rows, "half2_eigen": half2_eigen, "half2_paths": half2_rows}
+
+
 def main():
     p = argparse.ArgumentParser(description="Coupled AWD CoreXY + C-in-the-Loop Simulator")
     p.add_argument("--1d", dest="run_1d", action="store_true", help="Run 1-axis loop benchmark")
@@ -4752,6 +5324,9 @@ def main():
     p.add_argument("--shaped-corner-bench", action="store_true",
                    help="Run the Track 5A post-shaper corner deviation (shaped_corner) "
                         "benchmark across all 8 fine-detail 2D paths")
+    p.add_argument("--track5c-bench", action="store_true",
+                   help="Run the Track 5C Go/No-Go benchmark (Half 1: post-shaper G2/G3 "
+                        "arc/circle pre-expansion; Half 2: 2D A/B belt-space vs. Cartesian X/Y shaping)")
     p.add_argument("--second-mode", type=float, default=0.0, metavar="SHARE",
                    help="--paths: put a second mode behind the belt that carries this share "
                         "(0-1) of the toolhead's motion, and add a two-mode kernel (default 0: off)")
@@ -4793,7 +5368,8 @@ def main():
     hw_specs = load_printdb_hardware_specs(motor_id=args.motor)
     run_all = not (args.run_1d or args.run_2d or args.bus or args.faults or args.recommend
                    or args.damping or args.machines or args.stretch or args.feedforward
-                   or args.chain or args.paths or args.kv_bench or args.shaped_corner_bench)
+                   or args.chain or args.paths or args.kv_bench or args.shaped_corner_bench
+                   or args.track5c_bench)
     rot_mm = float(args.pulley) * hw_specs["belt_pitch_mm"]
     sd, bq, ts = _load_kalico_modules()
 
@@ -4862,6 +5438,10 @@ def main():
         if args.shaped_corner_bench:
             run_suite_shaped_corner_bench(
                 sd, speed=args.speed, bed_spread=args.freq_spread
+            )
+        if args.track5c_bench:
+            run_suite_track5c_bench(
+                sd, bed_spread=args.freq_spread
             )
 
 

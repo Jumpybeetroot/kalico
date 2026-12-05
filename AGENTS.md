@@ -26,8 +26,8 @@ For detailed simulator studies, trade-off tables, and multi-mode smoother analys
 | `klippy/chelper/{itersolve.c,kin_shaper.c,trapq.c}` | `itersolve_sample_positions()`, map-scaled belt-stretch smoother & zero-stop $C^2$ shaper crossfade, and `trapq_append_asymmetric()` for asymmetric accel/decel & velocity-tapered ramps. |
 | `klippy/extras/{shaper_defs,shaper_calibrate,usable_accel,extruder_smoother}.py` | `smooth_flatness{,_zvd,_ei}`, `INPUT_SMOOTHERS`, `INVERSE_MODEL_SMOOTHERS`, `freq_spread` worst-case scoring, `USABLE_ACCEL=1` report, exact physical nozzle kernels. |
 | `klippy/extras/{belt_frequency_map,belt_frequency_check,belt_ring_test,ring_analysis}.py` | Bilinear `1/f²` bed belt-frequency map, pre-print drift check, `CORNER_RING_TEST`, `BELT_STRETCH_CALIBRATE`, ring fitting, mode split, `second_mode_share`. |
-| `scripts/{sim_awd_corexy,analyze_awd_resonances,analyze_belt_modes}.py` | 25 kHz coupled AWD physics + compiled C simulator (`--damping/--machines/--stretch/--feedforward/--chain/--paths/--second-mode/--kv-bench/--shaped-corner-bench`), `TEST_RESONANCES` CSV & dual-accelerometer mode analyzers. |
-| `config/example-awd-ouroboros.cfg`, `test/test_*.py` | Dual-Ouroboros template config; host Python + `-Wall -Wextra -Werror` C-compiled ISR/chelper test suites (`test_shaped_corner`, `test_asymmetric_taper_planner`, `test_tmc4671_*`, `test_smooth_flatness`, `test_awd_host_boot`, `test_belt_*`, `test_usable_accel`, `test_ring_analysis`, `test_sim_*`). |
+| `scripts/{sim_awd_corexy,analyze_awd_resonances,analyze_belt_modes}.py` | 25 kHz coupled AWD physics + compiled C simulator (`--damping/--machines/--stretch/--feedforward/--chain/--paths/--second-mode/--kv-bench/--shaped-corner-bench/--track5c-bench`), `TEST_RESONANCES` CSV & dual-accelerometer mode analyzers. |
+| `config/example-awd-ouroboros.cfg`, `test/test_*.py` | Dual-Ouroboros template config; host Python + `-Wall -Wextra -Werror` C-compiled ISR/chelper test suites (`test_track5c_arc_pre_expand`, `test_shaped_corner`, `test_asymmetric_taper_planner`, `test_tmc4671_*`, `test_smooth_flatness`, `test_awd_host_boot`, `test_belt_*`, `test_usable_accel`, `test_ring_analysis`, `test_sim_*`). |
 
 ---
 
@@ -91,7 +91,8 @@ For detailed simulator studies, trade-off tables, and multi-mode smoother analys
 
 ```bash
 # 1. Host Python + C-compiled ISR, chelper & randomized planner fuzz tests (.venv has PrintDB installed)
-.venv/bin/pytest --noconftest test/test_shaped_corner.py \
+.venv/bin/pytest --noconftest test/test_track5c_arc_pre_expand.py \
+    test/test_shaped_corner.py \
     test/test_asymmetric_taper_planner.py \
     test/test_firmware_retraction_blend.py test/test_curve_planner.py \
     test/test_shaper_blend_and_thermal.py test/test_planner_invariants_fuzz.py \

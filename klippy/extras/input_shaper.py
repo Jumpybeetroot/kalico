@@ -6,10 +6,32 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import collections
 import logging
+import math
 
 from klippy import chelper
 
 from . import extruder_smoother, shaper_defs
+
+
+def _calc_radial_shrinkage_coeff(moments, freq, damping_ratio, include_belt):
+    """Return second-order circular radial shrinkage coefficient k (s^2) so
+    a circle of radius R traversed at speed v shrinks by k * v^2 / R.
+
+    Motor-side convolution shrinks radius by 0.5 * mu2 * v^2 / R, while the
+    flexible belt stretches outward under centripetal acceleration by
+    (1 - 2 * zeta^2) / wn^2 * v^2 / R. Subtracting the belt term yields the
+    exact physical toolhead shrinkage for both standard shapers/smoothers and
+    inverse-model smoothers (where it collapses algebraically to 0.5 * mu2 of
+    the pure toolhead bell).
+    """
+    k_mot = 0.5 * moments.mu2
+    if k_mot <= 0.0:
+        return 0.0
+    if include_belt and freq > 0.0:
+        wn = 2.0 * math.pi * freq
+        belt_expand = (1.0 - 2.0 * damping_ratio * damping_ratio) / (wn * wn)
+        return max(0.0, k_mot - belt_expand)
+    return k_mot
 
 
 def parse_float_list(list_str):
@@ -206,6 +228,21 @@ class AxisInputShaper:
         if not self.n:
             return shaper_defs.ZERO_CORNER_MOMENTS
         return shaper_defs.calc_shaper_corner_moments(self.A, self.T)
+
+    def get_radial_shrinkage_coeff(self, include_belt=True):
+        if not self.n:
+            return 0.0
+        freq = float(getattr(self.params, "shaper_freq", 0.0) or 0.0)
+        zeta = float(
+            getattr(
+                self.params,
+                "damping_ratio",
+                shaper_defs.DEFAULT_DAMPING_RATIO,
+            )
+        )
+        return _calc_radial_shrinkage_coeff(
+            self.get_corner_moments(), freq, zeta, include_belt
+        )
 
     def get_scan_window(self):
         if not self.n:
@@ -512,6 +549,21 @@ class AxisInputSmoother:
             self.coeffs, self.smooth_time, normalized=False
         )
 
+    def get_radial_shrinkage_coeff(self, include_belt=True):
+        if not self.is_enabled():
+            return 0.0
+        freq = float(getattr(self.params, "smoother_freq", 0.0) or 0.0)
+        zeta = float(
+            getattr(
+                self.params,
+                "damping_ratio",
+                shaper_defs.DEFAULT_DAMPING_RATIO,
+            )
+        )
+        return _calc_radial_shrinkage_coeff(
+            self.get_corner_moments(), freq, zeta, include_belt
+        )
+
     def get_scan_window(self):
         if self.smooth_time <= 0.0:
             return (0.0, 0.0)
@@ -721,6 +773,16 @@ class InputShaper:
 
     def get_shapers(self):
         return self.shapers
+
+    def get_radial_shrinkage_coeffs(self, include_belt=True):
+        """Return (kx, ky) in s^2 for active X/Y shapers or smoothers."""
+        by_axis = {
+            shaper.get_axis(): shaper.get_radial_shrinkage_coeff(
+                include_belt=include_belt
+            )
+            for shaper in self.shapers
+        }
+        return by_axis.get("x", 0.0), by_axis.get("y", 0.0)
 
     def connect(self):
         self.toolhead = self.printer.lookup_object("toolhead")
