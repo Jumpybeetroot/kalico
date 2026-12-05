@@ -30,6 +30,11 @@ InputShaperCfg = collections.namedtuple(
 InputSmootherCfg = collections.namedtuple(
     "InputSmootherCfg", ("name", "init_func", "min_freq")
 )
+CornerMoments = collections.namedtuple(
+    "CornerMoments",
+    ("h1", "h2_pos", "h2_neg", "mu2", "w_max", "max_impulse_weight"),
+)
+ZERO_CORNER_MOMENTS = CornerMoments(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
 
 def get_none_shaper():
@@ -721,6 +726,96 @@ def get_smoother_offset(C, t_sm, normalized=True):
                 int_t0 += c / (2**i * (i + 1))
         int_t1 *= t_sm
     return int_t1 / int_t0
+
+
+def calc_shaper_corner_moments(A, T):
+    """Return motor-side CornerMoments for a discrete input shaper (A, T)."""
+    if not A or not T or len(A) != len(T):
+        return ZERO_CORNER_MOMENTS
+    total = sum(A)
+    if total <= 0.0:
+        return ZERO_CORNER_MOMENTS
+    inv_total = 1.0 / total
+    t_offs = sum(a * t for a, t in zip(A, T)) * inv_total
+    h1_pos = h1_neg = h2_pos = h2_neg = 0.0
+    max_abs_a = 0.0
+    for a, t in zip(A, T):
+        abs_a = abs(a)
+        if abs_a > max_abs_a:
+            max_abs_a = abs_a
+        tau = t - t_offs
+        if tau >= 0.0:
+            h1_pos += a * tau
+            h2_pos += a * tau * tau
+        else:
+            h1_neg += a * (-tau)
+            h2_neg += a * tau * tau
+    h1 = max(0.0, 0.5 * (h1_pos + h1_neg) * inv_total)
+    h2_pos = max(0.0, 0.5 * h2_pos * inv_total)
+    h2_neg = max(0.0, 0.5 * h2_neg * inv_total)
+    mu2 = 2.0 * (h2_pos + h2_neg)
+    return CornerMoments(
+        h1, h2_pos, h2_neg, mu2, 0.0, max_abs_a * inv_total
+    )
+
+
+def _poly_power_integral(C, lo, hi, m):
+    """Exact integral int_{lo}^{hi} u^m * sum_k C[k] u^k du."""
+    total = 0.0
+    for k, c in enumerate(C):
+        if c == 0.0:
+            continue
+        p = k + m + 1
+        total += c * (hi**p - lo**p) / float(p)
+    return total
+
+
+def calc_smoother_corner_moments(C, t_sm, normalized=True, w_max_steps=128):
+    """Return motor-side CornerMoments for a polynomial input smoother."""
+    if not C or t_sm <= 0.0:
+        return ZERO_CORNER_MOMENTS
+    half = 0.5 * t_sm if normalized else 0.5
+    scale_t = 1.0 if normalized else float(t_sm)
+    area = _poly_power_integral(C, -half, half, 0)
+    if abs(area) <= 1e-18:
+        return ZERO_CORNER_MOMENTS
+    inv_area = 1.0 / area
+    u0 = _poly_power_integral(C, -half, half, 1) * inv_area
+    if u0 < -half:
+        u0 = -half
+    elif u0 > half:
+        u0 = half
+
+    # Past (u in [u0, half]) -> tau = (u - u0) * scale_t >= 0 (incoming decel)
+    p0 = _poly_power_integral(C, u0, half, 0)
+    p1 = _poly_power_integral(C, u0, half, 1)
+    p2 = _poly_power_integral(C, u0, half, 2)
+    # Future (u in [-half, u0]) -> tau = (u - u0) * scale_t <= 0 (outgoing accel)
+    n0 = _poly_power_integral(C, -half, u0, 0)
+    n1 = _poly_power_integral(C, -half, u0, 1)
+    n2 = _poly_power_integral(C, -half, u0, 2)
+
+    h1 = max(0.0, ((p1 - u0 * p0) * inv_area) * scale_t)
+    h2_pos = (
+        0.5 * ((p2 - 2.0 * u0 * p1 + u0 * u0 * p0) * inv_area) * (scale_t**2)
+    )
+    h2_neg = (
+        0.5 * ((n2 - 2.0 * u0 * n1 + u0 * u0 * n0) * inv_area) * (scale_t**2)
+    )
+    mu2 = max(0.0, 2.0 * (h2_pos + h2_neg))
+
+    max_abs_w = 0.0
+    step = (2.0 * half) / float(w_max_steps)
+    for i in range(w_max_steps + 1):
+        u = -half + i * step
+        w = 0.0
+        for c in reversed(C):
+            w = w * u + c
+        aw = abs(w)
+        if aw > max_abs_w:
+            max_abs_w = aw
+    w_max = max_abs_w / (abs(area) * scale_t)
+    return CornerMoments(h1, h2_pos, h2_neg, mu2, w_max, 0.0)
 
 
 # min_freq for each shaper is chosen to have projected max_accel ~= 1500

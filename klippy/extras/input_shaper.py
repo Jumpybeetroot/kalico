@@ -202,6 +202,11 @@ class AxisInputShaper:
     def is_enabled(self):
         return self.n > 0
 
+    def get_corner_moments(self):
+        if not self.n:
+            return shaper_defs.ZERO_CORNER_MOMENTS
+        return shaper_defs.calc_shaper_corner_moments(self.A, self.T)
+
     def get_scan_window(self):
         if not self.n:
             return (0.0, 0.0)
@@ -499,6 +504,13 @@ class AxisInputSmoother:
 
     def is_enabled(self):
         return self.smooth_time > 0.0
+
+    def get_corner_moments(self):
+        if not self.is_enabled():
+            return shaper_defs.ZERO_CORNER_MOMENTS
+        return shaper_defs.calc_smoother_corner_moments(
+            self.coeffs, self.smooth_time, normalized=False
+        )
 
     def get_scan_window(self):
         if self.smooth_time <= 0.0:
@@ -947,6 +959,21 @@ class InputShaper:
         self.toolhead.register_lookahead_callback(_apply_at)
         return True
 
+    def _sync_toolhead_corner_moments(self):
+        if self.toolhead is None:
+            return
+        setter = getattr(self.toolhead, "set_shaper_corner_moments", None)
+        if setter is None:
+            return
+        by_axis = {
+            shaper.get_axis(): shaper.get_corner_moments()
+            for shaper in self.shapers
+        }
+        setter(
+            by_axis.get("x", shaper_defs.ZERO_CORNER_MOMENTS),
+            by_axis.get("y", shaper_defs.ZERO_CORNER_MOMENTS),
+        )
+
     def _update_input_shaping(self, error=None, blend_time=0.0):
         snaps, stretch_snaps, map_payload, changed_axes = (
             self._collect_blend_payload()
@@ -955,6 +982,7 @@ class InputShaper:
             if self._schedule_input_shaping(
                 blend_time, changed_axes, map_payload
             ):
+                self._sync_toolhead_corner_moments()
                 return
         self.toolhead.flush_step_generation()
         self._pending_blend_callbacks = {"x": 0, "y": 0}
@@ -989,6 +1017,7 @@ class InputShaper:
             snap[1]: (snap, stretch_snaps.get(snap[1])) for snap in snaps
         }
         self._active_stretch_map_payload = map_payload
+        self._sync_toolhead_corner_moments()
         motion_queuing = self.printer.lookup_object("motion_queuing")
         motion_queuing.check_step_generation_scan_windows()
         if failed_shapers:

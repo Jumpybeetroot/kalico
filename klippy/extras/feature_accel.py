@@ -169,6 +169,8 @@ class MotionLimits:
         "curve_junction_deviation",
         "curve_accel_ratio",
         "decel_accel_ratio",
+        "shaped_corner_deviation",
+        "shaped_corner_min_accel_ratio",
     )
 
     def __init__(
@@ -181,6 +183,8 @@ class MotionLimits:
         curve_junction_deviation=None,
         curve_accel_ratio=None,
         decel_accel_ratio=None,
+        shaped_corner_deviation=None,
+        shaped_corner_min_accel_ratio=None,
     ):
         self.accel = float(accel)
         self.max_x_accel = (
@@ -202,6 +206,16 @@ class MotionLimits:
         self.decel_accel_ratio = (
             None if decel_accel_ratio is None else float(decel_accel_ratio)
         )
+        self.shaped_corner_deviation = (
+            None
+            if shaped_corner_deviation is None
+            else float(shaped_corner_deviation)
+        )
+        self.shaped_corner_min_accel_ratio = (
+            None
+            if shaped_corner_min_accel_ratio is None
+            else float(shaped_corner_min_accel_ratio)
+        )
 
     def as_dict(self):
         return {
@@ -213,6 +227,10 @@ class MotionLimits:
             "curve_junction_deviation": self.curve_junction_deviation,
             "curve_accel_ratio": self.curve_accel_ratio,
             "decel_accel_ratio": self.decel_accel_ratio,
+            "shaped_corner_deviation": self.shaped_corner_deviation,
+            "shaped_corner_min_accel_ratio": (
+                self.shaped_corner_min_accel_ratio
+            ),
         }
 
 
@@ -295,6 +313,8 @@ class FeatureProfile:
         "curve_junction_deviation",
         "curve_accel_ratio",
         "decel_accel_ratio",
+        "shaped_corner_deviation",
+        "shaped_corner_min_accel_ratio",
         "shaper_type_x",
         "shaper_type_y",
         "shaper_freq_x",
@@ -313,6 +333,8 @@ class FeatureProfile:
         curve_junction_deviation=None,
         curve_accel_ratio=None,
         decel_accel_ratio=None,
+        shaped_corner_deviation=None,
+        shaped_corner_min_accel_ratio=None,
         shaper_type_x=None,
         shaper_type_y=None,
         shaper_freq_x=None,
@@ -328,6 +350,8 @@ class FeatureProfile:
         self.curve_junction_deviation = curve_junction_deviation
         self.curve_accel_ratio = curve_accel_ratio
         self.decel_accel_ratio = decel_accel_ratio
+        self.shaped_corner_deviation = shaped_corner_deviation
+        self.shaped_corner_min_accel_ratio = shaped_corner_min_accel_ratio
         self.shaper_type_x = shaper_type_x
         self.shaper_type_y = shaper_type_y
         self.shaper_freq_x = shaper_freq_x
@@ -376,6 +400,10 @@ def _motion_equal(a, b):
         )
         and _float_close(a.curve_accel_ratio, b.curve_accel_ratio)
         and _float_close(a.decel_accel_ratio, b.decel_accel_ratio)
+        and _float_close(a.shaped_corner_deviation, b.shaped_corner_deviation)
+        and _float_close(
+            a.shaped_corner_min_accel_ratio, b.shaped_corner_min_accel_ratio
+        )
     )
 
 
@@ -449,12 +477,16 @@ class FeatureAccel:
         self._cfg_max_decel_ratio = config.getfloat(
             "max_decel_accel_ratio", None, above=0.0, maxval=4.0
         )
+        self._cfg_max_shaped_corner_dev = config.getfloat(
+            "max_shaped_corner_deviation", None, minval=0.0
+        )
 
         # Parse per-feature profiles
         self.profiles = {}
         self._has_shaper_overrides = False
         self._has_curve_overrides = False
         self._has_decel_overrides = False
+        self._has_shaped_corner_overrides = False
         for feat in CANONICAL_FEATURES:
             shaper_both = config.get("%s_shaper_type" % (feat,), None)
             if shaper_both is not None:
@@ -500,6 +532,15 @@ class FeatureAccel:
                     above=0.0,
                     maxval=4.0,
                 ),
+                shaped_corner_deviation=config.getfloat(
+                    "%s_shaped_corner_deviation" % (feat,), None, minval=0.0
+                ),
+                shaped_corner_min_accel_ratio=config.getfloat(
+                    "%s_shaped_corner_min_accel_ratio" % (feat,),
+                    None,
+                    above=0.0,
+                    maxval=1.0,
+                ),
                 shaper_type_x=shaper_x,
                 shaper_type_y=shaper_y,
                 shaper_freq_x=config.getfloat(
@@ -532,6 +573,11 @@ class FeatureAccel:
                     self._has_curve_overrides = True
                 if prof.decel_accel_ratio is not None:
                     self._has_decel_overrides = True
+                if (
+                    prof.shaped_corner_deviation is not None
+                    or prof.shaped_corner_min_accel_ratio is not None
+                ):
+                    self._has_shaped_corner_overrides = True
 
         self.toolhead = None
         self.kin = None
@@ -620,6 +666,18 @@ class FeatureAccel:
                 getattr(self.toolhead, "decel_accel_ratio", 1.0),
             )
         )
+        base_sc_dev = float(
+            orig_cfg.get(
+                "shaped_corner_deviation",
+                getattr(self.toolhead, "shaped_corner_deviation", 0.0),
+            )
+        )
+        base_sc_min_a = float(
+            orig_cfg.get(
+                "shaped_corner_min_accel_ratio",
+                getattr(self.toolhead, "shaped_corner_min_accel_ratio", 1.0),
+            )
+        )
         if self._cfg_max_curve_jd is not None:
             ceiling_curve_jd = self._cfg_max_curve_jd
         elif base_curve_jd > 0.0:
@@ -630,6 +688,12 @@ class FeatureAccel:
             ceiling_decel_ratio = self._cfg_max_decel_ratio
         else:
             ceiling_decel_ratio = max(1.0, base_decel_ratio)
+        if self._cfg_max_shaped_corner_dev is not None:
+            ceiling_sc_dev = self._cfg_max_shaped_corner_dev
+        elif base_sc_dev > 0.0:
+            ceiling_sc_dev = base_sc_dev
+        else:
+            ceiling_sc_dev = 0.50
         if self._has_limited_xy:
             base_x = float(
                 orig_cfg.get("max_x_accel", self.kin.max_x_accel)
@@ -650,10 +714,15 @@ class FeatureAccel:
             curve_junction_deviation=ceiling_curve_jd,
             curve_accel_ratio=1.0,
             decel_accel_ratio=ceiling_decel_ratio,
+            shaped_corner_deviation=ceiling_sc_dev,
+            shaped_corner_min_accel_ratio=1.0,
         )
         use_curve_baseline = self._has_curve_overrides or base_curve_jd > 0.0
         use_decel_baseline = (
             self._has_decel_overrides or abs(base_decel_ratio - 1.0) > _TOL
+        )
+        use_sc_baseline = (
+            self._has_shaped_corner_overrides or base_sc_dev > 0.0
         )
         self._baseline_motion = MotionLimits(
             accel=base_accel,
@@ -669,6 +738,12 @@ class FeatureAccel:
             ),
             decel_accel_ratio=(
                 base_decel_ratio if use_decel_baseline else None
+            ),
+            shaped_corner_deviation=(
+                base_sc_dev if use_sc_baseline else None
+            ),
+            shaped_corner_min_accel_ratio=(
+                base_sc_min_a if use_sc_baseline else None
             ),
         )
         self._applied_motion = self._baseline_motion
@@ -789,9 +864,34 @@ class FeatureAccel:
                 )
                 clamped = True
 
+        scd = target.shaped_corner_deviation
+        if scd is not None:
+            if scd > self._ceiling.shaped_corner_deviation + _TOL:
+                scd = self._ceiling.shaped_corner_deviation
+                clamped = True
+            elif scd < 0.0:
+                scd = 0.0
+                clamped = True
+
+        scm = target.shaped_corner_min_accel_ratio
+        if scm is not None:
+            if scm > 1.0 + _TOL:
+                scm = 1.0
+                clamped = True
+            elif scm <= 0.0:
+                scm = (
+                    self._baseline_motion.shaped_corner_min_accel_ratio
+                    if self._baseline_motion.shaped_corner_min_accel_ratio
+                    is not None
+                    else 1.0
+                )
+                clamped = True
+
         if clamped:
             self._clamped_count += 1
-        return MotionLimits(accel, max_x, max_y, scv, mcr, cjd, car, dar)
+        return MotionLimits(
+            accel, max_x, max_y, scv, mcr, cjd, car, dar, scd, scm
+        )
 
     def _resolve_profile(self, feature):
         prof = self.profiles.get(feature)
@@ -852,8 +952,22 @@ class FeatureAccel:
         if dar is None:
             dar = base.decel_accel_ratio
 
+        scd = ovr.get("shaped_corner_deviation")
+        if scd is None and prof is not None:
+            scd = prof.shaped_corner_deviation
+        if scd is None:
+            scd = base.shaped_corner_deviation
+
+        scm = ovr.get("shaped_corner_min_accel_ratio")
+        if scm is None and prof is not None:
+            scm = prof.shaped_corner_min_accel_ratio
+        if scm is None:
+            scm = base.shaped_corner_min_accel_ratio
+
         return self._clamp_motion(
-            MotionLimits(accel, max_x, max_y, scv, mcr, cjd, car, dar)
+            MotionLimits(
+                accel, max_x, max_y, scv, mcr, cjd, car, dar, scd, scm
+            )
         )
 
     def _resolve_target_shaper(self, feature):
@@ -926,6 +1040,16 @@ class FeatureAccel:
         if target.decel_accel_ratio is not None:
             parts.append(
                 "DECEL_ACCEL_RATIO=%.4f" % (target.decel_accel_ratio,)
+            )
+        if target.shaped_corner_deviation is not None:
+            parts.append(
+                "SHAPED_CORNER_DEVIATION=%.6f"
+                % (target.shaped_corner_deviation,)
+            )
+        if target.shaped_corner_min_accel_ratio is not None:
+            parts.append(
+                "SHAPED_CORNER_MIN_ACCEL_RATIO=%.4f"
+                % (target.shaped_corner_min_accel_ratio,)
             )
         self.gcode.run_script_from_command(" ".join(parts))
         self._applied_motion = target
@@ -1065,6 +1189,12 @@ class FeatureAccel:
         dar = gcmd.get_float("DECEL_ACCEL_RATIO", None)
         if dar is not None:
             inline_overrides["decel_accel_ratio"] = dar
+        scd = gcmd.get_float("SHAPED_CORNER_DEVIATION", None)
+        if scd is not None:
+            inline_overrides["shaped_corner_deviation"] = scd
+        scm = gcmd.get_float("SHAPED_CORNER_MIN_ACCEL_RATIO", None)
+        if scm is not None:
+            inline_overrides["shaped_corner_min_accel_ratio"] = scm
 
         self._apply_feature(canonical, inline_overrides or None)
 
@@ -1156,6 +1286,12 @@ class FeatureAccel:
             ),
             "effective_decel_accel_ratio": (
                 eff.decel_accel_ratio if eff is not None else None
+            ),
+            "effective_shaped_corner_deviation": (
+                eff.shaped_corner_deviation if eff is not None else None
+            ),
+            "effective_shaped_corner_min_accel_ratio": (
+                eff.shaped_corner_min_accel_ratio if eff is not None else None
             ),
             "active_shaper_type_x": (
                 sx.shaper_type if sx is not None else None

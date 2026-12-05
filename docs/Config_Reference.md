@@ -295,6 +295,30 @@ max_accel:
 #   Number of conservative piecewise-constant velocity bands (1 to 16)
 #   used to discretize the acceleration taper between
 #   accel_taper_start_velocity and accel_taper_end_velocity. Default is 4.
+#shaped_corner_deviation: 0.0
+#   Optional post-shaper geometric corner deviation budget (in mm) for
+#   planar XY junctions. When non-zero and an [input_shaper] shaper or
+#   smoother is active, Move.calc_junction sizes junction speed directly
+#   against the active X/Y kernel corner moments (and bounds multi-segment
+#   arc/circle radial shrinkage 0.5 * mu2 * v^2 / R <= budget) rather than
+#   relying on shaper-blind square_corner_velocity alone. Automatically
+#   adapts to anisotropic X/Y shapers, SET_INPUT_SHAPER switches, and
+#   [feature_accel] profiles; falls back to stock SCV on Z moves or when
+#   input shaping is disabled. Typical values are 0.045 to 0.075 mm. May
+#   be changed at runtime via SET_VELOCITY_LIMIT. Default is 0.0
+#   (disabled, stock-identical).
+#shaped_corner_min_accel_ratio: 1.0
+#   Minimum acceleration/deceleration scaling factor (0.0 < ratio <= 1.0)
+#   applied locally at sharp corners whose post-shaper acceleration
+#   rounding alone exceeds shaped_corner_deviation. At the default 1.0,
+#   move acceleration and deceleration are never reduced (velocity-only
+#   sizing). Setting 0.35 to 0.60 selectively softens only over-budget
+#   sharp corners while retaining full straightaway acceleration.
+#shaped_corner_motor_accel_ratio: 0.6
+#   Safety cap (0.0 to 2.0) bounding the motor-side acceleration pulse
+#   |dv_axis| * w_max <= ratio * max_axis_accel produced by continuous
+#   input smoothers at corners (discrete shapers separately cap each
+#   impulse velocity step to square_corner_velocity). Default is 0.6.
 ```
 
 ### [stepper]

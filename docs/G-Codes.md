@@ -2164,12 +2164,15 @@ The toolhead module is automatically loaded.
 [DECEL_ACCEL_RATIO=<value>] [MAX_DECEL=<value>]
 [ACCEL_TAPER_START_VELOCITY=<value>] [ACCEL_TAPER_END_VELOCITY=<value>]
 [ACCEL_TAPER_MIN_RATIO=<value>]
+[SHAPED_CORNER_DEVIATION=<value>] [SHAPED_CORNER_MIN_ACCEL_RATIO=<value>]
+[SHAPED_CORNER_MOTOR_ACCEL_RATIO=<value>]
 [X_VELOCITY=<value>] [X_ACCEL=<value>] [Y_VELOCITY=<value>] [Y_ACCEL=<value>]
 [Z_VELOCITY=<value>] [Z_ACCEL=<value>]`: This
 command can alter the velocity limits that were specified in the
 printer config file. Setting `MAX_DECEL=0` clears an explicit braking
 ceiling; setting `ACCEL_TAPER_START_VELOCITY=0` disables velocity-tapered
-acceleration. See the
+acceleration; setting `SHAPED_CORNER_DEVIATION=0` disables post-shaper
+corner deviation planning. See the
 [printer config section](Config_Reference.md#printer) for a
 description of each parameter.
 X_VELOCITY, X_ACCEL, Y_VELOCITY, Y_ACCEL, Z_VELOCITY and Z_ACCEL are only

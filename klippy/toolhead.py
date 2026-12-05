@@ -62,6 +62,18 @@ class Move:
         self.curve_max_angle_rad = getattr(
             toolhead, "curve_max_angle_rad", 0.7853981633974483
         )
+        self.shaped_corner_deviation = getattr(
+            toolhead, "shaped_corner_deviation", 0.0
+        )
+        self.shaped_corner_min_accel_ratio = getattr(
+            toolhead, "shaped_corner_min_accel_ratio", 1.0
+        )
+        self.shaped_corner_motor_accel_ratio = getattr(
+            toolhead, "shaped_corner_motor_accel_ratio", 0.6
+        )
+        self._shaper_corner_moments = getattr(
+            toolhead, "_shaper_corner_moments", (None, None)
+        )
         self.timing_callbacks = []
         self.accel_stages = None
         self._taper_bands = None
@@ -353,15 +365,16 @@ class Move:
             # Optional curvature-aware centripetal junction planning for smooth
             # planar curves (decoupled from sharp-corner SCV, using the stricter
             # of the two adjacent moves' tolerances and bisector-normal accel).
+            planar_xy = (
+                abs(axes_r[2]) <= 0.05 and abs(prev_axes_r[2]) <= 0.05
+            )
             eff_curve_jd = min(
                 self.curve_junction_deviation,
                 prev_move.curve_junction_deviation,
             )
-            if (
-                eff_curve_jd > 0.0
-                and abs(axes_r[2]) <= 0.05
-                and abs(prev_axes_r[2]) <= 0.05
-            ):
+            curve_cent_cap = None
+            alpha = None
+            if eff_curve_jd > 0.0 and planar_xy:
                 cos_alpha = max(-1.0, min(1.0, -junction_cos_theta))
                 alpha = math.acos(cos_alpha)
                 eff_max_angle = min(
@@ -398,11 +411,186 @@ class Move:
                             * a_curve
                             * quarter_tan_theta_d2
                         )
+                        curve_cent_cap = curve_cent_v2
                         curve_v2 = min(curve_jd_v2, curve_cent_v2)
                         if curve_v2 > geom_v2:
                             u = 1.0 - alpha / eff_max_angle
                             w = u * u * (3.0 - 2.0 * u)
                             geom_v2 = geom_v2 + w * (curve_v2 - geom_v2)
+
+            # Optional post-shaper corner deviation planning (shaped_corner):
+            # sizes junction speed (and optionally local corner accel/decel)
+            # directly against the active X/Y shaper/smoother corner moments.
+            eff_sc_dev = min(
+                self.shaped_corner_deviation,
+                prev_move.shaped_corner_deviation,
+            )
+            if eff_sc_dev > 0.0 and planar_xy:
+                mx, my = self._shaper_corner_moments
+                if (
+                    mx is not None
+                    and my is not None
+                    and (
+                        mx[0] > 0.0
+                        or my[0] > 0.0
+                        or mx[3] > 0.0
+                        or my[3] > 0.0
+                    )
+                ):
+                    h1x, h2xp, h2xn, mu2x, wmaxx, max_wx = mx
+                    h1y, h2yp, h2yn, mu2y, wmaxy, max_wy = my
+                    u1x, u1y = prev_axes_r[0], prev_axes_r[1]
+                    u2x, u2y = axes_r[0], axes_r[1]
+                    dux = u2x - u1x
+                    duy = u2y - u1y
+                    bax = self.accel * h2xn * u2x - prev_move.decel * h2xp * u1x
+                    bay = self.accel * h2yn * u2y - prev_move.decel * h2yp * u1y
+                    eff_min_a_ratio = min(
+                        self.shaped_corner_min_accel_ratio,
+                        prev_move.shaped_corner_min_accel_ratio,
+                    )
+                    if eff_min_a_ratio < 1.0:
+                        ba_norm = math.hypot(bax, bay)
+                        if ba_norm > eff_sc_dev:
+                            a_scale = max(eff_min_a_ratio, eff_sc_dev / ba_norm)
+                            prev_move.decel *= a_scale
+                            prev_move._update_deltas()
+                            self.accel *= a_scale
+                            self._update_deltas()
+                            move_centripetal_v2 = (
+                                min(self.delta_v2, self.decel_delta_v2)
+                                * quarter_tan_theta_d2
+                            )
+                            pmove_centripetal_v2 = (
+                                min(
+                                    prev_move.delta_v2,
+                                    prev_move.decel_delta_v2,
+                                )
+                                * quarter_tan_theta_d2
+                            )
+                            bax = (
+                                self.accel * h2xn * u2x
+                                - prev_move.decel * h2xp * u1x
+                            )
+                            bay = (
+                                self.accel * h2yn * u2y
+                                - prev_move.decel * h2yp * u1y
+                            )
+                    bvx = h1x * dux
+                    bvy = h1y * duy
+                    quad_a = bvx * bvx + bvy * bvy
+                    if quad_a > 1e-18:
+                        quad_b = bvx * bax + bvy * bay
+                        quad_c = (
+                            bax * bax + bay * bay
+                        ) - eff_sc_dev * eff_sc_dev
+                        if quad_c >= 0.0:
+                            v_sh = 0.0
+                        else:
+                            disc = max(
+                                0.0, quad_b * quad_b - quad_a * quad_c
+                            )
+                            v_sh = max(
+                                0.0, (-quad_b + math.sqrt(disc)) / quad_a
+                            )
+                        # Continuous-curvature post-shaper shrinkage cap for
+                        # multi-segment arcs and small circles:
+                        # 0.5 * mu2_eff * v^2 / R_eff <= eff_sc_dev
+                        if alpha is None:
+                            cos_alpha = max(
+                                -1.0, min(1.0, -junction_cos_theta)
+                            )
+                            alpha = math.acos(cos_alpha)
+                        if alpha > 1e-9:
+                            n_len = math.hypot(dux, duy)
+                            if n_len > 1e-12:
+                                mu2_eff = math.hypot(
+                                    mu2x * (dux / n_len),
+                                    mu2y * (duy / n_len),
+                                )
+                                if mu2_eff > 1e-18:
+                                    l_eff = min(self.move_d, prev_move.move_d)
+                                    tan_half_alpha = cos_theta_d2 / max(
+                                        sin_theta_d2, 1e-9
+                                    )
+                                    r_eff = (
+                                        0.5
+                                        * l_eff
+                                        / max(tan_half_alpha, 1e-9)
+                                    )
+                                    v_curv = math.sqrt(
+                                        2.0 * r_eff * eff_sc_dev / mu2_eff
+                                    )
+                                    if v_curv < v_sh:
+                                        v_sh = v_curv
+                        # Motor velocity-jump safety cap: continuous smoothers
+                        # cap dv * w_max <= ratio * max_axis_accel; discrete
+                        # shapers cap each impulse step <= square_corner_velocity.
+                        eff_mot_ratio = min(
+                            self.shaped_corner_motor_accel_ratio,
+                            prev_move.shaped_corner_motor_accel_ratio,
+                        )
+                        kin = getattr(self.toolhead, "kin", None)
+                        ax_lim = (
+                            getattr(kin, "max_x_accel", None)
+                            or self.toolhead.max_accel
+                        )
+                        ay_lim = (
+                            getattr(kin, "max_y_accel", None)
+                            or self.toolhead.max_accel
+                        )
+                        scv_step = max(
+                            getattr(
+                                self.toolhead, "square_corner_velocity", 5.0
+                            ),
+                            0.0,
+                        )
+                        abs_dux = abs(dux)
+                        if abs_dux > 1e-9:
+                            if wmaxx > 0.0:
+                                if eff_mot_ratio > 0.0:
+                                    v_cap = (
+                                        eff_mot_ratio
+                                        * ax_lim
+                                        / (abs_dux * wmaxx)
+                                    )
+                                    if v_cap < v_sh:
+                                        v_sh = v_cap
+                            elif max_wx > 0.0:
+                                v_cap = scv_step / (abs_dux * max_wx)
+                                if v_cap < v_sh:
+                                    v_sh = v_cap
+                            else:
+                                v_cap = scv_step / abs_dux
+                                if v_cap < v_sh:
+                                    v_sh = v_cap
+                        abs_duy = abs(duy)
+                        if abs_duy > 1e-9:
+                            if wmaxy > 0.0:
+                                if eff_mot_ratio > 0.0:
+                                    v_cap = (
+                                        eff_mot_ratio
+                                        * ay_lim
+                                        / (abs_duy * wmaxy)
+                                    )
+                                    if v_cap < v_sh:
+                                        v_sh = v_cap
+                            elif max_wy > 0.0:
+                                v_cap = scv_step / (abs_duy * max_wy)
+                                if v_cap < v_sh:
+                                    v_sh = v_cap
+                            else:
+                                v_cap = scv_step / abs_duy
+                                if v_cap < v_sh:
+                                    v_sh = v_cap
+                        sc_v2 = min(
+                            v_sh * v_sh,
+                            move_centripetal_v2,
+                            pmove_centripetal_v2,
+                        )
+                        if curve_cent_cap is not None and curve_cent_cap < sc_v2:
+                            sc_v2 = curve_cent_cap
+                        geom_v2 = sc_v2
             max_start_v2 = min(max_start_v2, geom_v2)
         # Apply limits
         self.max_start_v2 = max_start_v2
@@ -614,6 +802,16 @@ class ToolHead:
             "curve_max_angle", 45.0, minval=5.0, maxval=90.0
         )
         self.curve_max_angle_rad = math.radians(self.curve_max_angle)
+        self.shaped_corner_deviation = config.getfloat(
+            "shaped_corner_deviation", 0.0, minval=0.0
+        )
+        self.shaped_corner_min_accel_ratio = config.getfloat(
+            "shaped_corner_min_accel_ratio", 1.0, above=0.0, maxval=1.0
+        )
+        self.shaped_corner_motor_accel_ratio = config.getfloat(
+            "shaped_corner_motor_accel_ratio", 0.6, minval=0.0, maxval=2.0
+        )
+        self._shaper_corner_moments = (None, None)
         self.max_decel = config.getfloat("max_decel", None, above=0.0)
         default_decel_ratio = 1.0
         if self.max_decel is not None and self.max_decel > self.max_accel:
@@ -663,6 +861,13 @@ class ToolHead:
         )
         self.orig_cfg["curve_accel_ratio"] = self.curve_accel_ratio
         self.orig_cfg["curve_max_angle"] = self.curve_max_angle
+        self.orig_cfg["shaped_corner_deviation"] = self.shaped_corner_deviation
+        self.orig_cfg["shaped_corner_min_accel_ratio"] = (
+            self.shaped_corner_min_accel_ratio
+        )
+        self.orig_cfg["shaped_corner_motor_accel_ratio"] = (
+            self.shaped_corner_motor_accel_ratio
+        )
         self.orig_cfg["max_decel"] = self.max_decel
         self.orig_cfg["decel_accel_ratio"] = self.decel_accel_ratio
         self.orig_cfg["accel_taper_start_velocity"] = (
@@ -1116,6 +1321,13 @@ class ToolHead:
                 "curve_junction_deviation": self.curve_junction_deviation,
                 "curve_accel_ratio": self.curve_accel_ratio,
                 "curve_max_angle": self.curve_max_angle,
+                "shaped_corner_deviation": self.shaped_corner_deviation,
+                "shaped_corner_min_accel_ratio": (
+                    self.shaped_corner_min_accel_ratio
+                ),
+                "shaped_corner_motor_accel_ratio": (
+                    self.shaped_corner_motor_accel_ratio
+                ),
                 "max_decel": self.max_decel,
                 "decel_accel_ratio": self.decel_accel_ratio,
                 "accel_taper_start_velocity": self.accel_taper_start_velocity,
@@ -1144,6 +1356,12 @@ class ToolHead:
 
     def get_max_velocity(self):
         return self.max_velocity, self.max_accel
+
+    def set_shaper_corner_moments(self, moments_x, moments_y):
+        self._shaper_corner_moments = (moments_x, moments_y)
+
+    def get_shaper_corner_moments(self):
+        return self._shaper_corner_moments
 
     def _calc_junction_deviation(self):
         scv2 = self.square_corner_velocity**2
@@ -1175,6 +1393,9 @@ class ToolHead:
         accel_taper_start_velocity=None,
         accel_taper_end_velocity=None,
         accel_taper_min_ratio=None,
+        shaped_corner_deviation=None,
+        shaped_corner_min_accel_ratio=None,
+        shaped_corner_motor_accel_ratio=None,
     ):
         if max_velocity is not None:
             self.max_velocity = max_velocity
@@ -1201,6 +1422,14 @@ class ToolHead:
             self.accel_taper_end_velocity = accel_taper_end_velocity
         if accel_taper_min_ratio is not None:
             self.accel_taper_min_ratio = accel_taper_min_ratio
+        if shaped_corner_deviation is not None:
+            self.shaped_corner_deviation = shaped_corner_deviation
+        if shaped_corner_min_accel_ratio is not None:
+            self.shaped_corner_min_accel_ratio = shaped_corner_min_accel_ratio
+        if shaped_corner_motor_accel_ratio is not None:
+            self.shaped_corner_motor_accel_ratio = (
+                shaped_corner_motor_accel_ratio
+            )
         self._calc_junction_deviation()
         return (
             self.max_velocity,
@@ -1282,6 +1511,15 @@ class ToolHeadCommandHelper:
         taper_min_ratio = gcmd.get_float(
             "ACCEL_TAPER_MIN_RATIO", None, above=0.0, maxval=1.0
         )
+        shaped_corner_dev = gcmd.get_float(
+            "SHAPED_CORNER_DEVIATION", None, minval=0.0
+        )
+        shaped_corner_min_accel_ratio = gcmd.get_float(
+            "SHAPED_CORNER_MIN_ACCEL_RATIO", None, above=0.0, maxval=1.0
+        )
+        shaped_corner_motor_accel_ratio = gcmd.get_float(
+            "SHAPED_CORNER_MOTOR_ACCEL_RATIO", None, minval=0.0, maxval=2.0
+        )
         eff_start = (
             taper_start_v
             if taper_start_v is not None
@@ -1311,6 +1549,9 @@ class ToolHeadCommandHelper:
             accel_taper_start_velocity=taper_start_v,
             accel_taper_end_velocity=taper_end_v,
             accel_taper_min_ratio=taper_min_ratio,
+            shaped_corner_deviation=shaped_corner_dev,
+            shaped_corner_min_accel_ratio=shaped_corner_min_accel_ratio,
+            shaped_corner_motor_accel_ratio=shaped_corner_motor_accel_ratio,
         )
         msg = [
             "max_velocity: %.6f" % mv,
@@ -1402,6 +1643,26 @@ class ToolHeadCommandHelper:
                     % self.toolhead.accel_taper_min_ratio,
                 )
             )
+        sc_dev = getattr(self.toolhead, "shaped_corner_deviation", 0.0)
+        if (
+            sc_dev > 0.0
+            or shaped_corner_dev is not None
+            or shaped_corner_min_accel_ratio is not None
+            or shaped_corner_motor_accel_ratio is not None
+        ):
+            msg.extend(
+                (
+                    "shaped_corner_deviation: %.6f" % sc_dev,
+                    "shaped_corner_min_accel_ratio: %.6f"
+                    % getattr(
+                        self.toolhead, "shaped_corner_min_accel_ratio", 1.0
+                    ),
+                    "shaped_corner_motor_accel_ratio: %.6f"
+                    % getattr(
+                        self.toolhead, "shaped_corner_motor_accel_ratio", 0.6
+                    ),
+                )
+            )
 
         if get_danger_options().log_velocity_limit_changes:
             self.printer.set_rollover_info(
@@ -1420,6 +1681,9 @@ class ToolHeadCommandHelper:
                 and taper_start_v is None
                 and taper_end_v is None
                 and taper_min_ratio is None
+                and shaped_corner_dev is None
+                and shaped_corner_min_accel_ratio is None
+                and shaped_corner_motor_accel_ratio is None
             ):
                 gcmd.respond_info("\n".join(msg), log=False)
 
@@ -1447,6 +1711,15 @@ class ToolHeadCommandHelper:
                 "accel_taper_end_velocity", 0.0
             ),
             accel_taper_min_ratio=orig_cfg.get("accel_taper_min_ratio", 1.0),
+            shaped_corner_deviation=orig_cfg.get(
+                "shaped_corner_deviation", 0.0
+            ),
+            shaped_corner_min_accel_ratio=orig_cfg.get(
+                "shaped_corner_min_accel_ratio", 1.0
+            ),
+            shaped_corner_motor_accel_ratio=orig_cfg.get(
+                "shaped_corner_motor_accel_ratio", 0.6
+            ),
         )
         msg = [
             "max_velocity: %.6f" % mv,
@@ -1513,6 +1786,21 @@ class ToolHeadCommandHelper:
                     % self.toolhead.accel_taper_end_velocity,
                     "accel_taper_min_ratio: %.6f"
                     % self.toolhead.accel_taper_min_ratio,
+                )
+            )
+        sc_dev = getattr(self.toolhead, "shaped_corner_deviation", 0.0)
+        if sc_dev > 0.0:
+            msg.extend(
+                (
+                    "shaped_corner_deviation: %.6f" % sc_dev,
+                    "shaped_corner_min_accel_ratio: %.6f"
+                    % getattr(
+                        self.toolhead, "shaped_corner_min_accel_ratio", 1.0
+                    ),
+                    "shaped_corner_motor_accel_ratio: %.6f"
+                    % getattr(
+                        self.toolhead, "shaped_corner_motor_accel_ratio", 0.6
+                    ),
                 )
             )
         if get_danger_options().log_velocity_limit_changes:
