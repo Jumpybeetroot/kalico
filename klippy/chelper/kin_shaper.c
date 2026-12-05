@@ -173,6 +173,7 @@ smoother_calc_position(const struct move *m, int axis, double move_time
 
 #define DUMMY_T 500.0
 #define STRETCH_MAP_MAX 8
+#define SHAPER_SCHED_MAX 16
 
 // Belt-stretch term that follows a belt-frequency map. A smoother that puts
 // the belt stretch back (smooth_flatness) holds the term "acceleration /
@@ -186,6 +187,28 @@ struct stretch_map {
     double gain_y[STRETCH_MAP_MAX * STRETCH_MAP_MAX];
 };
 
+// One complete axis shaping configuration (discrete shaper or polynomial
+// smoother + optional map-scaled belt-stretch kernel).
+struct shaper_axis_cfg {
+    struct shaper_pulses sp;
+    struct smoother sm;
+    struct smoother st;
+};
+
+// Time-scheduled axis shaper transition blended over [start_time, end_time]
+// using a C^2 quintic smoothstep (6u^5 - 15u^4 + 10u^3).
+struct shaper_transition {
+    struct shaper_axis_cfg cfg;
+    double start_time;
+    double end_time;
+    double inv_blend;
+};
+
+struct shaper_schedule {
+    int count;
+    struct shaper_transition entries[SHAPER_SCHED_MAX];
+};
+
 struct input_shaper {
     struct stepper_kinematics sk;
     struct stepper_kinematics *orig_sk;
@@ -194,6 +217,8 @@ struct input_shaper {
     struct smoother sm_x, sm_y;
     struct smoother st_x, st_y;
     struct stretch_map smap;
+    struct shaper_schedule sched_x, sched_y;
+    double min_pre_active, min_post_active;
 };
 
 // Index of the grid cell holding v and the position inside it (0..1),
@@ -244,12 +269,65 @@ stretch_term(const struct input_shaper *is, const struct move *m, int axis
     return gain * smoother_calc_position(m, axis, move_time, st);
 }
 
+// Evaluate one axis configuration (shaper or smoother + optional stretch map)
+static double
+eval_axis_cfg(const struct input_shaper *is, const struct shaper_axis_cfg *cfg
+              , const struct move *m, int axis, double move_time
+              , double other_coord)
+{
+    double pos;
+    if (cfg->sp.num_pulses)
+        pos = shaper_calc_position(m, axis, move_time, &cfg->sp);
+    else if (cfg->sm.hst)
+        pos = smoother_calc_position(m, axis, move_time, &cfg->sm);
+    else
+        pos = get_axis_position(m, axis, move_time);
+    if (unlikely(cfg->st.hst && is->smap.nx)) {
+        double sx = axis == 'x' ? pos : other_coord;
+        double sy = axis == 'y' ? pos : other_coord;
+        const double *grid = axis == 'x' ? is->smap.gain_x : is->smap.gain_y;
+        double gain = stretch_map_lookup(&is->smap, grid, sx, sy);
+        if (gain)
+            pos += gain * smoother_calc_position(m, axis, move_time, &cfg->st);
+    }
+    return pos;
+}
+
+// Evaluate a time-scheduled axis with C^2 quintic smoothstep crossfading
+static double
+eval_axis_scheduled(const struct input_shaper *is
+                    , const struct shaper_schedule *sched
+                    , const struct move *m, int axis, double move_time
+                    , double other_coord)
+{
+    double t = m->print_time + move_time;
+    int i = sched->count - 1;
+    while (i > 0 && t < sched->entries[i].start_time)
+        --i;
+    const struct shaper_transition *tr = &sched->entries[i];
+    if (i == 0 || !tr->inv_blend || t >= tr->end_time)
+        return eval_axis_cfg(is, &tr->cfg, m, axis, move_time, other_coord);
+    double u = (t - tr->start_time) * tr->inv_blend;
+    double u3 = u * u * u;
+    double lam = u3 * (10.0 + u * (-15.0 + 6.0 * u));
+    double p0 = eval_axis_cfg(is, &sched->entries[i - 1].cfg, m, axis
+                              , move_time, other_coord);
+    double p1 = eval_axis_cfg(is, &tr->cfg, m, axis, move_time, other_coord);
+    return p0 + lam * (p1 - p0);
+}
+
 // Optimized calc_position when only x axis is needed
 static double
 shaper_x_calc_position(struct stepper_kinematics *sk, struct move *m
                        , double move_time)
 {
     struct input_shaper *is = container_of(sk, struct input_shaper, sk);
+    if (unlikely(is->sched_x.count)) {
+        double y_coord = is->smap.nx ? move_get_coord(m, move_time).y : 0.;
+        is->m.start_pos.x = eval_axis_scheduled(
+            is, &is->sched_x, m, 'x', move_time, y_coord);
+        return is->orig_sk->calc_position_cb(is->orig_sk, &is->m, DUMMY_T);
+    }
     if (!is->sp_x.num_pulses && !is->sm_x.hst)
         return is->orig_sk->calc_position_cb(is->orig_sk, m, move_time);
     is->m.start_pos.x = is->sp_x.num_pulses
@@ -268,6 +346,12 @@ shaper_y_calc_position(struct stepper_kinematics *sk, struct move *m
                        , double move_time)
 {
     struct input_shaper *is = container_of(sk, struct input_shaper, sk);
+    if (unlikely(is->sched_y.count)) {
+        double x_coord = is->smap.nx ? move_get_coord(m, move_time).x : 0.;
+        is->m.start_pos.y = eval_axis_scheduled(
+            is, &is->sched_y, m, 'y', move_time, x_coord);
+        return is->orig_sk->calc_position_cb(is->orig_sk, &is->m, DUMMY_T);
+    }
     if (!is->sp_y.num_pulses && !is->sm_y.hst)
         return is->orig_sk->calc_position_cb(is->orig_sk, m, move_time);
     is->m.start_pos.y = is->sp_y.num_pulses
@@ -286,6 +370,34 @@ shaper_xy_calc_position(struct stepper_kinematics *sk, struct move *m
                         , double move_time)
 {
     struct input_shaper *is = container_of(sk, struct input_shaper, sk);
+    if (unlikely(is->sched_x.count || is->sched_y.count)) {
+        struct coord raw = move_get_coord(m, move_time);
+        is->m.start_pos = raw;
+        if (is->sched_x.count) {
+            is->m.start_pos.x = eval_axis_scheduled(
+                is, &is->sched_x, m, 'x', move_time, raw.y);
+        } else if (is->sp_x.num_pulses || is->sm_x.hst) {
+            is->m.start_pos.x = is->sp_x.num_pulses
+                ? shaper_calc_position(m, 'x', move_time, &is->sp_x)
+                : smoother_calc_position(m, 'x', move_time, &is->sm_x);
+            if (unlikely(is->st_x.hst && is->smap.nx))
+                is->m.start_pos.x += stretch_term(
+                    is, m, 'x', move_time, is->m.start_pos.x, raw.y);
+        }
+        if (is->sched_y.count) {
+            is->m.start_pos.y = eval_axis_scheduled(
+                is, &is->sched_y, m, 'y', move_time, is->m.start_pos.x);
+        } else if (is->sp_y.num_pulses || is->sm_y.hst) {
+            is->m.start_pos.y = is->sp_y.num_pulses
+                ? shaper_calc_position(m, 'y', move_time, &is->sp_y)
+                : smoother_calc_position(m, 'y', move_time, &is->sm_y);
+            if (unlikely(is->st_y.hst && is->smap.nx))
+                is->m.start_pos.y += stretch_term(
+                    is, m, 'y', move_time, is->m.start_pos.x
+                    , is->m.start_pos.y);
+        }
+        return is->orig_sk->calc_position_cb(is->orig_sk, &is->m, DUMMY_T);
+    }
     if (!is->sp_x.num_pulses && !is->sp_y.num_pulses
             && !is->sm_x.hst && !is->sm_y.hst)
         return is->orig_sk->calc_position_cb(is->orig_sk, m, move_time);
@@ -320,28 +432,58 @@ shaper_commanded_pos_post_fixup(struct stepper_kinematics *sk)
 }
 
 static void
+cfg_scan_window(const struct shaper_pulses *sp, const struct smoother *sm
+                , double *pre_out, double *post_out)
+{
+    double pre = 0., post = 0.;
+    if (sp->num_pulses) {
+        pre = sp->pulses[sp->num_pulses - 1].t;
+        post = -sp->pulses[0].t;
+    } else if (sm->hst) {
+        pre = sm->hst + sm->t_offs;
+        post = sm->hst - sm->t_offs;
+    }
+    if (pre < 0.) pre = 0.;
+    if (post < 0.) post = 0.;
+    *pre_out = pre;
+    *post_out = post;
+}
+
+static void
 shaper_note_generation_time(struct input_shaper *is)
 {
-    double pre_active = 0., post_active = 0.;
-    if ((is->sk.active_flags & AF_X) && is->sp_x.num_pulses) {
-        pre_active = is->sp_x.pulses[is->sp_x.num_pulses-1].t;
-        post_active = -is->sp_x.pulses[0].t;
-    } else if ((is->sk.active_flags & AF_X) && is->sm_x.hst) {
-        pre_active = is->sm_x.hst + is->sm_x.t_offs;
-        if (pre_active < 0.) pre_active = 0.;
-        post_active = is->sm_x.hst - is->sm_x.t_offs;
-        if (post_active < 0.) post_active = 0.;
+    double pre_active = is->min_pre_active;
+    double post_active = is->min_post_active;
+    double pre = 0., post = 0.;
+    if (is->sk.active_flags & AF_X) {
+        if (is->sched_x.count) {
+            int i;
+            for (i = 0; i < is->sched_x.count; ++i) {
+                cfg_scan_window(&is->sched_x.entries[i].cfg.sp
+                                , &is->sched_x.entries[i].cfg.sm, &pre, &post);
+                if (pre > pre_active) pre_active = pre;
+                if (post > post_active) post_active = post;
+            }
+        } else {
+            cfg_scan_window(&is->sp_x, &is->sm_x, &pre, &post);
+            if (pre > pre_active) pre_active = pre;
+            if (post > post_active) post_active = post;
+        }
     }
-    if ((is->sk.active_flags & AF_Y) && is->sp_y.num_pulses) {
-        pre_active = is->sp_y.pulses[is->sp_y.num_pulses-1].t > pre_active
-            ? is->sp_y.pulses[is->sp_y.num_pulses-1].t : pre_active;
-        post_active = -is->sp_y.pulses[0].t > post_active
-            ? -is->sp_y.pulses[0].t : post_active;
-    } else if ((is->sk.active_flags & AF_Y) && is->sm_y.hst) {
-        pre_active = is->sm_y.hst + is->sm_y.t_offs > pre_active
-            ? is->sm_y.hst + is->sm_y.t_offs : pre_active;
-        post_active = is->sm_y.hst - is->sm_y.t_offs > post_active
-            ? is->sm_y.hst - is->sm_y.t_offs : post_active;
+    if (is->sk.active_flags & AF_Y) {
+        if (is->sched_y.count) {
+            int i;
+            for (i = 0; i < is->sched_y.count; ++i) {
+                cfg_scan_window(&is->sched_y.entries[i].cfg.sp
+                                , &is->sched_y.entries[i].cfg.sm, &pre, &post);
+                if (pre > pre_active) pre_active = pre;
+                if (post > post_active) post_active = post;
+            }
+        } else {
+            cfg_scan_window(&is->sp_y, &is->sm_y, &pre, &post);
+            if (pre > pre_active) pre_active = pre;
+            if (post > post_active) post_active = post;
+        }
     }
     is->sk.gen_steps_pre_active = pre_active;
     is->sk.gen_steps_post_active = post_active;
@@ -401,6 +543,10 @@ input_shaper_set_shaper_params(struct stepper_kinematics *sk, char axis
         memset(sm, 0, sizeof(*sm));
         // A stretch kernel belongs to the smoother it was set after
         memset(axis == 'x' ? &is->st_x : &is->st_y, 0, sizeof(is->st_x));
+        if (axis == 'x')
+            is->sched_x.count = 0;
+        else
+            is->sched_y.count = 0;
         shaper_note_generation_time(is);
     }
     return status;
@@ -421,9 +567,129 @@ input_shaper_set_smoother_params(struct stepper_kinematics *sk, char axis
         sp->num_pulses = 0;
         // A stretch kernel belongs to the smoother it was set after
         memset(axis == 'x' ? &is->st_x : &is->st_y, 0, sizeof(is->st_x));
+        if (axis == 'x')
+            is->sched_x.count = 0;
+        else
+            is->sched_y.count = 0;
         shaper_note_generation_time(is);
     }
     return status;
+}
+
+// Reserve a minimum step-generation scan window so zero-stop scheduled
+// crossfades between narrower and wider shapers never require a flush.
+void __visible
+input_shaper_set_min_scan_window(struct stepper_kinematics *sk
+                                 , double min_pre, double min_post)
+{
+    struct input_shaper *is = container_of(sk, struct input_shaper, sk);
+    is->min_pre_active = min_pre > 0. ? min_pre : 0.;
+    is->min_post_active = min_post > 0. ? min_post : 0.;
+    shaper_note_generation_time(is);
+}
+
+// Prune completed transitions strictly older than last_flush_time - post_active
+static void
+shaper_schedule_prune(struct input_shaper *is, struct shaper_schedule *sched)
+{
+    if (sched->count <= 1)
+        return;
+    double cleanup_time = is->sk.last_flush_time - is->sk.gen_steps_post_active;
+    int drop = 0;
+    while (drop + 1 < sched->count
+           && sched->entries[drop + 1].end_time <= cleanup_time)
+        ++drop;
+    if (drop > 0) {
+        int remain = sched->count - drop;
+        memmove(&sched->entries[0], &sched->entries[drop]
+                , remain * sizeof(sched->entries[0]));
+        sched->count = remain;
+    }
+}
+
+// Append a validated axis config to the time-scheduled crossfade ring.
+// Returns 0 on success, -2 if scan window would grow or queue is full
+// (caller should flush and use immediate set).
+static int
+shaper_schedule_append(struct input_shaper *is, char axis
+                       , double print_time, double blend_time
+                       , const struct shaper_axis_cfg *new_cfg)
+{
+    if (blend_time < 0.)
+        return -1;
+    double new_pre = 0., new_post = 0.;
+    cfg_scan_window(&new_cfg->sp, &new_cfg->sm, &new_pre, &new_post);
+    if (new_pre > is->sk.gen_steps_pre_active + 1e-9
+        || new_post > is->sk.gen_steps_post_active + 1e-9)
+        return -2;
+    struct shaper_schedule *sched = axis == 'x' ? &is->sched_x : &is->sched_y;
+    if (!sched->count) {
+        struct shaper_transition *base = &sched->entries[0];
+        memset(base, 0, sizeof(*base));
+        if (axis == 'x') {
+            base->cfg.sp = is->sp_x;
+            base->cfg.sm = is->sm_x;
+            base->cfg.st = is->st_x;
+        } else {
+            base->cfg.sp = is->sp_y;
+            base->cfg.sm = is->sm_y;
+            base->cfg.st = is->st_y;
+        }
+        base->start_time = -1e18;
+        base->end_time = -1e18;
+        base->inv_blend = 0.;
+        sched->count = 1;
+    }
+    shaper_schedule_prune(is, sched);
+    if (sched->count >= SHAPER_SCHED_MAX)
+        return -2;
+    double prev_end = sched->entries[sched->count - 1].end_time;
+    double start_t = print_time - 0.5 * blend_time;
+    if (start_t < prev_end)
+        start_t = prev_end;
+    if (start_t < is->sk.last_flush_time)
+        start_t = is->sk.last_flush_time;
+    struct shaper_transition *tr = &sched->entries[sched->count++];
+    tr->cfg = *new_cfg;
+    tr->start_time = start_t;
+    tr->end_time = start_t + blend_time;
+    tr->inv_blend = blend_time > 1e-9 ? 1.0 / blend_time : 0.;
+    shaper_note_generation_time(is);
+    return 0;
+}
+
+int __visible
+input_shaper_schedule_shaper_params(struct stepper_kinematics *sk, char axis
+                                    , double print_time, double blend_time
+                                    , int n, double a[], double t[])
+{
+    if (axis != 'x' && axis != 'y')
+        return -1;
+    struct input_shaper *is = container_of(sk, struct input_shaper, sk);
+    if (!(is->orig_sk->active_flags & (axis == 'x' ? AF_X : AF_Y)))
+        return 0;
+    struct shaper_axis_cfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    if (init_shaper(n, a, t, &cfg.sp))
+        return -1;
+    return shaper_schedule_append(is, axis, print_time, blend_time, &cfg);
+}
+
+int __visible
+input_shaper_schedule_smoother_params(struct stepper_kinematics *sk, char axis
+                                      , double print_time, double blend_time
+                                      , int n, double a[], double t_sm)
+{
+    if (axis != 'x' && axis != 'y')
+        return -1;
+    struct input_shaper *is = container_of(sk, struct input_shaper, sk);
+    if (!(is->orig_sk->active_flags & (axis == 'x' ? AF_X : AF_Y)))
+        return 0;
+    struct shaper_axis_cfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    if (init_smoother(n, a, t_sm, &cfg.sm))
+        return -1;
+    return shaper_schedule_append(is, axis, print_time, blend_time, &cfg);
 }
 
 // Set (n >= 2) or clear (n == 0) the belt-stretch kernel of an axis. It is
@@ -448,6 +714,32 @@ input_shaper_set_stretch_params(struct stepper_kinematics *sk, char axis
         return -1;
     if (init_smoother_raw(n, a, t_sm, sm->t_offs, st)) {
         memset(st, 0, sizeof(*st));
+        return -1;
+    }
+    return 0;
+}
+
+int __visible
+input_shaper_schedule_stretch_params(struct stepper_kinematics *sk, char axis
+                                     , int n, double a[], double t_sm)
+{
+    if (axis != 'x' && axis != 'y')
+        return -1;
+    struct input_shaper *is = container_of(sk, struct input_shaper, sk);
+    if (!(is->orig_sk->active_flags & (axis == 'x' ? AF_X : AF_Y)))
+        return 0;
+    struct shaper_schedule *sched = axis == 'x' ? &is->sched_x : &is->sched_y;
+    if (!sched->count)
+        return input_shaper_set_stretch_params(sk, axis, n, a, t_sm);
+    struct shaper_axis_cfg *cfg = &sched->entries[sched->count - 1].cfg;
+    memset(&cfg->st, 0, sizeof(cfg->st));
+    if (!n)
+        return 0;
+    double diff = cfg->sm.hst - 0.5 * t_sm;
+    if (!cfg->sm.hst || diff > 1e-9 || diff < -1e-9)
+        return -1;
+    if (init_smoother_raw(n, a, t_sm, cfg->sm.t_offs, &cfg->st)) {
+        memset(&cfg->st, 0, sizeof(cfg->st));
         return -1;
     }
     return 0;

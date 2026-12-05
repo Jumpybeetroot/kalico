@@ -478,6 +478,14 @@ class PrinterExtruder:
         self.instant_corner_v = config.getfloat(
             "instantaneous_corner_velocity", 1.0, minval=0.0
         )
+        self.instant_width_change_v = config.getfloat(
+            "instantaneous_width_change_velocity",
+            self.instant_corner_v,
+            minval=0.0,
+        )
+        self.max_extrude_flow = config.getfloat(
+            "max_extrude_flow", 0.0, minval=0.0
+        )
         # Setup extruder trapq (trapezoidal motion queue)
         self.motion_queuing = self.printer.load_object(config, "motion_queuing")
         self.trapq = self.motion_queuing.allocate_trapq()
@@ -506,6 +514,13 @@ class PrinterExtruder:
                 self.cmd_default_SET_NOZZLE_DIAMETER,
                 desc=self.cmd_SET_NOZZLE_DIAMETER_help,
             )
+            gcode.register_mux_command(
+                "SET_EXTRUDER_FLOW_LIMIT",
+                "EXTRUDER",
+                None,
+                self.cmd_default_SET_EXTRUDER_FLOW_LIMIT,
+                desc=self.cmd_SET_EXTRUDER_FLOW_LIMIT_help,
+            )
         gcode.register_mux_command(
             "ACTIVATE_EXTRUDER",
             "EXTRUDER",
@@ -519,6 +534,13 @@ class PrinterExtruder:
             self.name,
             self.cmd_SET_NOZZLE_DIAMETER,
             desc=self.cmd_SET_NOZZLE_DIAMETER_help,
+        )
+        gcode.register_mux_command(
+            "SET_EXTRUDER_FLOW_LIMIT",
+            "EXTRUDER",
+            self.name,
+            self.cmd_SET_EXTRUDER_FLOW_LIMIT,
+            desc=self.cmd_SET_EXTRUDER_FLOW_LIMIT_help,
         )
 
     def link_extruder_stepper(self, extruder_stepper):
@@ -543,6 +565,7 @@ class PrinterExtruder:
         sts = dict(self.heater.get_status(eventtime))
         sts["can_extrude"] = self.heater.can_extrude
         sts["nozzle_diameter"] = self.nozzle_diameter
+        sts["max_extrude_flow"] = self.max_extrude_flow
         if self.extruder_steppers:
             sts.update(self.extruder_steppers[0].get_status(eventtime))
         return sts
@@ -600,11 +623,25 @@ class PrinterExtruder:
                 "See the 'max_extrude_cross_section' config option for details"
                 % (area, self.max_extrude_ratio * self.filament_area)
             )
+        if (
+            self.max_extrude_flow > 0.0
+            and axis_r > 0.0
+            and (move.axes_d[0] or move.axes_d[1])
+        ):
+            max_flow_v = self.max_extrude_flow / (axis_r * self.filament_area)
+            move.limit_speed(max_flow_v, move.accel)
 
     def calc_junction(self, prev_move, move, ea_index):
-        diff_r = move.axes_r[ea_index] - prev_move.axes_r[ea_index]
+        prev_r = prev_move.axes_r[ea_index]
+        cur_r = move.axes_r[ea_index]
+        diff_r = cur_r - prev_r
         if diff_r:
-            return (self.instant_corner_v / abs(diff_r)) ** 2
+            corner_v = (
+                self.instant_width_change_v
+                if (prev_r > 0.0 and cur_r > 0.0)
+                else self.instant_corner_v
+            )
+            return (corner_v / abs(diff_r)) ** 2
         return move.max_cruise_v2
 
     def process_move(self, print_time, move, ea_index):
@@ -721,6 +758,23 @@ class PrinterExtruder:
             % (self.name, diameter, cross_section)
         )
         gcmd.respond_info(msg)
+
+    cmd_SET_EXTRUDER_FLOW_LIMIT_help = (
+        "Set maximum volumetric extrusion flow rate (mm^3/s)"
+    )
+
+    def cmd_default_SET_EXTRUDER_FLOW_LIMIT(self, gcmd):
+        extruder = self.printer.lookup_object("toolhead").get_extruder()
+        extruder.cmd_SET_EXTRUDER_FLOW_LIMIT(gcmd)
+
+    def cmd_SET_EXTRUDER_FLOW_LIMIT(self, gcmd):
+        max_flow = gcmd.get_float("MAX_FLOW", None, minval=0.0)
+        if max_flow is not None:
+            self.max_extrude_flow = max_flow
+        gcmd.respond_info(
+            "Extruder '%s': max_extrude_flow=%.3f mm^3/s"
+            % (self.name, self.max_extrude_flow)
+        )
 
 
 # Dummy extruder class used when a printer has no extruder at all

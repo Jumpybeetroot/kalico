@@ -201,6 +201,17 @@ class AxisInputShaper:
     def is_enabled(self):
         return self.n > 0
 
+    def get_scan_window(self):
+        if not self.n:
+            return (0.0, 0.0)
+        return (
+            max(0.0, self.t_offs - self.T[0]),
+            max(0.0, self.T[-1] - self.t_offs),
+        )
+
+    def snapshot(self):
+        return ("shaper", self.get_axis(), self.n, list(self.A), list(self.T))
+
     def update(self, shaper_type, gcmd):
         self.params.update(shaper_type, gcmd)
         self.n, self.A, self.T = self.params.get_shaper()
@@ -488,6 +499,24 @@ class AxisInputSmoother:
     def is_enabled(self):
         return self.smooth_time > 0.0
 
+    def get_scan_window(self):
+        if self.smooth_time <= 0.0:
+            return (0.0, 0.0)
+        hst = 0.5 * self.smooth_time
+        return (
+            max(0.0, hst + self.t_offs),
+            max(0.0, hst - self.t_offs),
+        )
+
+    def snapshot(self):
+        return (
+            "smoother",
+            self.get_axis(),
+            self.n,
+            list(self.coeffs),
+            float(self.smooth_time),
+        )
+
     def update(self, shaper_type, gcmd):
         self.params.update(shaper_type, gcmd)
         self.n, self.coeffs, self.smooth_time = self.params.get_smoother()
@@ -645,6 +674,14 @@ class InputShaper:
         ]
         self.input_shaper_stepper_kinematics = []
         self.orig_stepper_kinematics = []
+        # Optional zero-stop C^2 quintic crossfade time for SET_INPUT_SHAPER
+        self.blend_time = config.getfloat(
+            "blend_time", 0.0, minval=0.0, maxval=0.250
+        )
+        self.min_pre_active = 0.0
+        self.min_post_active = 0.0
+        self._active_pre_active = 0.0
+        self._active_post_active = 0.0
         # Calibration switches the belt-frequency map off to measure one
         # stretch term on its own
         self.stretch_map_enabled = True
@@ -717,7 +754,151 @@ class InputShaper:
         motion_queuing = self.printer.lookup_object("motion_queuing")
         motion_queuing.check_step_generation_scan_windows()
 
-    def _update_input_shaping(self, error=None):
+    def reserve_scan_window(self, min_pre, min_post):
+        """Pre-reserve a minimum scan window so zero-stop blended switches
+        between shorter and wider shapers never require a motion flush."""
+        new_pre = max(self.min_pre_active, float(min_pre))
+        new_post = max(self.min_post_active, float(min_post))
+        if (
+            new_pre <= self.min_pre_active + 1e-9
+            and new_post <= self.min_post_active + 1e-9
+        ):
+            return
+        self.min_pre_active = new_pre
+        self.min_post_active = new_post
+        if self.toolhead is None:
+            return
+        self.toolhead.flush_step_generation()
+        ffi_main, ffi_lib = chelper.get_ffi()
+        for is_sk in self.input_shaper_stepper_kinematics:
+            ffi_lib.input_shaper_set_min_scan_window(
+                is_sk, self.min_pre_active, self.min_post_active
+            )
+        self._active_pre_active = max(
+            self._active_pre_active, self.min_pre_active
+        )
+        self._active_post_active = max(
+            self._active_post_active, self.min_post_active
+        )
+        motion_queuing = self.printer.lookup_object("motion_queuing")
+        motion_queuing.check_step_generation_scan_windows()
+
+    def _required_scan_window(self):
+        pre = self.min_pre_active
+        post = self.min_post_active
+        for shaper in self.shapers:
+            s_pre, s_post = shaper.get_scan_window()
+            if s_pre > pre:
+                pre = s_pre
+            if s_post > post:
+                post = s_post
+        return pre, post
+
+    def _can_schedule_blend(self, blend_time):
+        if blend_time <= 0.0 or self.extruders:
+            return False
+        if not self.input_shaper_stepper_kinematics:
+            return False
+        req_pre, req_post = self._required_scan_window()
+        if (
+            req_pre > self._active_pre_active + 1e-9
+            or req_post > self._active_post_active + 1e-9
+        ):
+            return False
+        kin = self.toolhead.get_kinematics()
+        for s in kin.get_steppers():
+            if s.get_trapq() is None:
+                continue
+            sk = s.get_stepper_kinematics()
+            if (
+                sk not in self.input_shaper_stepper_kinematics
+                and sk not in self.orig_stepper_kinematics
+            ):
+                return False
+        return True
+
+    def _schedule_input_shaping(self, blend_time):
+        """Schedule a zero-stop C^2 quintic crossfade via lookahead callback."""
+        ffi_main, ffi_lib = chelper.get_ffi()
+        kin = self.toolhead.get_kinematics()
+        active_sks = []
+        for s in kin.get_steppers():
+            if s.get_trapq() is None:
+                continue
+            sk = s.get_stepper_kinematics()
+            if sk in self.input_shaper_stepper_kinematics:
+                active_sks.append(sk)
+        if not active_sks:
+            return False
+        snaps = [shaper.snapshot() for shaper in self.shapers]
+        belt_map = None
+        if self.stretch_map_enabled:
+            belt_map = self.printer.lookup_object("belt_frequency_map", None)
+        stretch_snaps = {}
+        if belt_map is not None:
+            for shaper in self.shapers:
+                get = getattr(shaper, "get_stretch_kernel", None)
+                kernel = get() if get is not None else None
+                if kernel is not None:
+                    n_st, coeffs_st, t_sm_st, ref_freq = kernel
+                    stretch_snaps[shaper.get_axis()] = (
+                        n_st,
+                        list(coeffs_st),
+                        float(t_sm_st),
+                        float(ref_freq),
+                    )
+        map_payload = None
+        if stretch_snaps and belt_map is not None:
+            xs, ys = belt_map.get_points()
+            gains = {}
+            for axis in ("x", "y"):
+                if axis in stretch_snaps:
+                    gains[axis] = belt_map.stretch_gains(
+                        axis, stretch_snaps[axis][3]
+                    )
+                else:
+                    gains[axis] = [0.0] * (len(xs) * len(ys))
+            map_payload = (list(xs), list(ys), gains["x"], gains["y"])
+
+        def _apply_at(print_time):
+            for is_sk in active_sks:
+                for snap in snaps:
+                    kind, axis = snap[0], snap[1]
+                    axis_b = axis.encode()
+                    if kind == "shaper":
+                        _, _, n_p, a_p, t_p = snap
+                        ffi_lib.input_shaper_schedule_shaper_params(
+                            is_sk, axis_b, print_time, blend_time, n_p, a_p, t_p
+                        )
+                    else:
+                        _, _, n_s, c_s, t_sm = snap
+                        res = ffi_lib.input_shaper_schedule_smoother_params(
+                            is_sk,
+                            axis_b,
+                            print_time,
+                            blend_time,
+                            n_s,
+                            c_s,
+                            t_sm,
+                        )
+                        if res == 0 and axis in stretch_snaps:
+                            n_st, c_st, t_sm_st, _ = stretch_snaps[axis]
+                            ffi_lib.input_shaper_schedule_stretch_params(
+                                is_sk, axis_b, n_st, c_st, t_sm_st
+                            )
+                if map_payload is not None:
+                    xs_m, ys_m, gx_m, gy_m = map_payload
+                    ffi_lib.input_shaper_set_stretch_map(
+                        is_sk, len(xs_m), len(ys_m), xs_m, ys_m, gx_m, gy_m
+                    )
+
+        self.toolhead.register_lookahead_callback(_apply_at)
+        return True
+
+    def _update_input_shaping(self, error=None, blend_time=0.0):
+        if self._can_schedule_blend(blend_time):
+            if self._schedule_input_shaping(blend_time):
+                return
         self.toolhead.flush_step_generation()
         ffi_main, ffi_lib = chelper.get_ffi()
         kin = self.toolhead.get_kinematics()
@@ -728,6 +909,10 @@ class InputShaper:
             is_sk = self._get_input_shaper_stepper_kinematics(s)
             if is_sk is None:
                 continue
+            if self.min_pre_active > 0.0 or self.min_post_active > 0.0:
+                ffi_lib.input_shaper_set_min_scan_window(
+                    is_sk, self.min_pre_active, self.min_post_active
+                )
             for shaper in self.shapers:
                 if shaper in failed_shapers:
                     continue
@@ -739,6 +924,9 @@ class InputShaper:
                 failed_shapers.extend(
                     es.update_input_shaping(self.shapers, self.exact_mode)
                 )
+        self._active_pre_active, self._active_post_active = (
+            self._required_scan_window()
+        )
         motion_queuing = self.printer.lookup_object("motion_queuing")
         motion_queuing.check_step_generation_scan_windows()
         if failed_shapers:
@@ -805,11 +993,14 @@ class InputShaper:
 
     def cmd_SET_INPUT_SHAPER(self, gcmd):
         if gcmd.get_command_parameters():
+            blend_time = gcmd.get_float(
+                "BLEND_TIME", self.blend_time, minval=0.0, maxval=0.250
+            )
             self.shapers = [
                 self.shaper_factory.update_shaper(shaper, gcmd)
                 for shaper in self.shapers
             ]
-            self._update_input_shaping()
+            self._update_input_shaping(blend_time=blend_time)
         for shaper in self.shapers:
             shaper.report(gcmd)
 

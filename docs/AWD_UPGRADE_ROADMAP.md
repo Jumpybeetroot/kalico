@@ -11,7 +11,7 @@ Each stage lists **what the software feature does**, **what hardware capabilitie
 | Stage | Software Feature | Hardware Capability Needed | Biggest Mechanical / Dynamic Prerequisite |
 |---|---|---|---|
 | **0** | Baseline & 3×3 map | Any printer + accelerometer | Stiff frame, squared gantry, matched belt tension, low-runout pulleys |
-| **1** | Differential-flatness smoothing (`smooth_flatness` / `smooth_flatness_zvd`) | Any printer (open-loop or closed-loop) | **Single sharp resonance peak**, measured damping $\zeta$, ~15–20% accel headroom |
+| **1** | Differential-flatness smoothing (`smooth_flatness` / `smooth_flatness_zvd`) + quality-box & curve-JD planning | Any printer (open-loop or closed-loop) | **Single sharp resonance peak**, measured damping $\zeta$, ~15–20% accel headroom |
 | **2** | Workspace-scheduled smoothing (LPV 3×3 bed map — optional) | Any printer (open-loop or closed-loop) | Only needed if wanting `0.70/f_b` sharpness over `smooth_flatness_zvd` across >10% shift |
 | **3** | Closed-loop servo stiffening (in-loop notch + FF) | Closed-loop drives (FOC steppers / BLDC / AC servos) | Validated shallow static notch (idle writes only) + `I = 0` outer loops |
 | **4** | Real-time AWD torque equalization (`position_equalizer`) | Paired closed-loop drives + ≥1 kHz cyclic link | Anti-runout filtering/freeze + valid-mode gate + dual-motor E-stop |

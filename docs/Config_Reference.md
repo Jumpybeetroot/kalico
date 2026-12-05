@@ -244,6 +244,26 @@ max_accel:
 #   decelerate to zero at each corner. The value specified here may be
 #   changed at runtime using the SET_VELOCITY_LIMIT command. The
 #   default is 5mm/s.
+#curve_junction_deviation: 0.0
+#   Optional geometric junction deviation allowance (in mm) for smooth
+#   planar curves (tessellated circles, fillets, curved shells, and
+#   gyroid waves), decoupled from sharp-corner square_corner_velocity.
+#   When non-zero, shallow curve facets smoothly blend up to this
+#   centripetal deviation while corners at or above curve_max_angle
+#   strictly retain square_corner_velocity. Typical values are 0.015 to
+#   0.030 mm for precision walls and 0.05 to 0.10 mm for infill/travel.
+#   May be changed at runtime using SET_VELOCITY_LIMIT. Default is 0.0
+#   (disabled).
+#curve_accel_ratio: 0.5
+#   Fraction (0.0 < ratio <= 1.0) of the directional bisector-normal
+#   acceleration limit used to cap centripetal acceleration on smooth
+#   curves when curve_junction_deviation is non-zero. Bounds radial
+#   input-smoother shrinkage and prevents curve crests from exceeding
+#   per-axis acceleration limits. Default is 0.5.
+#curve_max_angle: 45.0
+#   Exterior turn angle (in degrees, 5.0 to 90.0) above which junctions
+#   fall back completely to strict square_corner_velocity. Default is
+#   45.0.
 ```
 
 ### [stepper]
@@ -676,6 +696,30 @@ max_accel:
 scale_xy_accel:
 #   When True, scales the XY limits by the current tool head acceleration.
 #   The factor is: slicer accel / max(max_x_accel, max_y_accel).
+#accel_envelope: diamond
+#   Selects how max_x_accel and max_y_accel combine on diagonal moves:
+#   "diamond" (default) uses the legacy L1 CoreXY motor-torque diamond
+#   |a_x/A_x| + |a_y/A_y| <= 1; "box" enforces independent Cartesian
+#   quality limits |a_x| <= max_x_accel and |a_y| <= max_y_accel
+#   (lifting 45-degree diagonal acceleration by up to sqrt(2) at equal
+#   per-axis ringing), intersected with the optional physical motor
+#   torque diamond below.
+#max_motor_x_accel:
+#max_motor_y_accel:
+#   Optional physical CoreXY motor-torque ceilings (in mm/s^2) along X
+#   and Y used to form the L1 motor-torque diamond when accel_envelope
+#   is "box", preventing high-accel diagonal moves from saturating
+#   drive motors.
+#max_motor_velocity:
+#   Optional per-motor belt linear speed limit (in mm/s, |v_A|, |v_B|
+#   <= max_motor_velocity). When omitted in "box" mode, Cartesian
+#   max_velocity is not reduced by 1/sqrt(2) on 45-degree diagonals.
+#preserve_xy_scv:
+#   When True, preserves configured square_corner_velocity and
+#   minimum_cruise_ratio on asymmetric XY moves instead of shrinking
+#   corner speed by sqrt(move_accel / max_accel) on the slower axis
+#   (Z-axis junction slowing is always preserved). Defaults to True
+#   when accel_envelope is "box" and False when "diamond".
 ```
 
 ### CoreXZ Kinematics
@@ -1061,6 +1105,18 @@ filament_diameter:
 #instantaneous_corner_velocity: 1.000
 #   The maximum instantaneous velocity change (in mm/s) of the
 #   extruder during the junction of two moves. The default is 1mm/s.
+#instantaneous_width_change_velocity:
+#   Optional maximum instantaneous extruder velocity change (in mm/s)
+#   applied only between consecutive forward extrusion moves (such as
+#   Arachne variable-width walls), keeping travel-to-extrude and
+#   retraction junctions at instantaneous_corner_velocity. Defaults to
+#   instantaneous_corner_velocity.
+#max_extrude_flow: 0.0
+#   Optional maximum volumetric extrusion flow rate (in mm^3/s). When
+#   non-zero, forward XY extrusion moves are speed-capped to stay
+#   within this melt-capacity limit without reducing acceleration or
+#   travel speeds. May be changed at runtime via
+#   SET_EXTRUDER_FLOW_LIMIT. Default is 0.0 (disabled).
 #max_extrude_only_distance: 50.0
 #   Maximum length (in mm of raw filament) that a retraction or
 #   extrude-only move may have. If a retraction or extrude-only move
@@ -2139,6 +2195,15 @@ Support for gcode arc (G2/G3) commands.
 #   finer arc, but also more work for your machine. Arcs smaller than
 #   the configured value will become straight lines. The default is
 #   1mm.
+#arc_tolerance: 0.0
+#   Optional maximum chord-to-arc (sagitta) error in mm. When non-zero,
+#   segment lengths automatically adapt to arc radius as
+#   2 * sqrt(2*R*tol - tol^2), clamped between min_segment_length and
+#   resolution, keeping small holes smooth without over-segmenting
+#   large arcs. Default is 0.0 (uses fixed resolution).
+#min_segment_length: 0.1
+#   Minimum segment length in mm when arc_tolerance is enabled.
+#   Default is 0.1mm.
 ```
 
 ### [respond]
@@ -2228,6 +2293,12 @@ the [command reference](G-Codes.md#input_shaper).
 #   (0.30 to 1.50). A shorter window rounds corners less, lets more of
 #   a belt frequency error through as ringing and raises the motor
 #   acceleration. Other shapers ignore it. The default is 0.70.
+#blend_time: 0.0
+#   Optional C^2 quintic smoothstep crossfade duration (in seconds,
+#   0.0 to 0.250) for zero-stop runtime SET_INPUT_SHAPER switches when
+#   the new shaper fits inside the active/reserved scan window (e.g.
+#   with [feature_accel] shaper_blend_time). Default is 0.0 (flushes
+#   motion before switching).
 ```
 
 ### [adxl345]

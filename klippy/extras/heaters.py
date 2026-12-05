@@ -464,6 +464,14 @@ class Heater:
                 temp_profile["maximum_retract"] = config_section.getfloat(
                     "maximum_retract", above=0.0, default=2.0
                 )
+                temp_profile["filament_lookahead_time"] = (
+                    config_section.getfloat(
+                        "filament_lookahead_time",
+                        minval=0.0,
+                        maxval=1.0,
+                        default=0.0,
+                    )
+                )
 
                 filament_temp_src_raw = config_section.get(
                     "filament_temperature_source", "ambient"

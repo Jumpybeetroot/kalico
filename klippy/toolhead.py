@@ -24,6 +24,13 @@ class Move:
         self.end_pos = tuple(end_pos)
         self.accel = toolhead.max_accel
         self.junction_deviation = toolhead.junction_deviation
+        self.curve_junction_deviation = getattr(
+            toolhead, "curve_junction_deviation", 0.0
+        )
+        self.curve_accel_ratio = getattr(toolhead, "curve_accel_ratio", 0.5)
+        self.curve_max_angle_rad = getattr(
+            toolhead, "curve_max_angle_rad", 0.7853981633974483
+        )
         self.timing_callbacks = []
         velocity = min(speed, toolhead.max_velocity)
         self.is_kinematic_move = True
@@ -66,6 +73,36 @@ class Move:
         self.accel = min(self.accel, accel)
         self.delta_v2 = 2.0 * self.move_d * self.accel
         self.smooth_delta_v2 = min(self.smooth_delta_v2, self.delta_v2)
+
+    def limit_xy_speed(
+        self,
+        speed,
+        accel,
+        preserve_scv=False,
+        preserve_mcr=False,
+        allow_accel_increase=False,
+    ):
+        speed2 = speed**2
+        if speed2 < self.max_cruise_v2:
+            self.max_cruise_v2 = speed2
+            self.min_move_t = self.move_d / speed
+        if allow_accel_increase:
+            self.accel = accel
+        else:
+            self.accel = min(self.accel, accel)
+        self.delta_v2 = 2.0 * self.move_d * self.accel
+        if preserve_scv and self.accel > 0.0:
+            scv2 = self.toolhead.square_corner_velocity**2
+            self.junction_deviation = scv2 * (math.sqrt(2.0) - 1.0) / self.accel
+        if preserve_mcr:
+            self.smooth_delta_v2 = (
+                2.0
+                * self.move_d
+                * self.accel
+                * (1.0 - self.toolhead.min_cruise_ratio)
+            )
+        else:
+            self.smooth_delta_v2 = min(self.smooth_delta_v2, self.delta_v2)
 
     def limit_next_junction_speed(self, speed):
         self.next_junction_v2 = min(self.next_junction_v2, speed**2)
@@ -112,13 +149,65 @@ class Move:
             quarter_tan_theta_d2 = 0.25 * sin_theta_d2 / cos_theta_d2
             move_centripetal_v2 = self.delta_v2 * quarter_tan_theta_d2
             pmove_centripetal_v2 = prev_move.delta_v2 * quarter_tan_theta_d2
-            max_start_v2 = min(
-                max_start_v2,
+            geom_v2 = min(
                 move_jd_v2,
                 pmove_jd_v2,
                 move_centripetal_v2,
                 pmove_centripetal_v2,
             )
+            # Optional curvature-aware centripetal junction planning for smooth
+            # planar curves (decoupled from sharp-corner SCV, using the stricter
+            # of the two adjacent moves' tolerances and bisector-normal accel).
+            eff_curve_jd = min(
+                self.curve_junction_deviation,
+                prev_move.curve_junction_deviation,
+            )
+            if (
+                eff_curve_jd > 0.0
+                and abs(axes_r[2]) <= 0.05
+                and abs(prev_axes_r[2]) <= 0.05
+            ):
+                cos_alpha = max(-1.0, min(1.0, -junction_cos_theta))
+                alpha = math.acos(cos_alpha)
+                eff_max_angle = min(
+                    self.curve_max_angle_rad, prev_move.curve_max_angle_rad
+                )
+                if 1e-9 < alpha < eff_max_angle:
+                    nx = axes_r[0] - prev_axes_r[0]
+                    ny = axes_r[1] - prev_axes_r[1]
+                    nz = axes_r[2] - prev_axes_r[2]
+                    n_len = math.sqrt(nx * nx + ny * ny + nz * nz)
+                    if n_len > 1e-12:
+                        inv_n = 1.0 / n_len
+                        nx *= inv_n
+                        ny *= inv_n
+                        nz *= inv_n
+                        kin = getattr(self.toolhead, "kin", None)
+                        calc_dir_a = getattr(
+                            kin, "calc_directional_accel", None
+                        )
+                        if calc_dir_a is not None:
+                            a_normal = calc_dir_a(nx, ny, nz)
+                        else:
+                            a_normal = min(self.accel, prev_move.accel)
+                        eff_ratio = min(
+                            self.curve_accel_ratio,
+                            prev_move.curve_accel_ratio,
+                        )
+                        a_curve = a_normal * eff_ratio
+                        curve_jd_v2 = R_jd * eff_curve_jd * a_curve
+                        curve_cent_v2 = (
+                            min(self.move_d, prev_move.move_d)
+                            * 2.0
+                            * a_curve
+                            * quarter_tan_theta_d2
+                        )
+                        curve_v2 = min(curve_jd_v2, curve_cent_v2)
+                        if curve_v2 > geom_v2:
+                            u = 1.0 - alpha / eff_max_angle
+                            w = u * u * (3.0 - 2.0 * u)
+                            geom_v2 = geom_v2 + w * (curve_v2 - geom_v2)
+            max_start_v2 = min(max_start_v2, geom_v2)
         # Apply limits
         self.max_start_v2 = max_start_v2
         self.max_smoothed_v2 = min(
@@ -261,11 +350,26 @@ class ToolHead:
         self.square_corner_velocity = config.getfloat(
             "square_corner_velocity", 5.0, minval=0.0
         )
+        self.curve_junction_deviation = config.getfloat(
+            "curve_junction_deviation", 0.0, minval=0.0
+        )
+        self.curve_accel_ratio = config.getfloat(
+            "curve_accel_ratio", 0.5, above=0.0, maxval=1.0
+        )
+        self.curve_max_angle = config.getfloat(
+            "curve_max_angle", 45.0, minval=5.0, maxval=90.0
+        )
+        self.curve_max_angle_rad = math.radians(self.curve_max_angle)
         self.orig_cfg = {}
         self.orig_cfg["max_velocity"] = self.max_velocity
         self.orig_cfg["max_accel"] = self.max_accel
         self.orig_cfg["min_cruise_ratio"] = self.min_cruise_ratio
         self.orig_cfg["square_corner_velocity"] = self.square_corner_velocity
+        self.orig_cfg["curve_junction_deviation"] = (
+            self.curve_junction_deviation
+        )
+        self.orig_cfg["curve_accel_ratio"] = self.curve_accel_ratio
+        self.orig_cfg["curve_max_angle"] = self.curve_max_angle
         self.junction_deviation = self.max_accel_to_decel = 0
         self._calc_junction_deviation()
         # Input stall detection
@@ -652,6 +756,9 @@ class ToolHead:
                 "max_accel": self.max_accel,
                 "minimum_cruise_ratio": self.min_cruise_ratio,
                 "square_corner_velocity": self.square_corner_velocity,
+                "curve_junction_deviation": self.curve_junction_deviation,
+                "curve_accel_ratio": self.curve_accel_ratio,
+                "curve_max_angle": self.curve_max_angle,
             }
         )
         return res
@@ -682,7 +789,14 @@ class ToolHead:
         self.max_accel_to_decel = self.max_accel * (1.0 - self.min_cruise_ratio)
 
     def set_max_velocities(
-        self, max_velocity, max_accel, square_corner_velocity, min_cruise_ratio
+        self,
+        max_velocity,
+        max_accel,
+        square_corner_velocity,
+        min_cruise_ratio,
+        curve_junction_deviation=None,
+        curve_accel_ratio=None,
+        curve_max_angle=None,
     ):
         if max_velocity is not None:
             self.max_velocity = max_velocity
@@ -692,6 +806,13 @@ class ToolHead:
             self.square_corner_velocity = square_corner_velocity
         if min_cruise_ratio is not None:
             self.min_cruise_ratio = min_cruise_ratio
+        if curve_junction_deviation is not None:
+            self.curve_junction_deviation = curve_junction_deviation
+        if curve_accel_ratio is not None:
+            self.curve_accel_ratio = curve_accel_ratio
+        if curve_max_angle is not None:
+            self.curve_max_angle = curve_max_angle
+            self.curve_max_angle_rad = math.radians(self.curve_max_angle)
         self._calc_junction_deviation()
         return (
             self.max_velocity,
@@ -746,9 +867,24 @@ class ToolHeadCommandHelper:
         min_cruise_ratio = gcmd.get_float(
             "MINIMUM_CRUISE_RATIO", None, minval=0.0, below=1.0
         )
+        curve_jd = gcmd.get_float(
+            "CURVE_JUNCTION_DEVIATION", None, minval=0.0
+        )
+        curve_accel_ratio = gcmd.get_float(
+            "CURVE_ACCEL_RATIO", None, above=0.0, maxval=1.0
+        )
+        curve_max_angle = gcmd.get_float(
+            "CURVE_MAX_ANGLE", None, minval=5.0, maxval=90.0
+        )
         kin = self.toolhead.get_kinematics()
         mv, ma, scv, mcr = self.toolhead.set_max_velocities(
-            max_velocity, max_accel, square_corner_velocity, min_cruise_ratio
+            max_velocity,
+            max_accel,
+            square_corner_velocity,
+            min_cruise_ratio,
+            curve_junction_deviation=curve_jd,
+            curve_accel_ratio=curve_accel_ratio,
+            curve_max_angle=curve_max_angle,
         )
         msg = [
             "max_velocity: %.6f" % mv,
@@ -798,6 +934,21 @@ class ToolHeadCommandHelper:
                 "square_corner_velocity: %.6f" % scv,
             )
         )
+        if (
+            self.toolhead.curve_junction_deviation > 0.0
+            or curve_jd is not None
+            or curve_accel_ratio is not None
+            or curve_max_angle is not None
+        ):
+            msg.extend(
+                (
+                    "curve_junction_deviation: %.6f"
+                    % self.toolhead.curve_junction_deviation,
+                    "curve_accel_ratio: %.6f"
+                    % self.toolhead.curve_accel_ratio,
+                    "curve_max_angle: %.3f" % self.toolhead.curve_max_angle,
+                )
+            )
 
         if get_danger_options().log_velocity_limit_changes:
             self.printer.set_rollover_info(
@@ -808,6 +959,9 @@ class ToolHeadCommandHelper:
                 and max_accel is None
                 and square_corner_velocity is None
                 and min_cruise_ratio is None
+                and curve_jd is None
+                and curve_accel_ratio is None
+                and curve_max_angle is None
             ):
                 gcmd.respond_info("\n".join(msg), log=False)
 
@@ -821,6 +975,11 @@ class ToolHeadCommandHelper:
             orig_cfg["max_accel"],
             orig_cfg["square_corner_velocity"],
             orig_cfg["min_cruise_ratio"],
+            curve_junction_deviation=orig_cfg.get(
+                "curve_junction_deviation", 0.0
+            ),
+            curve_accel_ratio=orig_cfg.get("curve_accel_ratio", 0.5),
+            curve_max_angle=orig_cfg.get("curve_max_angle", 45.0),
         )
         msg = [
             "max_velocity: %.6f" % mv,

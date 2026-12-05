@@ -166,6 +166,8 @@ class MotionLimits:
         "max_y_accel",
         "square_corner_velocity",
         "minimum_cruise_ratio",
+        "curve_junction_deviation",
+        "curve_accel_ratio",
     )
 
     def __init__(
@@ -175,6 +177,8 @@ class MotionLimits:
         max_y_accel,
         square_corner_velocity,
         minimum_cruise_ratio,
+        curve_junction_deviation=None,
+        curve_accel_ratio=None,
     ):
         self.accel = float(accel)
         self.max_x_accel = (
@@ -185,6 +189,14 @@ class MotionLimits:
         )
         self.square_corner_velocity = float(square_corner_velocity)
         self.minimum_cruise_ratio = float(minimum_cruise_ratio)
+        self.curve_junction_deviation = (
+            None
+            if curve_junction_deviation is None
+            else float(curve_junction_deviation)
+        )
+        self.curve_accel_ratio = (
+            None if curve_accel_ratio is None else float(curve_accel_ratio)
+        )
 
     def as_dict(self):
         return {
@@ -193,6 +205,8 @@ class MotionLimits:
             "max_y_accel": self.max_y_accel,
             "square_corner_velocity": self.square_corner_velocity,
             "minimum_cruise_ratio": self.minimum_cruise_ratio,
+            "curve_junction_deviation": self.curve_junction_deviation,
+            "curve_accel_ratio": self.curve_accel_ratio,
         }
 
 
@@ -272,6 +286,8 @@ class FeatureProfile:
         "max_y_accel",
         "square_corner_velocity",
         "minimum_cruise_ratio",
+        "curve_junction_deviation",
+        "curve_accel_ratio",
         "shaper_type_x",
         "shaper_type_y",
         "shaper_freq_x",
@@ -287,6 +303,8 @@ class FeatureProfile:
         max_y_accel=None,
         square_corner_velocity=None,
         minimum_cruise_ratio=None,
+        curve_junction_deviation=None,
+        curve_accel_ratio=None,
         shaper_type_x=None,
         shaper_type_y=None,
         shaper_freq_x=None,
@@ -299,6 +317,8 @@ class FeatureProfile:
         self.max_y_accel = max_y_accel
         self.square_corner_velocity = square_corner_velocity
         self.minimum_cruise_ratio = minimum_cruise_ratio
+        self.curve_junction_deviation = curve_junction_deviation
+        self.curve_accel_ratio = curve_accel_ratio
         self.shaper_type_x = shaper_type_x
         self.shaper_type_y = shaper_type_y
         self.shaper_freq_x = shaper_freq_x
@@ -342,6 +362,10 @@ def _motion_equal(a, b):
         and _float_close(a.max_y_accel, b.max_y_accel)
         and _float_close(a.square_corner_velocity, b.square_corner_velocity)
         and _float_close(a.minimum_cruise_ratio, b.minimum_cruise_ratio)
+        and _float_close(
+            a.curve_junction_deviation, b.curve_junction_deviation
+        )
+        and _float_close(a.curve_accel_ratio, b.curve_accel_ratio)
     )
 
 
@@ -406,10 +430,17 @@ class FeatureAccel:
         self.enable_shaper_switching = config.getboolean(
             "enable_shaper_switching", True
         )
+        self.shaper_blend_time = config.getfloat(
+            "shaper_blend_time", 0.0, minval=0.0, maxval=0.250
+        )
+        self._cfg_max_curve_jd = config.getfloat(
+            "max_curve_junction_deviation", None, minval=0.0
+        )
 
         # Parse per-feature profiles
         self.profiles = {}
         self._has_shaper_overrides = False
+        self._has_curve_overrides = False
         for feat in CANONICAL_FEATURES:
             shaper_both = config.get("%s_shaper_type" % (feat,), None)
             if shaper_both is not None:
@@ -440,6 +471,15 @@ class FeatureAccel:
                     minval=0.0,
                     below=1.0,
                 ),
+                curve_junction_deviation=config.getfloat(
+                    "%s_curve_junction_deviation" % (feat,), None, minval=0.0
+                ),
+                curve_accel_ratio=config.getfloat(
+                    "%s_curve_accel_ratio" % (feat,),
+                    None,
+                    above=0.0,
+                    maxval=1.0,
+                ),
                 shaper_type_x=shaper_x,
                 shaper_type_y=shaper_y,
                 shaper_freq_x=config.getfloat(
@@ -465,6 +505,11 @@ class FeatureAccel:
                 self.profiles[feat] = prof
                 if prof.has_shaper_override():
                     self._has_shaper_overrides = True
+                if (
+                    prof.curve_junction_deviation is not None
+                    or prof.curve_accel_ratio is not None
+                ):
+                    self._has_curve_overrides = True
 
         self.toolhead = None
         self.kin = None
@@ -535,6 +580,24 @@ class FeatureAccel:
                 getattr(self.toolhead, "min_cruise_ratio", 0.5),
             )
         )
+        base_curve_jd = float(
+            orig_cfg.get(
+                "curve_junction_deviation",
+                getattr(self.toolhead, "curve_junction_deviation", 0.0),
+            )
+        )
+        base_curve_ratio = float(
+            orig_cfg.get(
+                "curve_accel_ratio",
+                getattr(self.toolhead, "curve_accel_ratio", 0.5),
+            )
+        )
+        if self._cfg_max_curve_jd is not None:
+            ceiling_curve_jd = self._cfg_max_curve_jd
+        elif base_curve_jd > 0.0:
+            ceiling_curve_jd = base_curve_jd
+        else:
+            ceiling_curve_jd = 0.25
         if self._has_limited_xy:
             base_x = float(
                 orig_cfg.get("max_x_accel", self.kin.max_x_accel)
@@ -552,18 +615,35 @@ class FeatureAccel:
             max_y_accel=base_y,
             square_corner_velocity=base_scv,
             minimum_cruise_ratio=_MAX_CRUISE_RATIO,
+            curve_junction_deviation=ceiling_curve_jd,
+            curve_accel_ratio=1.0,
         )
+        use_curve_baseline = self._has_curve_overrides or base_curve_jd > 0.0
         self._baseline_motion = MotionLimits(
             accel=base_accel,
             max_x_accel=base_x,
             max_y_accel=base_y,
             square_corner_velocity=base_scv,
             minimum_cruise_ratio=base_mcr,
+            curve_junction_deviation=(
+                base_curve_jd if use_curve_baseline else None
+            ),
+            curve_accel_ratio=(
+                base_curve_ratio if use_curve_baseline else None
+            ),
         )
         self._applied_motion = self._baseline_motion
 
         self._baseline_shaper = self._capture_shaper_state()
         self._applied_shaper = self._baseline_shaper
+        if (
+            self.shaper_blend_time > 0.0
+            and self.enable_shaper_switching
+            and self._has_shaper_overrides
+            and self.input_shaper is not None
+            and hasattr(self.input_shaper, "reserve_scan_window")
+        ):
+            self._reserve_shaper_blend_window()
 
         logging.info(
             "feature_accel: connected (enabled=%s, limited_xy=%s, "
@@ -635,9 +715,31 @@ class FeatureAccel:
             mcr = 0.0
             clamped = True
 
+        cjd = target.curve_junction_deviation
+        if cjd is not None:
+            if cjd > self._ceiling.curve_junction_deviation + _TOL:
+                cjd = self._ceiling.curve_junction_deviation
+                clamped = True
+            elif cjd < 0.0:
+                cjd = 0.0
+                clamped = True
+
+        car = target.curve_accel_ratio
+        if car is not None:
+            if car > 1.0 + _TOL:
+                car = 1.0
+                clamped = True
+            elif car <= 0.0:
+                car = (
+                    self._baseline_motion.curve_accel_ratio
+                    if self._baseline_motion.curve_accel_ratio is not None
+                    else 0.5
+                )
+                clamped = True
+
         if clamped:
             self._clamped_count += 1
-        return MotionLimits(accel, max_x, max_y, scv, mcr)
+        return MotionLimits(accel, max_x, max_y, scv, mcr, cjd, car)
 
     def _resolve_profile(self, feature):
         prof = self.profiles.get(feature)
@@ -680,7 +782,21 @@ class FeatureAccel:
         if mcr is None:
             mcr = base.minimum_cruise_ratio
 
-        return self._clamp_motion(MotionLimits(accel, max_x, max_y, scv, mcr))
+        cjd = ovr.get("curve_junction_deviation")
+        if cjd is None and prof is not None:
+            cjd = prof.curve_junction_deviation
+        if cjd is None:
+            cjd = base.curve_junction_deviation
+
+        car = ovr.get("curve_accel_ratio")
+        if car is None and prof is not None:
+            car = prof.curve_accel_ratio
+        if car is None:
+            car = base.curve_accel_ratio
+
+        return self._clamp_motion(
+            MotionLimits(accel, max_x, max_y, scv, mcr, cjd, car)
+        )
 
     def _resolve_target_shaper(self, feature):
         if (
@@ -740,10 +856,67 @@ class FeatureAccel:
         parts.append(
             "MINIMUM_CRUISE_RATIO=%.4f" % (target.minimum_cruise_ratio,)
         )
+        if target.curve_junction_deviation is not None:
+            parts.append(
+                "CURVE_JUNCTION_DEVIATION=%.6f"
+                % (target.curve_junction_deviation,)
+            )
+        if target.curve_accel_ratio is not None:
+            parts.append(
+                "CURVE_ACCEL_RATIO=%.4f" % (target.curve_accel_ratio,)
+            )
         self.gcode.run_script_from_command(" ".join(parts))
         self._applied_motion = target
         self._motion_updates += 1
         return True
+
+    def _reserve_shaper_blend_window(self):
+        """Reserve the largest scan window across baseline and feature shaper
+        profiles so zero-stop blended switching never triggers a flush."""
+        from . import shaper_defs
+
+        shaper_inits = {s.name: s.init_func for s in shaper_defs.INPUT_SHAPERS}
+        smoother_inits = {
+            s.name: s.init_func for s in shaper_defs.INPUT_SMOOTHERS
+        }
+        max_pre = 0.0
+        max_post = 0.0
+        all_features = ("default",) + tuple(self.profiles.keys())
+        for feat in all_features:
+            target = self._resolve_target_shaper(feat)
+            if not target:
+                continue
+            for spec in target.values():
+                if spec is None or not spec.freq or spec.freq <= 0.0:
+                    continue
+                damp = (
+                    spec.damping_ratio
+                    if spec.damping_ratio is not None
+                    else shaper_defs.DEFAULT_DAMPING_RATIO
+                )
+                st = spec.shaper_type
+                if st in shaper_inits:
+                    A, T = shaper_inits[st](spec.freq, damp)
+                    if A and T:
+                        t_offs = shaper_defs.get_shaper_offset(A, T)
+                        max_pre = max(max_pre, max(0.0, t_offs - T[0]))
+                        max_post = max(max_post, max(0.0, T[-1] - t_offs))
+                elif st in smoother_inits:
+                    if st == "smooth_flatness" and spec.smoother_window:
+                        C, t_sm = shaper_defs.get_flatness_smoother(
+                            spec.freq, damp, window_alpha=spec.smoother_window
+                        )
+                    else:
+                        C, t_sm = smoother_inits[st](spec.freq, damp)
+                    if t_sm > 0.0:
+                        t_offs = shaper_defs.get_smoother_offset(
+                            C, t_sm, normalized=False
+                        )
+                        hst = 0.5 * t_sm
+                        max_pre = max(max_pre, max(0.0, hst + t_offs))
+                        max_post = max(max_post, max(0.0, hst - t_offs))
+        if max_pre > 0.0 or max_post > 0.0:
+            self.input_shaper.reserve_scan_window(max_pre, max_post)
 
     def _apply_shaper(self, target):
         if target is None or self._baseline_shaper is None:
@@ -764,6 +937,8 @@ class FeatureAccel:
         if not args:
             self._suppressed_shaper_calls += 1
             return False
+        if self.shaper_blend_time > 0.0:
+            args.append("BLEND_TIME=%.4f" % (self.shaper_blend_time,))
         self.gcode.run_script_from_command("SET_INPUT_SHAPER " + " ".join(args))
         self._applied_shaper = target
         self._shaper_updates += 1
@@ -819,6 +994,12 @@ class FeatureAccel:
         mcr = gcmd.get_float("MINIMUM_CRUISE_RATIO", None)
         if mcr is not None:
             inline_overrides["minimum_cruise_ratio"] = mcr
+        cjd = gcmd.get_float("CURVE_JUNCTION_DEVIATION", None)
+        if cjd is not None:
+            inline_overrides["curve_junction_deviation"] = cjd
+        car = gcmd.get_float("CURVE_ACCEL_RATIO", None)
+        if car is not None:
+            inline_overrides["curve_accel_ratio"] = car
 
         self._apply_feature(canonical, inline_overrides or None)
 
@@ -901,6 +1082,12 @@ class FeatureAccel:
             ),
             "effective_minimum_cruise_ratio": (
                 eff.minimum_cruise_ratio if eff is not None else 0.0
+            ),
+            "effective_curve_junction_deviation": (
+                eff.curve_junction_deviation if eff is not None else None
+            ),
+            "effective_curve_accel_ratio": (
+                eff.curve_accel_ratio if eff is not None else None
             ),
             "active_shaper_type_x": (
                 sx.shaper_type if sx is not None else None

@@ -69,6 +69,10 @@ These can be specified in the config but should not need to be changed from the 
   _Default Value: 2.0 (mm)_  
   This value clamps how much the extruder is allowed to go backwards in a single period during MPC FFF calculations. This lets the filament power go negative and add a small amount of energy to the system.  
 
+- `filament_lookahead_time:`
+  _Default Value: 0.0 (sec), range 0.0 to 1.0_
+  Additional time lead (on top of the thermistor sample period `dt`) used to look ahead in the step queue for MPC filament-flow feedforward, clamped automatically to the currently generated step horizon (`motion_queuing.last_step_gen_time`). Matching `filament_lookahead_time + dt` to the heater-to-meltzone transport lag (typically `0.2` to `0.5` s on high-flow hotends) pre-boosts heater power ahead of high-flow infill bursts and pre-cuts power before stops to reduce both temperature droop and overshoot. May also be adjusted at runtime via `MPC_SET HEATER=<name> FILAMENT_LOOKAHEAD_TIME=<sec>`.
+
 - `target_reach_time:`  
   _Default Value: 2.0 (sec)_  
  

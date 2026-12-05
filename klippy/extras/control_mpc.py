@@ -63,6 +63,12 @@ class ControlMPC:
         self.const_filament_heat_capacity = gcmd.get_float(
             "FILAMENT_HEAT_CAPACITY", self.const_filament_heat_capacity
         )
+        self.const_filament_lookahead_time = gcmd.get_float(
+            "FILAMENT_LOOKAHEAD_TIME",
+            self.const_filament_lookahead_time,
+            minval=0.0,
+            maxval=1.0,
+        )
 
         self.const_block_heat_capacity = gcmd.get_float(
             "BLOCK_HEAT_CAPACITY", self.const_block_heat_capacity
@@ -131,6 +137,9 @@ class ControlMPC:
             "filament_heat_capacity"
         ]
         self.const_maximum_retract = self.profile["maximum_retract"]
+        self.const_filament_lookahead_time = float(
+            self.profile.get("filament_lookahead_time", 0.0)
+        )
         self.filament_temp_src = self.profile["filament_temp_src"]
         self._update_filament_const()
         self.ambient_sensor = self.profile["ambient_temp_sensor"]
@@ -193,8 +202,25 @@ class ControlMPC:
                     pos_moved = max(-self.const_maximum_retract, pos - pos_prev)
                     extrude_speed_prev = pos_moved / dt
 
-                    pos_next = extruder.find_past_position(read_time + dt)
-                    pos_move = max(-self.const_maximum_retract, pos_next - pos)
+                    lead = self.const_filament_lookahead_time
+                    if lead > 0.0:
+                        mq = self.printer.lookup_object("motion_queuing", None)
+                        step_gen_t = getattr(mq, "last_step_gen_time", 0.0)
+                        if step_gen_t > read_time + dt:
+                            lead = min(lead, step_gen_t - read_time - dt)
+                        elif step_gen_t > 0.0:
+                            lead = 0.0
+                    pos_lead_start = (
+                        extruder.find_past_position(read_time + lead)
+                        if lead > 0.0
+                        else pos
+                    )
+                    pos_next = extruder.find_past_position(
+                        read_time + lead + dt
+                    )
+                    pos_move = max(
+                        -self.const_maximum_retract, pos_next - pos_lead_start
+                    )
                     extrude_speed_next = pos_move / dt
 
         # Modulate ambient transfer coefficient with fan speed

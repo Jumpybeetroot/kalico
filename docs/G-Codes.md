@@ -573,6 +573,11 @@ needs more flow than the print. Otherwise it goes back to the
 diameter (4 * DIAMETER^2) if that option isn't set. Changed settings are
 not retained on Kalico reset.
 
+#### SET_EXTRUDER_FLOW_LIMIT
+`SET_EXTRUDER_FLOW_LIMIT [EXTRUDER=<config_name>] [MAX_FLOW=<mm3/s>]`:
+Set or report the maximum volumetric extrusion flow limit (`max_extrude_flow`,
+in `mm^3/s`, `0` disables) of the specified or active extruder.
+
 ### [mixing_extruder]
 
 The following commands are available when a
@@ -1177,10 +1182,15 @@ been enabled (also see the
 [SHAPER_FREQ_Y=<shaper_freq_y>] [DAMPING_RATIO_X=<damping_ratio_x>]
 [DAMPING_RATIO_Y=<damping_ratio_y>] [SHAPER_TYPE=<shaper>]
 [SHAPER_TYPE_X=<shaper_type_x>] [SHAPER_TYPE_Y=<shaper_type_y>]
-[SMOOTHER_WINDOW_X=<window>] [SMOOTHER_WINDOW_Y=<window>]`:
+[SMOOTHER_WINDOW_X=<window>] [SMOOTHER_WINDOW_Y=<window>]
+[BLEND_TIME=<seconds>]`:
 Modify input shaper parameters. `SMOOTHER_WINDOW_X/Y` set the smoothing
 window of the `smooth_flatness` smoother in belt periods (0.30 to 1.50,
-default 0.70); other shapers ignore it. Note that SHAPER_TYPE parameter resets
+default 0.70); other shapers ignore it. When `BLEND_TIME` is positive (up to
+`0.250` s) and the updated shaper fits within the active/reserved scan window
+without extruder input shaping, Kalico schedules a zero-stop $C^2$ quintic
+crossfade via lookahead callback instead of flushing motion. Note that
+SHAPER_TYPE parameter resets
 input shaper for both X and Y axes even if different shaper types have
 been configured in [input_shaper] section. SHAPER_TYPE cannot be used
 together with either of SHAPER_TYPE_X and SHAPER_TYPE_Y parameters.
@@ -2145,6 +2155,8 @@ The toolhead module is automatically loaded.
 #### SET_VELOCITY_LIMIT
 `SET_VELOCITY_LIMIT [VELOCITY=<value>] [ACCEL=<value>]
 [MINIMUM_CRUISE_RATIO=<value>] [SQUARE_CORNER_VELOCITY=<value>]
+[CURVE_JUNCTION_DEVIATION=<value>] [CURVE_ACCEL_RATIO=<value>]
+[CURVE_MAX_ANGLE=<value>]
 [X_VELOCITY=<value>] [X_ACCEL=<value>] [Y_VELOCITY=<value>] [Y_ACCEL=<value>]
 [Z_VELOCITY=<value>] [Z_ACCEL=<value>]`: This
 command can alter the velocity limits that were specified in the
@@ -2163,7 +2175,9 @@ description of each parameter.
 #### ⚠️ SET_KINEMATICS_LIMIT
 
 `SET_KINEMATICS_LIMIT [<X,Y,Z>_ACCEL=<value>] [<X,Y,Z>_VELOCITY=<value>]
-[SCALE=<0:1>]`: change the per-axis limits.
+[SCALE=<0:1>] [ENVELOPE=<diamond|box>] [MOTOR_X_ACCEL=<value>]
+[MOTOR_Y_ACCEL=<value>] [MOTOR_VELOCITY=<value>] [PRESERVE_XY_SCV=<0:1>]`:
+change the per-axis limits.
 
 This command is only available when `kinematics` is set to either
 [`limited_cartesian`](./Config_Reference.md#cartesian-kinematics-with-limits-for-x-and-y-axes)

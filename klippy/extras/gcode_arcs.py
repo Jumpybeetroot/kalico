@@ -28,6 +28,12 @@ class ArcSupport:
     def __init__(self, config):
         self.printer = config.get_printer()
         self.mm_per_arc_segment = config.getfloat("resolution", 1.0, above=0.0)
+        self.arc_tolerance = config.getfloat(
+            "arc_tolerance", 0.0, minval=0.0
+        )
+        self.min_segment_length = config.getfloat(
+            "min_segment_length", 0.1, above=0.0
+        )
 
         self.gcode_move = self.printer.load_object(config, "gcode_move")
         self.gcode = self.printer.lookup_object("gcode")
@@ -157,7 +163,18 @@ class ArcSupport:
             mm_of_travel = math.hypot(flat_mm, linear_travel)
         else:
             mm_of_travel = math.fabs(flat_mm)
-        segments = max(1.0, math.floor(mm_of_travel / self.mm_per_arc_segment))
+        if self.arc_tolerance > 0.0 and radius > self.arc_tolerance:
+            tol = self.arc_tolerance
+            chord_len = 2.0 * math.sqrt(2.0 * radius * tol - tol * tol)
+            eff_seg = max(
+                self.min_segment_length,
+                min(self.mm_per_arc_segment, chord_len),
+            )
+            segments = max(1.0, math.ceil(mm_of_travel / eff_seg))
+        else:
+            segments = max(
+                1.0, math.floor(mm_of_travel / self.mm_per_arc_segment)
+            )
 
         # Generate coordinates
         theta_per_segment = angular_travel / segments
