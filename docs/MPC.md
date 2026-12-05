@@ -71,7 +71,7 @@ These can be specified in the config but should not need to be changed from the 
 
 - `filament_lookahead_time:`
   _Default Value: 0.0 (sec), range 0.0 to 1.0_
-  Additional time lead (on top of the thermistor sample period `dt`) used to look ahead in the step queue for MPC filament-flow feedforward, clamped automatically to the currently generated step horizon (`motion_queuing.last_step_gen_time`). Matching `filament_lookahead_time + dt` to the heater-to-meltzone transport lag (typically `0.2` to `0.5` s on high-flow hotends) pre-boosts heater power ahead of high-flow infill bursts and pre-cuts power before stops to reduce both temperature droop and overshoot. May also be adjusted at runtime via `MPC_SET HEATER=<name> FILAMENT_LOOKAHEAD_TIME=<sec>`.
+  Additional time lead (on top of the thermistor sample period `dt`) used to look ahead in the step queue for MPC filament-flow feedforward, clamped automatically to the currently generated step horizon (`motion_queuing.last_step_gen_time`). When non-zero, MPC's internal thermal observer also models the corresponding first-order heater-to-block power lag so pre-applied lookahead power does not falsely inflate `state_block_temp` or corrupt ambient estimation before heat reaches the meltzone. Matching `filament_lookahead_time + dt` to the heater-to-meltzone transport lag (typically `0.2` to `0.4` s on high-flow hotends) pre-boosts heater power ahead of high-flow infill bursts and pre-cuts power before stops to reduce both temperature droop and overshoot. May also be adjusted at runtime via `MPC_SET HEATER=<name> FILAMENT_LOOKAHEAD_TIME=<sec>`.
 
 - `target_reach_time:`  
   _Default Value: 2.0 (sec)_  

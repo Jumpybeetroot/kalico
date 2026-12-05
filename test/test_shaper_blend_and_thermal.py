@@ -47,6 +47,7 @@ int input_shaper_set_stretch_map(struct stepper_kinematics *sk, int nx, int ny,
                                  double gain_x[], double gain_y[]);
 void input_shaper_set_min_scan_window(struct stepper_kinematics *sk,
                                       double min_pre, double min_post);
+int input_shaper_schedule_slots_free(struct stepper_kinematics *sk, char axis);
 int input_shaper_schedule_shaper_params(struct stepper_kinematics *sk,
                                         char axis, double print_time,
                                         double blend_time,
@@ -572,6 +573,49 @@ def test_mpc_flow_lookahead_reduces_thermal_droop_in_closed_loop():
     assert over_la < over_0           # AND lower post-stop overshoot!
 
 
+def test_mpc_flow_lookahead_first_order_lagged_observer_no_fight():
+    """On a 1st-order lagged hotend (tau=0.35s), lag-aware observer prevents fighting pre-heat."""
+    def profile_e(t):
+        if t <= 1.0:
+            return 0.0
+        if t <= 3.2:
+            return 27.0 * (t - 1.0)  # ~65 mm^3/s burst
+        return 27.0 * 2.2
+
+    def sim_first_order(lookahead):
+        mpc, h = _make_mpc(lookahead_time=lookahead, e_fn=profile_e, step_gen_time=10.0)
+        mpc.last_temp_time = 0.0
+        t_block = 220.0
+        t_sens = 220.0
+        p_eff = 23.4
+        dt = 0.1
+        substeps = 10
+        dt_sub = dt / substeps
+        alpha = 1.0 - math.exp(-dt_sub / 0.35)
+        max_droop = 0.0
+        max_over = 0.0
+        for step in range(1, 55):
+            t = step * dt
+            mpc.temperature_update(t, t_sens, 220.0)
+            p_cmd = h.pwms[-1][1] * 120.0
+            v_e = (profile_e(t + dt) - profile_e(t)) / dt
+            for _ in range(substeps):
+                p_eff += (p_cmd - p_eff) * alpha
+                q_amb = (t_block - 25.0) * 0.12
+                q_fil = (t_block - 25.0) * v_e * mpc.const_filament_cross_section_heat_capacity
+                t_block += (p_eff - q_amb - q_fil) * dt_sub / 18.0
+                t_sens += (t_block - t_sens) * 0.18 * dt_sub
+            if t >= 0.5:
+                max_droop = max(max_droop, 220.0 - t_block)
+                max_over = max(max_over, t_block - 220.0)
+        return max_droop, max_over
+
+    droop_0, over_0 = sim_first_order(0.0)
+    droop_la, over_la = sim_first_order(0.25)
+    assert droop_la < 0.50 * droop_0  # >50% droop reduction with lag-aware observer!
+    assert over_la < over_0           # lower post-stop overshoot too
+
+
 # ---------------------------------------------------------------------------
 # 4. PrinterExtruder Arachne corner speed & volumetric-flow limit tests
 # ---------------------------------------------------------------------------
@@ -644,3 +688,174 @@ def test_extruder_max_extrude_flow_caps_speed_only():
     m_thin = _make_move([0, 0, 0, 0.0], [20, 0, 0, 20.0 * e_thin], 300.0)
     ext.check_move(m_thin, 3)
     assert math.sqrt(m_thin.max_cruise_v2) == pytest.approx(300.0, rel=1e-6)
+
+    # Tiny high-ratio prime move (axis_r > max_extrude_ratio, but axis_d <= nozzle_diameter * max_extrude_ratio)
+    # MUST still obey max_extrude_flow!
+    m_prime = _make_move([0, 0, 0, 0.0], [0.02, 0, 0, 0.08], 500.0)
+    ext.check_move(m_prime, 3)
+    v_prime = math.sqrt(m_prime.max_cruise_v2)
+    flow_prime = v_prime * m_prime.axes_r[3] * ext.filament_area
+    assert flow_prime <= 35.0 + 1e-6
+
+
+def test_c_slots_free_and_single_axis_no_redundant_blend(chelper_lib, monkeypatch):
+    """Verify input_shaper_schedule_slots_free + InputShaper skips unchanged axes & flushes on map gain change."""
+    # 1. Verify C input_shaper_schedule_slots_free tracks capacity & pruning
+    lib = chelper_lib
+    lib.input_shaper_schedule_slots_free.argtypes = [ctypes.c_void_p, ctypes.c_char]
+    lib.input_shaper_schedule_slots_free.restype = ctypes.c_int
+    sk_orig = lib.cartesian_stepper_alloc(b"x")
+    sk_c = lib.input_shaper_alloc()
+    assert lib.input_shaper_set_sk(sk_c, sk_orig) == 0
+    lib.input_shaper_set_min_scan_window(sk_c, 0.025, 0.025)
+    assert lib.input_shaper_schedule_slots_free(sk_c, b"x") == 31
+    assert lib.input_shaper_schedule_slots_free(sk_c, b"y") == 32  # inactive axis
+    c_sm, t_sm = shaper_defs.get_mzv_smoother(120.0, 0.1, normalize_coeffs=False)
+    arr_sm = (ctypes.c_double * len(c_sm))(*c_sm)
+    assert lib.input_shaper_schedule_smoother_params(sk_c, b"x", 1.0, 0.02, len(c_sm), arr_sm, t_sm) == 0
+    assert lib.input_shaper_schedule_slots_free(sk_c, b"x") == 30
+    lib.harness_set_last_flush_time(sk_c, 2.0)
+    assert lib.input_shaper_schedule_slots_free(sk_c, b"x") == 31  # pruned cleanly!
+    # 2. Confirm single-axis change in InputShaper schedules ONLY the changed axis, and
+    # changing stretch_map gains falls back to flush instead of mutating shared gains mid-lookahead.
+    ish = object.__new__(input_shaper.InputShaper)
+    ish.extruders = []
+    ish.stretch_map_enabled = True
+    ish.min_pre_active = 0.02
+    ish.min_post_active = 0.02
+    ish._active_pre_active = 0.02
+    ish._active_post_active = 0.02
+    ish._last_axis_snaps = {}
+    ish._active_stretch_map_payload = None
+    ish._pending_blend_callbacks = {"x": 0, "y": 0}
+
+    sk_x = object()
+    ish.input_shaper_stepper_kinematics = [sk_x]
+    ish.orig_stepper_kinematics = []
+
+    class FakeStepper:
+        def get_trapq(self):
+            return object()
+
+        def get_stepper_kinematics(self):
+            return sk_x
+
+    class FakeKin:
+        def get_steppers(self):
+            return [FakeStepper()]
+
+    flushes = []
+    callbacks = []
+
+    class FakeTH:
+        def get_kinematics(self):
+            return FakeKin()
+
+        def flush_step_generation(self):
+            flushes.append(True)
+            for cb in list(callbacks):
+                cb(1.0)
+            callbacks.clear()
+
+        def register_lookahead_callback(self, cb):
+            callbacks.append(cb)
+
+    class FakeBeltMap:
+        def get_points(self):
+            return [0.0, 300.0], [0.0, 300.0]
+
+        def stretch_gains(self, axis, ref_freq):
+            return [ref_freq / 100.0 - 1.0] * 4
+
+    class FakePrinter:
+        def lookup_object(self, name, default=None):
+            if name == "belt_frequency_map":
+                return FakeBeltMap()
+            if name == "motion_queuing":
+                return type("_MQ", (), {"check_step_generation_scan_windows": lambda self: None})()
+            return default
+
+    scheduled_axes = []
+    slots_remaining = {"x": 31, "y": 31}
+
+    class FakeFFILib:
+        def input_shaper_set_min_scan_window(self, sk, pre, post):
+            pass
+
+        def input_shaper_schedule_slots_free(self, sk, axis_b):
+            return slots_remaining[axis_b.decode()]
+
+        def input_shaper_schedule_shaper_params(self, sk, axis_b, pt, bt, n, a, t):
+            scheduled_axes.append(axis_b.decode())
+            slots_remaining[axis_b.decode()] -= 1
+            return 0
+
+        def input_shaper_schedule_smoother_params(self, sk, axis_b, pt, bt, n, c, tsm):
+            scheduled_axes.append(axis_b.decode())
+            slots_remaining[axis_b.decode()] -= 1
+            return 0
+
+        def input_shaper_schedule_stretch_params(self, sk, axis_b, n, c, tsm):
+            return 0
+
+        def input_shaper_set_stretch_params(self, sk, axis_b, n, c, tsm):
+            return 0
+
+        def input_shaper_set_stretch_map(self, sk, nx, ny, xs, ys, gx, gy):
+            pass
+
+    monkeypatch.setattr(input_shaper.chelper, "get_ffi", lambda: (None, FakeFFILib()))
+    ish.toolhead = FakeTH()
+    ish.printer = FakePrinter()
+
+    class FakeShaper:
+        def __init__(self, axis, freq, stretch=False):
+            self._axis = axis
+            self._freq = freq
+            self._stretch = stretch
+
+        def get_axis(self):
+            return self._axis
+
+        def get_scan_window(self):
+            return (0.01, 0.01)
+
+        def snapshot(self):
+            return ("smoother", self._axis, 3, [1.0, 0.0, -1.0], 1.0 / self._freq)
+
+        def get_stretch_kernel(self):
+            if not self._stretch:
+                return None
+            return (3, [0.1, 0.0, -0.1], 1.0 / self._freq, self._freq)
+
+        def update_stepper_kinematics(self, is_sk):
+            return True
+
+    # Initial flush establishes baseline snaps & stretch_map (ref_freq=100)
+    ish.shapers = [FakeShaper("x", 100.0, stretch=True), FakeShaper("y", 100.0, stretch=False)]
+    ish._update_input_shaping(blend_time=0.0)
+    assert len(flushes) == 1
+
+    # Change ONLY X (switching stretch off -> no map mutation): Y MUST NOT be scheduled!
+    ish.shapers = [FakeShaper("x", 110.0, stretch=False), FakeShaper("y", 100.0, stretch=False)]
+    ish._update_input_shaping(blend_time=0.04)
+    assert len(flushes) == 1  # zero-stop!
+    assert len(callbacks) == 1
+    callbacks.pop(0)(2.0)
+    assert scheduled_axes == ["x"]  # Y was NOT redundantly scheduled!
+
+    # Identical repeat call -> complete no-op (no flush, no callback!)
+    ish._update_input_shaping(blend_time=0.04)
+    assert len(flushes) == 1
+    assert len(callbacks) == 0
+
+    # Changing smooth_flatness ref_freq (100 -> 125 Hz) changes stretch_map gains -> MUST flush!
+    ish.shapers = [FakeShaper("x", 125.0, stretch=True), FakeShaper("y", 100.0, stretch=False)]
+    ish._update_input_shaping(blend_time=0.04)
+    assert len(flushes) == 2
+
+    # When schedule slots run out (slots_remaining == 0), MUST auto-flush instead of dropping!
+    slots_remaining["x"] = 0
+    ish.shapers = [FakeShaper("x", 130.0, stretch=False), FakeShaper("y", 100.0, stretch=False)]
+    ish._update_input_shaping(blend_time=0.04)
+    assert len(flushes) == 3

@@ -607,22 +607,20 @@ class PrinterExtruder:
                 self.max_e_accel * inv_extrude_r,
             )
         elif axis_r > self.max_extrude_ratio:
-            if axis_d <= self.nozzle_diameter * self.max_extrude_ratio:
-                # Permit extrusion if amount extruded is tiny
-                return
-            area = axis_r * self.filament_area
-            logging.debug(
-                "Overextrude: %s vs %s (area=%.3f dist=%.3f)",
-                axis_r,
-                self.max_extrude_ratio,
-                area,
-                move.move_d,
-            )
-            raise self.printer.command_error(
-                "Move exceeds maximum extrusion (%.3fmm^2 vs %.3fmm^2)\n"
-                "See the 'max_extrude_cross_section' config option for details"
-                % (area, self.max_extrude_ratio * self.filament_area)
-            )
+            if axis_d > self.nozzle_diameter * self.max_extrude_ratio:
+                area = axis_r * self.filament_area
+                logging.debug(
+                    "Overextrude: %s vs %s (area=%.3f dist=%.3f)",
+                    axis_r,
+                    self.max_extrude_ratio,
+                    area,
+                    move.move_d,
+                )
+                raise self.printer.command_error(
+                    "Move exceeds maximum extrusion (%.3fmm^2 vs %.3fmm^2)\n"
+                    "See the 'max_extrude_cross_section' config option for details"
+                    % (area, self.max_extrude_ratio * self.filament_area)
+                )
         if (
             self.max_extrude_flow > 0.0
             and axis_r > 0.0

@@ -1018,6 +1018,16 @@ class ToolHeadCommandHelper:
                 "square_corner_velocity: %.6f" % scv,
             )
         )
+        if self.toolhead.curve_junction_deviation > 0.0:
+            msg.extend(
+                (
+                    "curve_junction_deviation: %.6f"
+                    % self.toolhead.curve_junction_deviation,
+                    "curve_accel_ratio: %.6f"
+                    % self.toolhead.curve_accel_ratio,
+                    "curve_max_angle: %.3f" % self.toolhead.curve_max_angle,
+                )
+            )
         if get_danger_options().log_velocity_limit_changes:
             gcmd.respond_info("\n".join(msg), log=False)
 

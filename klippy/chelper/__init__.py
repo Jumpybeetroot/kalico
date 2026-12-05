@@ -215,6 +215,8 @@ defs_kin_shaper = """
         , double gain_x[], double gain_y[]);
     void input_shaper_set_min_scan_window(struct stepper_kinematics *sk
         , double min_pre, double min_post);
+    int input_shaper_schedule_slots_free(struct stepper_kinematics *sk
+        , char axis);
     int input_shaper_schedule_shaper_params(struct stepper_kinematics *sk
         , char axis, double print_time, double blend_time
         , int n, double a[], double t[]);

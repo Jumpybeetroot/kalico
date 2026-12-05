@@ -186,6 +186,8 @@ class LimitedCoreXYKinematics(corexy.CoreXYKinematics):
                         if self.max_motor_y_accel is not None
                         else self.max_motor_x_accel
                     )
+                    # CoreXY motor torque diamond: F_{A,B} = 0.5*(m_x*a_x +/- m_y*a_y)
+                    # <= F_max  <=>  |rx / A_mot_x +/- ry / A_mot_y| * a <= 1
                     mx_o = rx / mx_lim
                     my_o = ry / my_lim
                     motor_a = 1.0 / max(abs(mx_o + my_o), abs(mx_o - my_o))

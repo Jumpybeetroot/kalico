@@ -842,3 +842,29 @@ def test_toolhead_command_helper_curve_set_and_reset():
     assert th.curve_accel_ratio == pytest.approx(0.75)
     assert th.curve_max_angle == pytest.approx(35.0)
     assert th.curve_max_angle_rad == pytest.approx(math.radians(35.0))
+
+
+def test_limited_corexy_box_asymmetric_motor_torque_diamond_bounds():
+    """Asymmetric max_motor_x_accel (2F/m_x) vs max_motor_y_accel (2F/m_y) obeys CoreXY force diamond."""
+    th = HarnessToolHead(
+        max_velocity=700.0,
+        max_accel=100000.0,
+        kin_cfg={
+            "max_x_accel": 90000.0,
+            "max_y_accel": 90000.0,
+            "accel_envelope": "box",
+            "scale_xy_accel": False,
+            "max_motor_x_accel": 80000.0,  # Pure-X motor torque limit (2*F_max/m_x)
+            "max_motor_y_accel": 50000.0,  # Pure-Y motor torque limit (2*F_max/m_y)
+        },
+    )
+    kin = th.kin
+    # Pure X: F_A = F_B = 0.5*m_x*a <= F_max => 80k
+    assert kin.calc_directional_accel(1.0, 0.0) == pytest.approx(80000.0, rel=1e-6)
+    # Pure Y: F_A = -F_B = 0.5*m_y*a <= F_max => 50k
+    assert kin.calc_directional_accel(0.0, 1.0) == pytest.approx(50000.0, rel=1e-6)
+    # +/-45 deg diagonals: |rx/80k +/- ry/50k| * a <= 1 => sqrt(2)/(1/80k + 1/50k)
+    inv_s2 = 1.0 / math.sqrt(2.0)
+    expected_diag = math.sqrt(2.0) / (1.0 / 80000.0 + 1.0 / 50000.0)
+    assert kin.calc_directional_accel(inv_s2, inv_s2) == pytest.approx(expected_diag, rel=1e-6)
+    assert kin.calc_directional_accel(inv_s2, -inv_s2) == pytest.approx(expected_diag, rel=1e-6)

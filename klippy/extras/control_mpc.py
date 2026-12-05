@@ -24,6 +24,7 @@ class ControlMPC:
         self.state_ambient_temp = AMBIENT_TEMP
 
         self.last_power = 0.0
+        self.state_heater_power = None
         self.last_loss_ambient = 0.0
         self.last_loss_filament = 0.0
         self.last_time = 0.0
@@ -240,8 +241,26 @@ class ControlMPC:
 
         # Simulate
 
-        # Expected power by heating at last power setting
-        expected_heating = self.last_power
+        # Expected power delivered to block over the past interval.
+        # When filament_lookahead_time > 0, model the corresponding first-order
+        # heater-to-block transport lag in the observer so pre-applied lookahead
+        # power does not falsely inflate state_block_temp or corrupt ambient
+        # estimation before the heat physically reaches the block.
+        tau_h = self.const_filament_lookahead_time
+        if tau_h > 0.0 and dt > 0.0:
+            if self.state_heater_power is None:
+                self.state_heater_power = self.last_power
+            decay = math.exp(-dt / tau_h)
+            p_prev = self.state_heater_power
+            expected_heating = self.last_power + (
+                p_prev - self.last_power
+            ) * ((tau_h / dt) * (1.0 - decay))
+            self.state_heater_power = (
+                self.last_power + (p_prev - self.last_power) * decay
+            )
+        else:
+            self.state_heater_power = self.last_power
+            expected_heating = self.last_power
         # Expected power from block to ambient
         block_ambient_delta = self.state_block_temp - self.state_ambient_temp
         expected_ambient_transfer = block_ambient_delta * ambient_transfer

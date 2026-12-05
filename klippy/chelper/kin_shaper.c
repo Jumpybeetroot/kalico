@@ -173,7 +173,7 @@ smoother_calc_position(const struct move *m, int axis, double move_time
 
 #define DUMMY_T 500.0
 #define STRETCH_MAP_MAX 8
-#define SHAPER_SCHED_MAX 16
+#define SHAPER_SCHED_MAX 32
 
 // Belt-stretch term that follows a belt-frequency map. A smoother that puts
 // the belt stretch back (smooth_flatness) holds the term "acceleration /
@@ -308,6 +308,8 @@ eval_axis_scheduled(const struct input_shaper *is
     if (i == 0 || !tr->inv_blend || t >= tr->end_time)
         return eval_axis_cfg(is, &tr->cfg, m, axis, move_time, other_coord);
     double u = (t - tr->start_time) * tr->inv_blend;
+    if (u < 0.) u = 0.;
+    else if (u > 1.) u = 1.;
     double u3 = u * u * u;
     double lam = u3 * (10.0 + u * (-15.0 + 6.0 * u));
     double p0 = eval_axis_cfg(is, &sched->entries[i - 1].cfg, m, axis
@@ -605,6 +607,23 @@ shaper_schedule_prune(struct input_shaper *is, struct shaper_schedule *sched)
                 , remain * sizeof(sched->entries[0]));
         sched->count = remain;
     }
+}
+
+// Return how many schedule transition slots remain free on an axis after
+// pruning completed entries older than last_flush_time - post_active.
+int __visible
+input_shaper_schedule_slots_free(struct stepper_kinematics *sk, char axis)
+{
+    if (axis != 'x' && axis != 'y')
+        return -1;
+    struct input_shaper *is = container_of(sk, struct input_shaper, sk);
+    if (!(is->orig_sk->active_flags & (axis == 'x' ? AF_X : AF_Y)))
+        return SHAPER_SCHED_MAX;
+    struct shaper_schedule *sched = axis == 'x' ? &is->sched_x : &is->sched_y;
+    shaper_schedule_prune(is, sched);
+    // Reserve 1 slot for the implicit base entry when sched->count == 0
+    int used = sched->count ? sched->count : 1;
+    return SHAPER_SCHED_MAX - used;
 }
 
 // Append a validated axis config to the time-scheduled crossfade ring.

@@ -90,16 +90,24 @@ For detailed simulator studies, trade-off tables, and multi-mode smoother analys
 ## 4. Verification, PrintDB & Commits
 
 ```bash
-# 1. Host Python + C-compiled ISR & chelper tests (.venv has PrintDB installed)
-.venv/bin/pytest --noconftest test/test_tmc4671_*.py test/test_smooth_flatness.py \
-    test/test_awd_host_boot.py test/test_belt_*.py test/test_usable_accel.py \
-    test/test_ring_analysis.py test/test_sim_*.py -v
+# 1. Host Python + C-compiled ISR, chelper & randomized planner fuzz tests (.venv has PrintDB installed)
+.venv/bin/pytest --noconftest test/test_curve_planner.py test/test_shaper_blend_and_thermal.py \
+    test/test_planner_invariants_fuzz.py test/test_feature_accel.py test/test_tmc4671_*.py \
+    test/test_smooth_flatness.py test/test_awd_host_boot.py test/test_belt_*.py \
+    test/test_usable_accel.py test/test_ring_analysis.py test/test_sim_*.py \
+    test/test_convex_smoother.py test/test_cpap_lookahead.py -v
 
-# 2. Syntax & whitespace check on touched Python files
-.venv/bin/python -m py_compile klippy/extras/tmc4671*.py klippy/extras/shaper_*.py \
+# 2. Pre-hardware PrintSim SIL/FIL + real-klippy Motion-Planner A/B Pareto Gate (requires ../printsim)
+python3 scripts/run_printsim_sil_gate.py --fleet --html /tmp/kalico_planner_ab.html
+
+# 3. Syntax & whitespace check on touched Python files
+.venv/bin/python -m py_compile klippy/toolhead.py klippy/kinematics/limited_corexy.py \
+    klippy/kinematics/extruder.py klippy/extras/tmc4671*.py klippy/extras/shaper_*.py \
     klippy/extras/extruder_smoother.py klippy/extras/usable_accel.py \
     klippy/extras/belt_*.py klippy/extras/ring_analysis.py klippy/extras/input_shaper.py \
-    scripts/sim_awd_corexy.py scripts/analyze_*.py
+    klippy/extras/feature_accel.py klippy/extras/gcode_arcs.py klippy/extras/control_mpc.py \
+    klippy/extras/heaters.py scripts/sim_awd_corexy.py scripts/analyze_*.py \
+    scripts/run_printsim_sil_gate.py
 git diff --check
 ```
 
