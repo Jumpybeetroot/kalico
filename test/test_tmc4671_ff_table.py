@@ -42,6 +42,7 @@ static int32_t act_lag_l = 0, act_lag_f = 0;  // actual position = target - lag
 static int ff_mode_regs = 0;
 static int32_t wr_vel_l, wr_vel_f;
 static int16_t wr_trq_l, wr_trq_f;
+static int16_t wr_flux_l, wr_flux_f;
 static int ff_writes, other_writes;
 int shutdown_calls = 0;
 static uint32_t to_be(uint32_t x) {
@@ -65,7 +66,9 @@ void spidev_transfer(struct spidev_s *spi, uint8_t rx, uint8_t len, uint8_t *d) 
   } else if (d[0] == 0xE5) {
     ff_writes++;
     int16_t t = (int16_t)(v >> 16);
-    if (spi->id == 1) wr_trq_l = t; else wr_trq_f = t;
+    int16_t fl = (int16_t)(v & 0xFFFFu);
+    if (spi->id == 1) { wr_trq_l = t; wr_flux_l = fl; }
+    else { wr_trq_f = t; wr_flux_f = fl; }
   } else {
     other_writes++;
   }
@@ -89,6 +92,10 @@ static void table_pol(int enable, int max_gap, int polarity, int guard_ticks) {
 // Most scenarios fix the polarity so they test the queue alone
 static void table(int enable, int max_gap) { table_pol(enable, max_gap, 1, 8); }
 static int queued(void) { return (sync_global->ft[0].tail - sync_global->ft[0].head) & TMC_SYNC_FF_QUEUE_MASK; }
+static void config_fw(uint32_t vel_knee, uint32_t slope_q16, uint16_t max_flux) {
+  uint32_t a[4] = { 1, vel_knee, slope_q16, max_flux };
+  command_tmc4671_sync_config_fw(a);
+}
 // Fresh sync object in position_equalizer mode with the mode gate already open at clock t0
 static void setup(uint32_t t0, int32_t max_vel, uint16_t max_trq) {
   uint32_t cfg[9] = { 1, 1, 2, 10, 1, 0, 0, 500, 0 };
@@ -97,8 +104,8 @@ static void setup(uint32_t t0, int32_t max_vel, uint16_t max_trq) {
   command_tmc4671_sync_config_ff(ff);
   uint32_t st[4] = { 1, 0, REST, 0 };
   command_tmc4671_sync_start(st);
-  reg_l_mode = 3;
-  wr_vel_l = wr_vel_f = -1; wr_trq_l = wr_trq_f = -1;
+  reg_l_pos = 0; reg_f_pos = 0; reg_l_mode = 3; reg_f_mode = 3;
+  wr_vel_l = wr_vel_f = -1; wr_trq_l = wr_trq_f = -1; wr_flux_l = wr_flux_f = -1;
   tick(t0 - 2 * REST); tick(t0 - REST);  // valid_mode_ticks reaches 2
   ff_writes = 0;
 }
@@ -435,25 +442,202 @@ int test_ff_mode_per_motor_safety(void) {
   return 0;
 }
 
-// The motor argument is checked, and the table switch still applies
+// The motor argument is checked per sync_mode, and the table switch still applies
 int test_ff_mode_queue_arguments(void) {
   uint32_t t0 = 400 * REST;
-  // Pair mode: only table 0 exists
+  // Torque-mirror mode (mode 0): motor 1 and motor 2 are both rejected
+  {
+    uint32_t cfg[9] = { 1, 1, 2, 10, TMC_SYNC_MODE_TORQUE_MIRROR, 0, 0, 500, 0 };
+    command_config_tmc4671_sync(cfg);
+    uint32_t st[4] = { 1, 0, REST, 0 };
+    command_tmc4671_sync_start(st);
+    queue_m(1, t0, 300, 30);
+    queue_m(2, t0, 300, 30);
+    if (queued_m(0) != 0 || queued_m(1) != 0 || sync_global->ft[0].rejected != 2) return -1;
+  }
+  // Position-equalizer mode (mode 1): motor 0 and motor 1 accepted (dual-table AWD); motor 2 rejected
   setup(t0, 100000, 2000);
   table(1, 16);
   queue_m(1, t0, 300, 30);
   queue_m(2, t0, 300, 30);
-  if (queued_m(0) != 0 || queued_m(1) != 0 || sync_global->ft[0].rejected != 2) return -1;
-  // Feedforward mode: motor 2 does not exist
+  if (queued_m(0) != 0 || queued_m(1) != 1 || !sync_global->dual_table_seen
+      || sync_global->ft[0].rejected != 1) return -2;
+  // Feedforward mode (mode 2): motor 2 does not exist
   setup_ff(t0, 1);
   queue_m(2, t0, 300, 30);
-  if (queued_m(0) != 0 || queued_m(1) != 0 || sync_global->ft[0].rejected != 1) return -2;
+  if (queued_m(0) != 0 || queued_m(1) != 0 || sync_global->ft[0].rejected != 1) return -3;
   // Table off: queued entries are never played
   table_pol(0, 16, 1, 8);
   for (uint32_t i = 0; i < 4; i++) { queue_m(0, t0 + i * REST, 300, 30); queue_m(1, t0 + i * REST, 300, 30); }
   ff_writes = 0;
   tick(t0); tick(t0 + REST);
-  if (ff_writes != 0 || sync_global->ft[0].applied != 0 || sync_global->ft[1].applied != 0) return -3;
+  if (ff_writes != 0 || sync_global->ft[0].applied != 0 || sync_global->ft[1].applied != 0) return -4;
+  ff_mode_regs = 0;
+  return 0;
+}
+
+// Position-equalizer dual-table playback: ft[0] drives Leader and ft[1] drives
+// Follower independently (for awd_span_weighting and per-motor cogging LUTs),
+// with independent underrun ramp-down and shared mode-gate / stop safety.
+int test_eq_dual_table_independent_playback(void) {
+  uint32_t t0 = 700 * REST;
+  setup(t0, 100000, 2000);
+  table(1, 16);
+  // Queue 12 ticks for Leader (motor 0: torque=400) and 2 ticks for Follower (motor 1: torque=1100)
+  for (uint32_t i = 0; i < 12; i++)
+    queue_m(0, t0 + i * REST, 20000, 400);
+  queue_m(1, t0, 20000, 1100);
+  queue_m(1, t0 + REST, 20000, 1100);
+  if (!sync_global->dual_table_seen) return -1;
+
+  // Tick 0 and 1: Leader gets 400, Follower gets 1100 independently
+  tick(t0);
+  if (wr_vel_l != 20000 || wr_trq_l != 400) return -2;
+  if (wr_vel_f != 20000 || wr_trq_f != 1100) return -3;
+  if (sync_global->last_torque_ff != 400 || sync_global->last_vel_ff != 20000) return -4;
+  tick(t0 + REST);
+  if (wr_trq_l != 400 || wr_trq_f != 1100) return -5;
+
+  // Follower runs dry while Leader still has queued entries: Follower must ramp
+  // smoothly down to 0 over 6 ticks and STAY at 0 without being overwritten by Leader!
+  int16_t prev_f = wr_trq_f;
+  for (uint32_t k = 0; k < TMC_SYNC_FF_UNDERRUN_RAMP_TICKS; k++) {
+    tick(t0 + (2 + k) * REST);
+    if (wr_trq_l != 400 || wr_vel_l != 20000) return -6;
+    if (wr_trq_f >= prev_f) return -7;
+    prev_f = wr_trq_f;
+  }
+  if (wr_trq_f != 0 || wr_vel_f != 0) return -8;
+  if (sync_global->ft[1].underruns != 1 || sync_global->ft[0].underruns != 0) return -9;
+  // Next tick: Leader still plays 400, Follower stays cleanly at 0 (no mirror clobber!)
+  tick(t0 + (2 + TMC_SYNC_FF_UNDERRUN_RAMP_TICKS) * REST);
+  if (wr_trq_l != 400 || wr_trq_f != 0 || wr_vel_f != 0) return -10;
+
+  // Re-feed Follower, then drop mode gate: both queues flush and both zero immediately
+  uint32_t t1 = t0 + 10 * REST;
+  queue_m(1, t1, 20000, -700);
+  queue_m(1, t1 + REST, 20000, -700);
+  tick(t1);
+  if (wr_trq_l != 400 || wr_trq_f != -700) return -11;
+  reg_l_mode = 0;
+  tick(t1 + REST);
+  if (wr_vel_l != 0 || wr_vel_f != 0 || wr_trq_l != 0 || wr_trq_f != 0) return -12;
+  if (queued_m(0) != 0 || queued_m(1) != 0) return -13;
+  // Stop resets dual_table_seen
+  uint32_t stop_a[1] = { 1 };
+  command_tmc4671_sync_stop(stop_a);
+  if (sync_global->dual_table_seen != 0) return -14;
+  return 0;
+}
+
+// Zero-extra-SPI velocity-scheduled field weakening (0x65[15:0], strictly <= 0):
+// off by default, zero below knee, linear negative ramp above knee regardless of
+// spin direction, hard-clamped at TMC_SYNC_FW_MAX_FLUX_LSB, packed alongside
+// signed torque FF in both position_equalizer (single & dual table) and
+// feedforward modes, and zeroed immediately on mode-gate close and SYNC_STOP.
+int test_field_weakening_zero_spi_and_schedule(void) {
+  uint32_t t0 = 800 * REST;
+  // 1) Default OFF: fast motion costs zero 0xE5 SPI writes
+  setup(t0, 100000, 2000);
+  wr_flux_l = wr_flux_f = 0;
+  ff_writes = 0;
+  reg_l_pos += 2000; tick(t0);
+  reg_l_pos += 2000; tick(t0 + REST);
+  if (ff_writes != 0 || wr_flux_l != 0 || wr_flux_f != 0) return -1;
+
+  // 2) C hard-clamp caps excessive max_flux_lsb to TMC_SYNC_FW_MAX_FLUX_LSB (1179)
+  config_fw(500, 65536u, 5000);
+  if (sync_global->fw_max_flux_lsb != TMC_SYNC_FW_MAX_FLUX_LSB) return -2;
+
+  // Configure knee=500 cnt/tick, slope=1.0 LSB/(cnt/tick), max=900 LSB
+  config_fw(500, 65536u, 900);
+  table(1, 16);
+  // Queue knots aligned to mid-tick t_eval = tick_t + REST/2 so exact knot values play
+  int16_t trq_seq[12] = { 600, -600, 600, 600, 600, 300, 300, 300, 300, 300, 300, 300 };
+  for (uint32_t i = 0; i < 12; i++)
+    queue_m(0, t0 + (2 + i) * REST + REST / 2, 50000, trq_seq[i]);
+
+  // Below knee (+400 cnt/tick): flux stays 0 while torque plays +600
+  reg_l_pos += 400; tick(t0 + 2 * REST);
+  if (wr_trq_l != 600 || wr_trq_f != 600 || wr_flux_l != 0 || wr_flux_f != 0) return -3;
+
+  // Above knee (+900 cnt/tick -> excess 400 -> flux = -400) packed with torque = -600
+  int writes_before = ff_writes;
+  reg_l_pos += 900; tick(t0 + 3 * REST);
+  if (wr_trq_l != -600 || wr_trq_f != -600) return -4;
+  if (wr_flux_l != -400 || wr_flux_f != -400) return -5;
+  // Exact same 2 SPI writes (Leader 0xE5 + Follower 0xE5) as torque FF alone -> zero extra SPI!
+  if (ff_writes - writes_before != 2) return -6;
+
+  // Reverse direction high speed (-1800 cnt/tick -> excess 1300 -> clamped at -900, STILL NEGATIVE!)
+  reg_l_pos -= 1800; tick(t0 + 4 * REST);
+  if (wr_trq_l != 600 || wr_flux_l != -900 || wr_flux_f != -900) return -7;
+
+  // Slow down below knee (-300 cnt/tick): flux returns cleanly to 0
+  reg_l_pos -= 300; tick(t0 + 5 * REST);
+  if (wr_flux_l != 0 || wr_flux_f != 0) return -8;
+
+  // Dual-table mode 1 with FW: asymmetric torques (+600 Leader, +900 Follower) both pack -350 flux
+  queue_m(1, t0 + 6 * REST + REST / 2, 50000, 900);
+  queue_m(1, t0 + 7 * REST + REST / 2, 50000, 900);
+  reg_l_pos += 850; tick(t0 + 6 * REST);
+  if (wr_trq_l != 600 || wr_trq_f != 900) return -9;
+  if (wr_flux_l != -350 || wr_flux_f != -350) return -10;
+
+  // Regression: 1-tick SPI overrun during fast move holds clamped FW flux (no 1 ms glitch to 0),
+  // and lowering max_flux_lsb while recovering immediately clamps the held flux.
+  kalico_spi_active = 1;
+  reg_l_pos += 850; tick(t0 + 7 * REST);
+  kalico_spi_active = 0;
+  // Next tick after overrun has cur_has_vel == 0: should hold -350 (or clamp to -200 when lowered)
+  config_fw(500, 65536u, 200);
+  queue_m(0, t0 + 15 * REST + REST / 2, 50000, 0);
+  queue_m(1, t0 + 8 * REST + REST / 2, 50000, 900);
+  queue_m(1, t0 + 9 * REST + REST / 2, 50000, 900);
+  reg_l_pos += 850; tick(t0 + 8 * REST);
+  if (wr_flux_l != -200 || wr_flux_f != -200) return -15;
+
+  // Regression: disabling ff_table while FW is active after dual-table mode where
+  // Leader had torque=0 and Follower had torque=900 must zero Follower torque immediately!
+  config_fw(500, 65536u, 900);
+  // Queue a tick where Leader has torque=0 and Follower has torque=900
+  table(1, 16);
+  queue_m(0, t0 + 9 * REST + REST / 2, 50000, 0);
+  queue_m(0, t0 + 10 * REST + REST / 2, 50000, 0);
+  queue_m(1, t0 + 9 * REST + REST / 2, 50000, 900);
+  queue_m(1, t0 + 10 * REST + REST / 2, 50000, 900);
+  reg_l_pos += 900; tick(t0 + 9 * REST);
+  if (wr_trq_l != 0 || wr_trq_f != 900 || wr_flux_l != -400 || wr_flux_f != -400) return -16;
+  table(0, 16);  // disable table while still moving fast at -400 flux
+  reg_l_pos += 900; tick(t0 + 10 * REST);
+  if (wr_trq_l != 0 || wr_trq_f != 0 || wr_flux_l != -400 || wr_flux_f != -400) return -17;
+
+  // Mode-gate drop immediately zeroes BOTH torque and flux in 0xE5
+  reg_l_mode = 0;
+  tick(t0 + 11 * REST);
+  if (wr_trq_l != 0 || wr_trq_f != 0 || wr_flux_l != 0 || wr_flux_f != 0) return -11;
+
+  // 3) Feedforward mode (mode 2): per-motor independent FW (Motor 0 fast -> -500, Motor 1 slow -> 0)
+  uint32_t t1 = 900 * REST;
+  setup_ff(t1, 1);
+  config_fw(500, 65536u, 900);
+  for (uint32_t i = 0; i < 6; i++) {
+    queue_m(0, t1 + i * REST, 40000, 500);
+    queue_m(1, t1 + i * REST, 10000, -250);
+  }
+  // Prime prev_target on tick 0
+  tick(t1);
+  // Tick 1: Motor 0 moves +1000 (excess 500 -> -500 flux), Motor 1 moves +200 (below knee -> 0 flux)
+  reg_l_pos += 1000;
+  reg_f_pos += 200;
+  tick(t1 + REST);
+  if (wr_trq_l != 500 || wr_flux_l != -500) return -12;
+  if (wr_trq_f != -250 || wr_flux_f != 0) return -13;
+
+  // SYNC_STOP zeroes both motors' 0xE5 (torque and flux)
+  uint32_t stop_a[1] = { 1 };
+  command_tmc4671_sync_stop(stop_a);
+  if (wr_trq_l != 0 || wr_flux_l != 0 || wr_trq_f != 0 || wr_flux_f != 0) return -14;
   ff_mode_regs = 0;
   return 0;
 }
@@ -697,6 +881,8 @@ def lib():
     "test_mode_gate_and_stop", "test_disable_zeroes",
     "test_ff_mode_independent_tables", "test_ff_mode_per_motor_safety",
     "test_ff_mode_queue_arguments",
+    "test_eq_dual_table_independent_playback",
+    "test_field_weakening_zero_spi_and_schedule",
     "test_underrun_ramp_down_and_hold",
     "test_underrun_recovery_mid_and_post_ramp",
     "test_normal_move_completion_zero_knot",
@@ -805,3 +991,4 @@ def test_firmware_and_host_agree_on_the_table_constants():
     assert "#define TMC_SYNC_FF_MAX_GAP_TICKS %d" % tmc4671_sync.FF_TABLE_MAX_GAP_TICKS in src
     assert "max_torque = 2750;" in src and tmc4671_sync.FF_TABLE_MAX_TORQUE_LSB == 2750
     assert "max_vel = 1000000;" in src and tmc4671_sync.FF_TABLE_MAX_VEL == 1000000
+    assert "#define TMC_SYNC_FW_MAX_FLUX_LSB %d" % tmc4671_sync.FW_FLUX_HW_CEILING_LSB in src

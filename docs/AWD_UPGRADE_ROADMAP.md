@@ -72,7 +72,7 @@ Each stage lists **what the software feature does**, **what hardware capabilitie
 1. **Static, depth-limited in-loop notch filter:** Place a shallow notch (`-10` to `-12 dB`, moderate `Q ≈ 1.5–2.0`) **inside the closed velocity/torque feedback loop** centered on the dominant belt peak.
    - *Never* use an infinite-depth notch on a position-varying CoreXY belt—an infinite notch injects `-90°` phase lag immediately below the notch and can destabilize shifted bed modes.
 2. **Zero (or minimal) outer integrators:** Set position and velocity integrators (`I = 0`) on paired AWD axes so two closed-loop motors on the same belt do not wind up against each other.
-3. **Symmetric velocity & acceleration feedforward:** Inject analytical velocity and acceleration feedforward equally into all paired drives so following error collapses without needing aggressive outer integrators.
+3. **Symmetric or span-weighted velocity & acceleration feedforward + velocity-scheduled field weakening:** Inject analytical velocity and acceleration feedforward into paired drives (`0x67`/`0x65`), using dual-table (`ft[0]`/`ft[1]`) playback in `position_equalizer` mode when `awd_span_weighting` or per-motor cogging LUTs are enabled, and optionally pack negative $i_d$ field weakening into `0x65[15:0]` above high-speed knees to lift the 48 V bus ceiling under vector burst-current limits.
 
 ### Requirements to Use Stage 3
 - **Closed-loop motor drives with encoders** (FOC steppers, BLDC servos, or industrial servos) exposing an in-loop torque/velocity filter and feedforward offset inputs.
@@ -114,3 +114,29 @@ Each stage lists **what the software feature does**, **what hardware capabilitie
 - **Direct real-time torque-offset injection** at ≥1–2 kHz with hard torque-clamp ceilings.
 - **For Option 5A:** Accurately identified locked-rotor belt frequency, damping ratio, and calibrated loop phase-lead.
 - **For Option 5B:** Verified ultra-low deterministic end-to-end latency from toolhead accelerometer → motor torque (**`< 0.78 ms` total for ≥45° phase margin at 160 Hz**, which requires a **4 kHz** loop over dedicated CAN-FD 5 Mbps or RS-485 3–5 Mbps; 1 kHz is strictly unstable at 160 Hz) plus hard `±15–20%` torque clamps, 2-frame CRC watchdog decay, 15–25 Hz HPF, `±16 g` clip guard, and >200 Hz spillover auto-disarm. **Defer Option 5B unless post-Stage-4 prints still show >0.5 m/s² external disturbance ringing.**
+
+---
+
+## Deferred Backlog — Next Software & Bring-Up Workstreams
+
+Workstreams **1–3** (curvature-aware junction planning, CoreXY `accel_envelope: box`, sagitta-bounded arcs, zero-stop $C^2$ quintic input-smoother crossfading, lagged-hotend MPC filament lookahead, Arachne width-change & volumetric flow caps) and **4A** (dual-table `ft[0]`/`ft[1]` playback in `position_equalizer` + zero-extra-SPI velocity-scheduled field weakening in `0x65[15:0]` under vector burst safety) are implemented and SIL-verified. The following items are intentionally deferred for follow-up PRs:
+
+### Software Motion-Planning & Control Backlog
+1. **Workstream 4B — Blended Retract + Ramp / Spiral Z-Hop (`klippy/extras/firmware_retraction.py`):**
+   - Overlap retraction/unretraction with ramped or helical/spiral Z-lift/drop and initial travel acceleration instead of forcing a full XY stop-and-ooze pause at every seam.
+   - Gate behind opt-in config parameters (e.g., `retract_blend_dist`, `z_hop_ramp_slope`) and verify zero blob/stringing regression in PrintSim SIL.
+2. **Workstream 4C — Position-Side Kelvin–Voigt Stretch Inverse Benchmark (`klippy/chelper/kin_shaper.c`):**
+   - Benchmark a position-side Kelvin–Voigt stretch inverse against the current static 2nd-order belt-stretch pre-lead across 2D fine-detail `--paths` and dual-mode (`--second-mode`) spectra in `scripts/sim_awd_corexy.py`.
+   - Ship only if it beats the current inverse smoother cleanly on worst-case corner rounding + ringing across `±5%` frequency spread without increasing motor-side L1 accel spikes.
+3. **Workstream 4D — Velocity-Dependent & Asymmetric Accel-vs-Braking Limits (`klippy/toolhead.py`, `klippy/chelper/trapq.c`):**
+   - Exploit torque-speed asymmetry: at high speed, back-EMF opposes acceleration ($v_q = R i_q + \omega_e \psi_f$) but *assists* braking ($i_q < 0$), leaving higher braking torque headroom than acceleration torque headroom.
+   - Add opt-in velocity-tapered acceleration and separate `max_decel` / braking-boost limits so corners stay sharp at low/mid speed while high-speed moves remain cleanly inside the 48 V FOC or open-loop torque-speed envelope without stepping down global `max_accel`.
+
+### Pre-Production Hardware Bring-Up & Verification Backlog
+1. **Ouroboros STM32H723 Flash & Real-Bus Verification:**
+   - Cross-compile `klipper.bin` with `arm-none-eabi-gcc` (`CONFIG_MACH_STM32H723=y`) and confirm real `DUMP_SYNC` ISR duration (`max_isr_us`) on hardware at `1000/500 Hz` and `2000/1000 Hz` with dual-table `ff_source: host_table` + field weakening enabled.
+   - Run thermal soak and high-speed (`800–1200 mm/s`) bus-voltage / ADC-clipping bench sweeps for `ff_field_weakening_*` on 20T and 24T pulleys before making field weakening non-zero in any default profile.
+2. **Physical 3×3 Bed Resonance & Belt-Stretch Mapping:**
+   - Measure actual 3×3 locked-rotor frequency shift and `BELT_STRETCH_CALIBRATE` scaling on the physical 300×300 mm AWD frame to validate the `±5%` spread assumption and tune `[belt_frequency_map]` + `awd_span_weighting` on hardware.
+3. **Host-to-MCU PrintSim SIL Maintenance:**
+   - Keep PrintSim's `klippy_batch.py`, `stm32_build_check.py`, and `tmc_wire_replay.py` synchronized whenever new MCU commands or `struct tmc4671_sync_s` fields are added, and commit PrintSim SIL suite updates independently in the `printsim` repo once its separate `fea/` damping work is finalized.

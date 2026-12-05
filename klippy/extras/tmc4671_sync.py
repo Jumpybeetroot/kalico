@@ -18,6 +18,10 @@ TMC4671_COUNTS_PER_REV = 65536
 # Hard ceiling on |PID_TORQUE_OFFSET| also enforced in src/tmc4671_sync.c
 # (3.5 A @ 1.272 mA/LSB).
 FF_TORQUE_HW_CEILING_LSB = 2750
+# Hard ceiling on |PID_FLUX_OFFSET| (0x65[15:0]) also enforced in
+# src/tmc4671_sync.c (~1.5 A @ 1.272 mA/LSB safe hybrid-stepper FW cap).
+FW_FLUX_HW_CEILING_LSB = 1179
+FW_FLUX_MAX_MA = 1500.0
 REG_PID_TORQUE_FLUX_LIMITS = 0x5E
 # CHIPINFO_SI_TYPE reads ASCII "4671" on a responding TMC4671.
 CHIPINFO_SI_TYPE_TMC4671 = 0x34363731
@@ -315,17 +319,103 @@ def calc_feedforward_params(
     return vel_gain_q16, accel_gain_q16, accel_lpf_alpha_q16, max_vel, max_torque_lsb
 
 
-def calc_ff_torque_headroom_lsb(burst_current_ma, drivers):
+def calc_field_weakening_params(
+    sync_rate,
+    vel_knee_mm_s=0.0,
+    full_vel_mm_s=0.0,
+    max_flux_ma=0.0,
+    rotation_distance=40.0,
+    current_scale_ma_lsb=1.272,
+):
+    """Compute MCU integer params ``(vel_knee_counts, slope_q16, max_flux_lsb)``
+    for zero-extra-SPI velocity-scheduled field weakening into 0x65[15:0].
+
+    Setting ``max_flux_ma=0.0`` disables field weakening cleanly (returns
+    ``(0, 0, 0)``, zero extra SPI).
+    """
+    if sync_rate < 100:
+        raise ValueError("sync_rate must be at least 100 Hz")
+    if rotation_distance <= 0.0:
+        raise ValueError("rotation_distance must be positive")
+    if current_scale_ma_lsb <= 0.0:
+        raise ValueError("current_scale_ma_lsb must be positive")
+    if not (0.0 <= max_flux_ma <= FW_FLUX_MAX_MA):
+        raise ValueError(
+            f"ff_field_weakening_max_ma ({max_flux_ma}) must be in [0.0, {FW_FLUX_MAX_MA}]"
+        )
+    if not (0.0 <= vel_knee_mm_s <= 5000.0):
+        raise ValueError(
+            f"ff_field_weakening_vel_mm_s ({vel_knee_mm_s}) must be in [0.0, 5000.0]"
+        )
+    if not (0.0 <= full_vel_mm_s <= 10000.0):
+        raise ValueError(
+            f"ff_field_weakening_full_vel_mm_s ({full_vel_mm_s}) must be in [0.0, 10000.0]"
+        )
+    if max_flux_ma == 0.0:
+        return 0, 0, 0
+    if vel_knee_mm_s <= 0.0:
+        raise ValueError(
+            "ff_field_weakening_vel_mm_s must be positive when ff_field_weakening_max_ma > 0"
+        )
+    if full_vel_mm_s <= vel_knee_mm_s:
+        raise ValueError(
+            f"ff_field_weakening_full_vel_mm_s ({full_vel_mm_s}) must exceed "
+            f"ff_field_weakening_vel_mm_s ({vel_knee_mm_s})"
+        )
+
+    counts_per_mm = TMC4671_COUNTS_PER_REV / float(rotation_distance)
+    vel_knee_f = float(vel_knee_mm_s) * counts_per_mm / float(sync_rate)
+    full_vel_f = float(full_vel_mm_s) * counts_per_mm / float(sync_rate)
+    vel_knee_counts = max(1, int(round(vel_knee_f)))
+    if vel_knee_counts > 0xFFFFFFFF:
+        raise ValueError("computed fw_vel_knee exceeds uint32 range")
+    max_flux_lsb = min(
+        FW_FLUX_HW_CEILING_LSB,
+        max(1, int(round(float(max_flux_ma) / float(current_scale_ma_lsb)))),
+    )
+    span_counts = max(1e-6, full_vel_f - vel_knee_f)
+    slope_q16 = max(1, int(round((float(max_flux_lsb) / span_counts) * 65536.0)))
+    if slope_q16 > 0xFFFFFFFF:
+        raise ValueError("computed fw_slope_q16 exceeds uint32 range")
+    return vel_knee_counts, slope_q16, max_flux_lsb
+
+
+def calc_fw_flux_headroom_lsb(burst_current_ma, drivers):
+    """Return the largest |PID_FLUX_OFFSET| (LSB) that keeps every driver
+    at or under the motor burst rating under vector stator current
+    ``sqrt(limit_q^2 + |id|^2) <= burst``.
+    """
+    if burst_current_ma < 0.0:
+        raise ValueError("motor_burst_current_ma must be non-negative")
+    headroom = FW_FLUX_HW_CEILING_LSB
+    seen = False
+    for limit_lsb, scale_ma_lsb in drivers:
+        seen = True
+        if limit_lsb is None or scale_ma_lsb is None or scale_ma_lsb <= 0.0:
+            return 0
+        burst_lsb = int(math.floor(float(burst_current_ma) / float(scale_ma_lsb)))
+        lim = int(limit_lsb)
+        rem_sq = burst_lsb * burst_lsb - lim * lim
+        flux_room = math.isqrt(rem_sq) if rem_sq > 0 else 0
+        headroom = min(headroom, flux_room)
+    if not seen:
+        return 0
+    return max(0, headroom)
+
+
+def calc_ff_torque_headroom_lsb(burst_current_ma, drivers, flux_offset_lsb=0):
     """Return the largest |PID_TORQUE_OFFSET| (LSB) that keeps every driver
     at or under the motor burst rating.
 
     The TMC4671 adds PID_TORQUE_FLUX_OFFSET (0x65) *after* clipping the
     torque target to PID_TORQUE_FLUX_LIMITS (0x5E) (Datasheet 19-101065
     Rev 1, section 4.7.5 p. 57 and Figure 32 p. 58), so the worst-case
-    torque-current target is
-    ``limit + |offset|``. Clamping the offset to ``burst - limit`` keeps the
-    total under the burst rating whichever side of the limiter the offset
-    is applied.
+    q-axis current is ``limit + |torque_offset|`` and total stator vector
+    current is ``sqrt((limit + |torque_offset|)^2 + |flux_offset|^2)``.
+    Clamping the torque offset to ``isqrt(burst^2 - flux^2) - limit`` keeps
+    the vector total under the burst rating whichever side of the limiter
+    the offset is applied. When ``flux_offset_lsb == 0`` this reduces
+    identically to ``burst - limit``.
 
     ``drivers`` is an iterable of ``(limit_lsb, current_scale_ma_lsb)``, one
     per driver that receives the feedforward. An unknown limit (``None``),
@@ -334,15 +424,21 @@ def calc_ff_torque_headroom_lsb(burst_current_ma, drivers):
     """
     if burst_current_ma < 0.0:
         raise ValueError("motor_burst_current_ma must be non-negative")
+    flux_lsb = max(0, int(flux_offset_lsb))
     headroom = FF_TORQUE_HW_CEILING_LSB
     seen = False
     for limit_lsb, scale_ma_lsb in drivers:
         seen = True
         if limit_lsb is None or scale_ma_lsb is None or scale_ma_lsb <= 0.0:
             return 0
-        # floor() so that limit + headroom never rounds above the burst rating
+        # floor() / isqrt() so sqrt((limit + headroom)^2 + flux^2) <= burst
         burst_lsb = int(math.floor(float(burst_current_ma) / float(scale_ma_lsb)))
-        headroom = min(headroom, burst_lsb - int(limit_lsb))
+        if flux_lsb > 0:
+            rem_sq = burst_lsb * burst_lsb - flux_lsb * flux_lsb
+            q_budget_lsb = math.isqrt(rem_sq) if rem_sq > 0 else 0
+        else:
+            q_budget_lsb = burst_lsb
+        headroom = min(headroom, q_budget_lsb - int(limit_lsb))
     if not seen:
         return 0
     return max(0, headroom)
@@ -506,6 +602,19 @@ class TMC4671Sync:
             "ff_max_velocity_rpm", 200000, minval=0, maxval=1000000)
         self.ff_max_torque_ma = config.getfloat(
             "ff_max_torque_ma", 1500.0, minval=0.0, maxval=3500.0)
+        # Optional zero-extra-SPI velocity-scheduled field weakening into
+        # 0x65[15:0] (PID_FLUX_OFFSET, strictly negative). Default OFF (0 mA).
+        self.ff_field_weakening_vel_mm_s = config.getfloat(
+            "ff_field_weakening_vel_mm_s", 0.0, minval=0.0, maxval=5000.0)
+        self.ff_field_weakening_full_vel_mm_s = config.getfloat(
+            "ff_field_weakening_full_vel_mm_s", 0.0, minval=0.0, maxval=10000.0)
+        self.ff_field_weakening_max_ma = config.getfloat(
+            "ff_field_weakening_max_ma", 0.0, minval=0.0, maxval=FW_FLUX_MAX_MA)
+        if (self.ff_field_weakening_max_ma > 0.0
+                and self.sync_mode == SYNC_MODE_TORQUE_MIRROR):
+            raise config.error(
+                f"[tmc4671_sync {self.name}]: ff_field_weakening_max_ma needs "
+                f"sync_mode: position_equalizer or feedforward")
         # Motor burst current rating, the one ceiling for torque feedforward.
         # The chip adds the 0x65 offset after its torque limiter (datasheet
         # Figure 32), so the clamp is trimmed to (burst - PID_TORQUE_FLUX_LIMITS)
@@ -519,6 +628,13 @@ class TMC4671Sync:
         self._ff_max_torque_lsb_requested = 0
         self._ff_accel_gain_q16_requested = 0
         self.ff_torque_headroom_lsb = 0
+        self._fw_max_flux_lsb_requested = 0
+        self.fw_vel_knee_counts = 0
+        self.fw_slope_q16 = 0
+        self.fw_flux_headroom_lsb = 0
+        self.fw_max_flux_lsb = 0
+        self._fw_sent_nonzero = False
+        self.cmd_sync_config_fw = None
         self.ff_table_enabled = False
         # Host-computed feedforward table (off unless ff_source: host_table)
         self.ff_source = config.getchoice(
@@ -678,6 +794,9 @@ class TMC4671Sync:
             "ff_accel_lpf_hz": self.ff_accel_lpf_hz,
             "ff_max_velocity_rpm": self.ff_max_velocity_rpm,
             "ff_max_torque_ma": self.ff_max_torque_ma,
+            "ff_field_weakening_vel_mm_s": self.ff_field_weakening_vel_mm_s,
+            "ff_field_weakening_full_vel_mm_s": self.ff_field_weakening_full_vel_mm_s,
+            "ff_field_weakening_max_ma": self.ff_field_weakening_max_ma,
             "torque_divergence_ma": self.torque_divergence_ma,
             "torque_divergence_ms": self.torque_divergence_ms,
         }
@@ -767,6 +886,18 @@ class TMC4671Sync:
             vel_pole_ratio=self.ff_vel_pole_ratio,
             pos_poles=self.ff_pos_poles,
         )
+        (
+            self.fw_vel_knee_counts,
+            self.fw_slope_q16,
+            self._fw_max_flux_lsb_requested,
+        ) = calc_field_weakening_params(
+            self.sync_rate,
+            vel_knee_mm_s=self.ff_field_weakening_vel_mm_s,
+            full_vel_mm_s=self.ff_field_weakening_full_vel_mm_s,
+            max_flux_ma=self.ff_field_weakening_max_ma,
+            rotation_distance=self.equalizer_rotation_distance,
+            current_scale_ma_lsb=self.equalizer_current_scale_ma_lsb,
+        )
         self._apply_ff_torque_headroom()
         self.div_thresh_lsb, self.div_ticks = calc_divergence_guard_params(
             self.sync_rate,
@@ -779,11 +910,23 @@ class TMC4671Sync:
     # Torque feedforward headroom (review finding 13)
     # ------------------------------------------------------------------
 
-    def _ff_torque_values(self, limits):
+    def _fw_values(self, limits):
+        """Return (fw_headroom_lsb, fw_max_flux_lsb) for limits."""
+        drv_list = [limits.get(role, (None, None)) for role in ("leader", "follower")]
+        fw_headroom = calc_fw_flux_headroom_lsb(self.motor_burst_current_ma, drv_list)
+        if self.sync_mode == SYNC_MODE_TORQUE_MIRROR:
+            return fw_headroom, 0
+        fw_max_flux = min(int(self._fw_max_flux_lsb_requested), fw_headroom)
+        return fw_headroom, fw_max_flux
+
+    def _ff_torque_values(self, limits, fw_max_flux_lsb=None):
         """Return (headroom_lsb, max_torque_lsb, accel_gain_q16) for limits."""
+        if fw_max_flux_lsb is None:
+            _, fw_max_flux_lsb = self._fw_values(limits)
         headroom = calc_ff_torque_headroom_lsb(
             self.motor_burst_current_ma,
             [limits.get(role, (None, None)) for role in ("leader", "follower")],
+            flux_offset_lsb=fw_max_flux_lsb,
         )
         max_torque = min(int(self._ff_max_torque_lsb_requested), headroom)
         # No headroom -> turn the torque term off entirely (no 0xE5 writes).
@@ -793,14 +936,23 @@ class TMC4671Sync:
     def _apply_ff_torque_headroom(self, limits=None):
         if limits is not None:
             self._torque_limits = limits
+        self.fw_flux_headroom_lsb, self.fw_max_flux_lsb = self._fw_values(
+            self._torque_limits
+        )
         (
             self.ff_torque_headroom_lsb,
             self.ff_max_torque_lsb,
             self.ff_accel_gain_q16,
-        ) = self._ff_torque_values(self._torque_limits)
+        ) = self._ff_torque_values(self._torque_limits, self.fw_max_flux_lsb)
 
     def _ff_clamp_ma(self):
         return self.ff_max_torque_lsb * self.equalizer_current_scale_ma_lsb
+
+    def _fw_clamp_ma(self):
+        return self.fw_max_flux_lsb * self.equalizer_current_scale_ma_lsb
+
+    def _fw_requested(self):
+        return self._fw_max_flux_lsb_requested > 0
 
     def _lookup_optional(self, name):
         """lookup_object() that returns None for a missing object."""
@@ -909,12 +1061,15 @@ class TMC4671Sync:
                 and self._ff_max_torque_lsb_requested > 0)
 
     def _ff_torque_blocked_reason(self):
-        """Why the requested torque feedforward was trimmed to 0, or None.
+        """Why the requested torque feedforward or field weakening was trimmed
+        to 0, or None.
 
-        None when torque feedforward is not requested, or when the trim to
-        (motor_burst_current_ma - PID_TORQUE_FLUX_LIMITS) still leaves room.
+        None when neither is requested, or when the vector burst trim still
+        leaves room for every requested 0x65 offset component.
         """
-        if not self._ff_torque_requested() or self.ff_max_torque_lsb > 0:
+        torque_blocked = self._ff_torque_requested() and self.ff_max_torque_lsb == 0
+        fw_blocked = self._fw_requested() and self.fw_max_flux_lsb == 0
+        if not torque_blocked and not fw_blocked:
             return None
         known = {role: lim for role, lim in self._torque_limits.items()
                  if lim[0] is not None and lim[1]}
@@ -924,34 +1079,67 @@ class TMC4671Sync:
 
         def room(role):
             limit_lsb, scale = known[role]
-            return (math.floor(self.motor_burst_current_ma / scale)
-                    - int(limit_lsb))
+            burst_lsb = math.floor(self.motor_burst_current_ma / scale)
+            if not fw_blocked and self.fw_max_flux_lsb > 0:
+                rem_sq = burst_lsb * burst_lsb - self.fw_max_flux_lsb * self.fw_max_flux_lsb
+                q_budget = math.isqrt(rem_sq) if rem_sq > 0 else 0
+                return q_budget - int(limit_lsb)
+            return burst_lsb - int(limit_lsb)
         role = min(("leader", "follower"), key=room)
         limit_lsb, scale = known[role]
         name = self.leader_name if role == "leader" else self.follower_name
+        fw_note = (
+            f" together with field weakening ({self._fw_clamp_ma():.0f} mA)"
+            if (not fw_blocked and self.fw_max_flux_lsb > 0)
+            else ""
+        )
         return (f"{role.capitalize()} '{name}' has a torque limit "
                 f"(PID_TORQUE_FLUX_LIMITS) of {limit_lsb * scale:.0f} mA "
-                f"({limit_lsb} LSB), which leaves no room under "
+                f"({limit_lsb} LSB){fw_note}, which leaves no room under "
                 f"motor_burst_current_ma ({self.motor_burst_current_ma:.0f} mA)")
 
     def _ff_torque_refused_msg(self, reason):
-        return (f"torque feedforward refused: {reason}. The TMC4671 adds the "
-                f"0x65 torque offset after that limit (datasheet Figure 32), "
-                f"so any torque feedforward could push the motor past its "
+        torque_blocked = self._ff_torque_requested() and self.ff_max_torque_lsb == 0
+        if torque_blocked:
+            fw_hint = " (or lower FW_MAX_MA)" if self.fw_max_flux_lsb > 0 else ""
+            return (f"torque feedforward refused: {reason}. The TMC4671 adds the "
+                    f"0x65 torque offset after that limit (datasheet Figure 32), "
+                    f"so any torque feedforward could push the motor past its "
+                    f"burst rating. Lower run_current (and homing_current), or "
+                    f"turn torque feedforward off (ACCEL_FF=0){fw_hint}.")
+        return (f"field weakening refused: {reason}. The TMC4671 adds the "
+                f"0x65 flux offset after that limit (datasheet Figure 32), "
+                f"so any field weakening could push the motor past its "
                 f"burst rating. Lower run_current (and homing_current), or "
-                f"turn torque feedforward off (ACCEL_FF=0).")
+                f"turn field weakening off (FW_MAX_MA=0).")
 
     def _ff_torque_trim_msg(self):
-        """Describe a clamp trimmed below the requested FF_MAX_MA, or None."""
-        if (not self._ff_torque_requested()
-                or self.ff_max_torque_lsb == 0
-                or self.ff_max_torque_lsb >= self._ff_max_torque_lsb_requested):
-            return None
-        return (f"TMC4671 Sync '{self.name}': torque feedforward clamp trimmed "
+        """Describe a 0x65 clamp trimmed below requested mA, or None."""
+        msgs = []
+        if (self._ff_torque_requested()
+                and 0 < self.ff_max_torque_lsb < self._ff_max_torque_lsb_requested):
+            fw_clause = (
+                f" (with {self._fw_clamp_ma():.0f} mA field weakening)"
+                if self.fw_max_flux_lsb > 0
+                else ""
+            )
+            msgs.append(
+                f"TMC4671 Sync '{self.name}': torque feedforward clamp trimmed "
                 f"to {self._ff_clamp_ma():.0f} mA (of "
-                f"{self.ff_max_torque_ma:.0f} mA requested) so torque limit + "
-                f"feedforward stays within motor_burst_current_ma "
-                f"({self.motor_burst_current_ma:.0f} mA).")
+                f"{self.ff_max_torque_ma:.0f} mA requested){fw_clause} so vector "
+                f"stator current stays within motor_burst_current_ma "
+                f"({self.motor_burst_current_ma:.0f} mA)."
+            )
+        if (self._fw_requested()
+                and 0 < self.fw_max_flux_lsb < self._fw_max_flux_lsb_requested):
+            msgs.append(
+                f"TMC4671 Sync '{self.name}': field-weakening flux clamp trimmed "
+                f"to {self._fw_clamp_ma():.0f} mA (of "
+                f"{self.ff_field_weakening_max_ma:.0f} mA requested) so vector "
+                f"stator current stays within motor_burst_current_ma "
+                f"({self.motor_burst_current_ma:.0f} mA)."
+            )
+        return "\n".join(msgs) if msgs else None
 
     def _driver_torque_limit(self, driver, read_live):
         """Return (limit_lsb, current_scale_ma_lsb) for one driver.
@@ -1347,6 +1535,17 @@ class TMC4671Sync:
             self.ff_max_torque_lsb,
         ])
 
+    def _send_fw_config(self):
+        if self.cmd_sync_config_fw is None:
+            return
+        self.cmd_sync_config_fw.send([
+            self.sync_oid,
+            self.fw_vel_knee_counts,
+            self.fw_slope_q16,
+            self.fw_max_flux_lsb,
+        ])
+        self._fw_sent_nonzero = self.fw_max_flux_lsb > 0
+
     def _settle_reduced_ff_clamp(self):
         """Wait until the MCU has applied a reduced torque-FF clamp.
 
@@ -1366,13 +1565,14 @@ class TMC4671Sync:
 
     def _guarded_torque_limit_write(self, role, new_val, do_write, read_back):
         """Write PID_TORQUE_FLUX_LIMITS during sync without ever letting
-        limit + torque feedforward exceed the burst rating.
+        vector stator current sqrt((limit + torque_ff)^2 + flux_ff^2) exceed
+        the burst rating.
 
-        Before the write, the clamp is recomputed with the larger of the old
-        and new limit and, if it shrinks, applied on the MCU first. After the
-        write, the register is read back and the clamp follows the real value.
+        Before the write, both clamps are recomputed with the larger of the old
+        and new limit and, if either shrinks, applied on the MCU first. After
+        the write, the register is read back and the clamps follow the real value.
         """
-        ff_was_on = self.ff_max_torque_lsb > 0
+        ff_was_on = self.ff_max_torque_lsb > 0 or self.fw_max_flux_lsb > 0
         limits = dict(self._torque_limits)
         old_limit, scale = limits.get(role, (None, None))
         if not scale:
@@ -1380,13 +1580,22 @@ class TMC4671Sync:
         pending = int(new_val) & 0xFFFF
         worst = pending if old_limit is None else max(int(old_limit), pending)
         limits[role] = (worst, scale)
-        _, max_torque, accel_gain = self._ff_torque_values(limits)
-        if (max_torque, accel_gain) != (self.ff_max_torque_lsb,
-                                        self.ff_accel_gain_q16):
-            lowered = max_torque < self.ff_max_torque_lsb
+        _, fw_max_flux = self._fw_values(limits)
+        _, max_torque, accel_gain = self._ff_torque_values(limits, fw_max_flux)
+        ff_changed = (max_torque, accel_gain) != (self.ff_max_torque_lsb,
+                                                  self.ff_accel_gain_q16)
+        fw_changed = fw_max_flux != self.fw_max_flux_lsb
+        if ff_changed or fw_changed:
+            lowered_ff = max_torque < self.ff_max_torque_lsb
+            lowered_fw = fw_max_flux < self.fw_max_flux_lsb
             self._apply_ff_torque_headroom(limits)
-            self._send_ff_config()
-            if lowered and self._ff_accel_gain_q16_requested:
+            if fw_changed:
+                self._send_fw_config()
+            if ff_changed:
+                self._send_ff_config()
+            if ((lowered_ff and (self._ff_accel_gain_q16_requested
+                                 or self._ff_table_torque_requested()))
+                    or (lowered_fw and self._fw_requested())):
                 self._settle_reduced_ff_clamp()
         else:
             self._torque_limits = limits
@@ -1396,21 +1605,33 @@ class TMC4671Sync:
             live = int(read_back()) & 0xFFFF
             limits = dict(self._torque_limits)
             limits[role] = (live, scale)
-            _, max_torque, accel_gain = self._ff_torque_values(limits)
-            changed = (max_torque, accel_gain) != (self.ff_max_torque_lsb,
-                                                   self.ff_accel_gain_q16)
+            _, fw_max_flux = self._fw_values(limits)
+            _, max_torque, accel_gain = self._ff_torque_values(limits, fw_max_flux)
+            ff_changed = (max_torque, accel_gain) != (self.ff_max_torque_lsb,
+                                                      self.ff_accel_gain_q16)
+            fw_changed = fw_max_flux != self.fw_max_flux_lsb
             self._apply_ff_torque_headroom(limits)
-            if changed:
+            if fw_changed:
+                self._send_fw_config()
+            if ff_changed:
                 self._send_ff_config()
             reason = self._ff_torque_blocked_reason()
             if ff_was_on and reason is not None:
                 # Mid-sync the write itself is not refused: the trim to 0
                 # keeps the motor within its burst rating, and SYNC_TUNE and
-                # the next SYNC_START refuse until the user turns FF off.
-                msg = (f"TMC4671 Sync '{self.name}': torque feedforward "
-                       f"switched off during sync because {reason}. SYNC_TUNE "
-                       f"and SYNC_START will refuse it until run_current is "
-                       f"lowered or ACCEL_FF=0.")
+                # the next SYNC_START refuse until the user turns FF/FW off.
+                torque_blocked = (self._ff_torque_requested()
+                                  and self.ff_max_torque_lsb == 0)
+                if torque_blocked:
+                    msg = (f"TMC4671 Sync '{self.name}': torque feedforward "
+                           f"switched off during sync because {reason}. "
+                           f"SYNC_TUNE and SYNC_START will refuse it until "
+                           f"run_current is lowered or ACCEL_FF=0.")
+                else:
+                    msg = (f"TMC4671 Sync '{self.name}': field weakening "
+                           f"switched off during sync because {reason}. "
+                           f"SYNC_TUNE and SYNC_START will refuse it until "
+                           f"run_current is lowered or FW_MAX_MA=0.")
                 logging.warning(msg)
                 gcode = self.printer.lookup_object("gcode", None)
                 if gcode is not None and hasattr(gcode, "respond_info"):
@@ -1711,6 +1932,29 @@ class TMC4671Sync:
             "tmc4671_sync_config_ff oid=%c vel_gain_q16=%u accel_gain_q16=%u"
             " accel_lpf_alpha_q16=%hu max_vel=%i max_torque_lsb=%hu"
         )
+        fw_cmd_fmt = (
+            "tmc4671_sync_config_fw oid=%c vel_knee=%u slope_q16=%u"
+            " max_flux_lsb=%hu"
+        )
+        try_lookup = getattr(mcu, "try_lookup_command", None)
+        if try_lookup is not None:
+            self.cmd_sync_config_fw = try_lookup(fw_cmd_fmt)
+        else:
+            self.cmd_sync_config_fw = mcu.lookup_command(fw_cmd_fmt)
+        if self.cmd_sync_config_fw is not None:
+            mcu.add_config_cmd(
+                f"tmc4671_sync_config_fw oid={self.sync_oid} "
+                f"vel_knee={self.fw_vel_knee_counts} "
+                f"slope_q16={self.fw_slope_q16} "
+                f"max_flux_lsb={self.fw_max_flux_lsb}"
+            )
+            self._fw_sent_nonzero = self.fw_max_flux_lsb > 0
+        elif self._fw_requested():
+            raise self.printer.command_error(
+                f"[tmc4671_sync {self.name}]: MCU firmware does not support "
+                f"tmc4671_sync_config_fw; re-flash MCU firmware to enable "
+                f"field weakening"
+            )
         self.cmd_sync_config_guard = mcu.lookup_command(
             "tmc4671_sync_config_guard oid=%c div_thresh_lsb=%hu div_ticks=%hu"
         )
@@ -2059,6 +2303,17 @@ class TMC4671Sync:
         ff_torque_ma = last_torque_ff * self.equalizer_current_scale_ma_lsb
         trim_um = (trim_counts * self.equalizer_rotation_distance * 1000.0) / TMC4671_COUNTS_PER_REV
 
+        fw_text = (
+            "off"
+            if self.fw_max_flux_lsb == 0 and not self._fw_requested()
+            else (
+                f"knee={self.ff_field_weakening_vel_mm_s:.0f}mm/s "
+                f"full={self.ff_field_weakening_full_vel_mm_s:.0f}mm/s "
+                f"clamp=-{self._fw_clamp_ma():.0f}mA "
+                f"(of -{self.ff_field_weakening_max_ma:.0f}mA requested, "
+                f"headroom {self.fw_flux_headroom_lsb * self.equalizer_current_scale_ma_lsb:.0f}mA)"
+            )
+        )
         gcmd.respond_info(f"TMC4671 Sync '{self.name}' Stats (mode={self.sync_mode_name}):\n"
                            f"Cycles: {cycle_count}\n"
                            f"Overruns: {overrun_count}\n"
@@ -2080,6 +2335,7 @@ class TMC4671Sync:
                            f"lpf={self.ff_accel_lpf_hz:.0f}Hz, clamp=+/-{self._ff_clamp_ma():.0f}mA "
                            f"of {self.ff_max_torque_ma:.0f}mA requested, "
                            f"burst headroom {self.ff_torque_headroom_lsb * self.equalizer_current_scale_ma_lsb:.0f}mA)\n"
+                           f"Field Weakening: {fw_text}\n"
                            f"Feedforward accel coverage: {self._ff_accel_coverage_text()}\n"
                            f"{self._ff_table_text()}"
                            f"Torque Guard: {'off' if self.div_thresh_lsb == 0 else f'{self.torque_divergence_ma:.0f}mA ({self.div_thresh_lsb} LSB) for {self.torque_divergence_ms:.0f}ms ({self.div_ticks} ticks)'}\n"
@@ -2102,6 +2358,8 @@ class TMC4671Sync:
             "equalizer_zoh_lead", "equalizer_gain_override",
             "ff_velocity_gain", "ff_accel_ma_per_m_s2", "ff_accel_lpf_hz",
             "ff_max_velocity_rpm", "ff_max_torque_ma",
+            "ff_field_weakening_vel_mm_s", "ff_field_weakening_full_vel_mm_s",
+            "ff_field_weakening_max_ma",
             "torque_divergence_ma", "torque_divergence_ms",
         )
         saved_tunables = {k: getattr(self, k) for k in tunables}
@@ -2124,10 +2382,13 @@ class TMC4671Sync:
                 self.ff_accel_lpf_hz = d["ff_accel_lpf_hz"]
                 self.ff_max_velocity_rpm = d["ff_max_velocity_rpm"]
                 self.ff_max_torque_ma = d["ff_max_torque_ma"]
+                self.ff_field_weakening_vel_mm_s = d["ff_field_weakening_vel_mm_s"]
+                self.ff_field_weakening_full_vel_mm_s = d["ff_field_weakening_full_vel_mm_s"]
+                self.ff_field_weakening_max_ma = d["ff_field_weakening_max_ma"]
                 self.torque_divergence_ma = d["torque_divergence_ma"]
                 self.torque_divergence_ms = d["torque_divergence_ms"]
             elif preset_key == "baseline":
-                # Pre-hardening baseline: raw 8 Hz equalizer, no LPF, no freeze, no ZOH lead, FF off
+                # Pre-hardening baseline: raw 8 Hz equalizer, no LPF, no freeze, no ZOH lead, FF/FW off
                 self.equalizer_bandwidth_hz = 8.0
                 self.equalizer_lpf_hz = 0.0
                 self.equalizer_freeze_velocity_mm_s = 0.0
@@ -2136,8 +2397,9 @@ class TMC4671Sync:
                 self.equalizer_gain_override = None
                 self.ff_velocity_gain = 0.0
                 self.ff_accel_ma_per_m_s2 = 0.0
+                self.ff_field_weakening_max_ma = 0.0
             elif preset_key == "hardened":
-                # Recommended anti-runout hardened defaults (FF off)
+                # Recommended anti-runout hardened defaults (FF/FW off)
                 self.equalizer_bandwidth_hz = 2.0
                 self.equalizer_lpf_hz = 2.5
                 self.equalizer_freeze_velocity_mm_s = 100.0
@@ -2146,8 +2408,9 @@ class TMC4671Sync:
                 self.equalizer_gain_override = None
                 self.ff_velocity_gain = 0.0
                 self.ff_accel_ma_per_m_s2 = 0.0
+                self.ff_field_weakening_max_ma = 0.0
             elif preset_key == "mirror_only":
-                # Pure dual-position mirroring with equalizer trim and FF disabled
+                # Pure dual-position mirroring with equalizer trim and FF/FW disabled
                 self.equalizer_bandwidth_hz = 0.0
                 self.equalizer_lpf_hz = 0.0
                 self.equalizer_freeze_velocity_mm_s = 0.0
@@ -2156,6 +2419,7 @@ class TMC4671Sync:
                 self.equalizer_gain_override = None
                 self.ff_velocity_gain = 0.0
                 self.ff_accel_ma_per_m_s2 = 0.0
+                self.ff_field_weakening_max_ma = 0.0
             else:
                 raise gcmd.error(
                     f"Unknown PRESET '{preset}' (valid: config, baseline, hardened, mirror_only)"
@@ -2196,6 +2460,15 @@ class TMC4671Sync:
         ff_max_ma = gcmd.get_float("FF_MAX_MA", None, minval=0.0, maxval=3500.0)
         if ff_max_ma is not None:
             self.ff_max_torque_ma = ff_max_ma
+        fw_vel = gcmd.get_float("FW_VEL", None, minval=0.0, maxval=5000.0)
+        if fw_vel is not None:
+            self.ff_field_weakening_vel_mm_s = fw_vel
+        fw_full_vel = gcmd.get_float("FW_FULL_VEL", None, minval=0.0, maxval=10000.0)
+        if fw_full_vel is not None:
+            self.ff_field_weakening_full_vel_mm_s = fw_full_vel
+        fw_max_ma = gcmd.get_float("FW_MAX_MA", None, minval=0.0, maxval=FW_FLUX_MAX_MA)
+        if fw_max_ma is not None:
+            self.ff_field_weakening_max_ma = fw_max_ma
         div_ma = gcmd.get_float("DIV_MA", None, minval=0.0, maxval=7000.0)
         if div_ma is not None:
             self.torque_divergence_ma = div_ma
@@ -2204,13 +2477,25 @@ class TMC4671Sync:
             self.torque_divergence_ms = div_ms
 
         try:
+            if (self.ff_field_weakening_max_ma > 0.0
+                    and self.sync_mode == SYNC_MODE_TORQUE_MIRROR):
+                raise gcmd.error(
+                    f"TMC4671 Sync '{self.name}': field weakening needs "
+                    f"sync_mode: position_equalizer or feedforward"
+                )
+            if (self.ff_field_weakening_max_ma > 0.0
+                    and self.cmd_sync_config_fw is None):
+                raise gcmd.error(
+                    f"TMC4671 Sync '{self.name}': MCU firmware does not "
+                    f"support tmc4671_sync_config_fw"
+                )
             try:
                 self._recompute_equalizer_params()
             except ValueError as e:
                 raise gcmd.error(str(e))
             # Trim and refuse if trimmed to 0 (finding 13): torque feedforward
-            # that leaves no room under the burst rating is refused here, not
-            # sent to the MCU switched off.
+            # or field weakening that leaves no room under the burst rating is
+            # refused here, not sent to the MCU switched off.
             reason = self._ff_torque_blocked_reason()
             if reason is not None:
                 raise gcmd.error(f"TMC4671 Sync '{self.name}': "
@@ -2239,6 +2524,10 @@ class TMC4671Sync:
                 1 if self.equalizer_zoh_lead else 0,
             ])
             self._send_ff_config()
+            if (fw_vel is not None or fw_full_vel is not None
+                    or fw_max_ma is not None or self.fw_max_flux_lsb > 0
+                    or self._fw_sent_nonzero):
+                self._send_fw_config()
             if div_ma is not None or div_ms is not None or (preset is not None and preset.strip().lower() == "config"):
                 self.cmd_sync_config_guard.send([
                     self.sync_oid,
@@ -2261,7 +2550,8 @@ class TMC4671Sync:
             f"ff_vel={self.ff_velocity_gain:.2f} (q16={self.ff_vel_gain_q16}), "
             f"ff_accel={self.ff_accel_ma_per_m_s2:.1f}mA/(m/s^2) (q16={self.ff_accel_gain_q16}, "
             f"lpf={self.ff_accel_lpf_hz:.0f}Hz, max={self.ff_max_torque_ma:.0f}mA "
-            f"requested, {self._ff_clamp_ma():.0f}mA applied)"
+            f"requested, {self._ff_clamp_ma():.0f}mA applied), "
+            f"fw={'off' if self.fw_max_flux_lsb == 0 else f'-{self._fw_clamp_ma():.0f}mA@{self.ff_field_weakening_vel_mm_s:.0f}..{self.ff_field_weakening_full_vel_mm_s:.0f}mm/s'}"
         )
         msg = self._ff_torque_trim_msg()
         if msg is not None:
@@ -2383,9 +2673,11 @@ class TMC4671Sync:
                 except Exception:
                     pass
 
-            # Send the trimmed torque-feedforward clamp (live limits read
-            # above) before the ISR can write 0x65.
+            # Send the trimmed torque-feedforward & field-weakening clamps
+            # (live limits read above) before the ISR can write 0x65.
             self._send_ff_config()
+            if self._fw_requested() or self.fw_max_flux_lsb > 0 or self._fw_sent_nonzero:
+                self._send_fw_config()
 
             # For position_equalizer mode, latch the exact encoder/target offset
             # while stationary so engaging sync at any bed position has zero jump.

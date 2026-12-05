@@ -232,10 +232,12 @@ typedef struct {
     int32_t vel_offset;     // 0x67 (mechanical RPM)
     int16_t torque_target;  // 0x64 upper 16 bits (LSB)
     int16_t torque_offset;  // 0x65 upper 16 bits (LSB)
+    int16_t flux_offset;    // 0x65 lower 16 bits (LSB, <= 0 for field weakening)
     uint8_t mode_motion;    // 0x63
     double x1, x2, y1, y2;  // Quantized Q3.29 BIQUAD_T Direct Form I state
     int32_t max_abs_vel_ff;
     int16_t max_abs_trq_ff;
+    int16_t max_abs_flux_ff;
     double damp_offset;     // --damping suite only: extra 0x65-path offset (LSB), 0 otherwise
 } VirtualTMC;
 
@@ -271,8 +273,11 @@ void spidev_transfer(struct spidev_s *spi, uint8_t rx, uint8_t len, uint8_t *d) 
         if (av > m->max_abs_vel_ff) m->max_abs_vel_ff = av;
     } else if (d[0] == 0xE5) {
         m->torque_offset = (int16_t)(v >> 16);
+        m->flux_offset = (int16_t)(v & 0xFFFFu);
         int16_t at = m->torque_offset < 0 ? (int16_t)(-m->torque_offset) : m->torque_offset;
         if (at > m->max_abs_trq_ff) m->max_abs_trq_ff = at;
+        int16_t af = m->flux_offset < 0 ? (int16_t)(-m->flux_offset) : m->flux_offset;
+        if (af > m->max_abs_flux_ff) m->max_abs_flux_ff = af;
     } else if (d[0] == 0xE4) {
         m->torque_target = (int16_t)(v >> 16);
     }
@@ -316,24 +321,28 @@ static double run_biquad_q29(VirtualTMC *m, double x,
     return y;
 }
 
-// Compute 48 V DQ bus-limited current target from PrintDB motor specs
-static double apply_48v_dq_bus_limit(double i_cmd_a, double omega_mech_rad_s,
-                                     double v_bus_eff, double R, double L,
-                                     double npp, double kt, double *out_vdq) {
+// Compute 48 V DQ bus-limited q-axis current target from PrintDB motor specs
+// with optional d-axis field-weakening current i_d_a (<= 0 opposes psi_f).
+static double apply_48v_dq_bus_limit_id(double i_cmd_a, double i_d_a,
+                                        double omega_mech_rad_s,
+                                        double v_bus_eff, double R, double L,
+                                        double npp, double kt, double *out_vdq) {
     const double psi_f = kt / npp;
     double we = npp * omega_mech_rad_s;
-    double bemf = we * psi_f;
-    double vq = R * i_cmd_a + bemf;
-    double vd = -we * L * i_cmd_a;
+    double eq = we * (psi_f + L * i_d_a);
+    double d0 = R * i_d_a;
+    double vq = R * i_cmd_a + eq;
+    double vd = d0 - we * L * i_cmd_a;
     double vdq = hypot(vd, vq);
     if (out_vdq) *out_vdq = vdq;
     if (vdq <= v_bus_eff)
         return i_cmd_a;
-    // Quadratic clamp on i_q along v_d^2 + v_q^2 = v_bus_eff^2:
-    // (R^2 + (we*L)^2)*i^2 + 2*R*bemf*i + (bemf^2 - v_bus_eff^2) = 0
+    // Exact quadratic clamp on i_q along v_d^2 + v_q^2 = v_bus_eff^2:
+    // (R^2 + (we*L)^2)*i_q^2 + 2*R*we*psi_f*i_q + (eq^2 + d0^2 - v_bus_eff^2) = 0
+    // (the cross-terms +2*R*we*L*i_d and -2*we*L*R*i_d cancel identically).
     double A = R * R + (we * L) * (we * L);
-    double B = 2.0 * R * bemf;
-    double C = bemf * bemf - v_bus_eff * v_bus_eff;
+    double B = 2.0 * R * we * psi_f;
+    double C = eq * eq + d0 * d0 - v_bus_eff * v_bus_eff;
     double disc = B * B - 4.0 * A * C;
     if (disc <= 0.0) return 0.0;
     double sq = sqrt(disc);
@@ -342,6 +351,22 @@ static double apply_48v_dq_bus_limit(double i_cmd_a, double omega_mech_rad_s,
     if (i_cmd_a > i_pos) return i_pos;
     if (i_cmd_a < i_neg) return i_neg;
     return i_cmd_a;
+}
+
+static double apply_48v_dq_bus_limit(double i_cmd_a, double omega_mech_rad_s,
+                                     double v_bus_eff, double R, double L,
+                                     double npp, double kt, double *out_vdq) {
+    return apply_48v_dq_bus_limit_id(i_cmd_a, 0.0, omega_mech_rad_s, v_bus_eff,
+                                     R, L, npp, kt, out_vdq);
+}
+
+// Exported helper for Python tests / field-weakening ceiling sweeps
+double sim_dq_bus_limit_with_fw(double i_cmd_a, double i_d_a,
+                                double omega_mech_rad_s,
+                                double v_bus_eff, double R, double L,
+                                double npp, double kt) {
+    return apply_48v_dq_bus_limit_id(i_cmd_a, i_d_a, omega_mech_rad_s,
+                                     v_bus_eff, R, L, npp, kt, NULL);
 }
 
 // ---- Suite 6 (--damping) support: inert unless sim_set_damping() installs a config ----
@@ -1114,11 +1139,11 @@ void run_sim_1d(
             }
             vtmc[m].torque_target = (int16_t)llround(t_cmd);
 
-            // Enforce 48 V DQ bus limit on actual stator current
+            // Enforce 48 V DQ bus limit on actual stator current (including 0x65[15:0] flux FW)
             double vdq = 0.0;
-            double i_lim_a = apply_48v_dq_bus_limit(
-                t_cmd * ma_per_lsb * 1e-3, w_rad[m], v_bus_eff,
-                motor_r_ohm, motor_l_h, motor_npp, motor_kt, &vdq);
+            double i_lim_a = apply_48v_dq_bus_limit_id(
+                t_cmd * ma_per_lsb * 1e-3, vtmc[m].flux_offset * ma_per_lsb * 1e-3,
+                w_rad[m], v_bus_eff, motor_r_ohm, motor_l_h, motor_npp, motor_kt, &vdq);
             if (vdq > out->peak_vdq_v) out->peak_vdq_v = vdq;
             double i_lim_lsb = i_lim_a / (ma_per_lsb * 1e-3);
             *i_ptr[m] += (i_lim_lsb - *i_ptr[m]) * i_alpha;
@@ -1488,9 +1513,9 @@ void run_sim_2d_corexy(
             vtmc[m].torque_target = (int16_t)llround(t_cmd);
 
             double vdq = 0.0;
-            double i_lim_a = apply_48v_dq_bus_limit(
-                t_cmd * ma_per_lsb * 1e-3, vm[m] / r_p, v_bus_eff,
-                motor_r_ohm, motor_l_h, motor_npp, motor_kt, &vdq);
+            double i_lim_a = apply_48v_dq_bus_limit_id(
+                t_cmd * ma_per_lsb * 1e-3, vtmc[m].flux_offset * ma_per_lsb * 1e-3,
+                vm[m] / r_p, v_bus_eff, motor_r_ohm, motor_l_h, motor_npp, motor_kt, &vdq);
             if (vdq > out->peak_vdq_v) out->peak_vdq_v = vdq;
             im[m] += ((i_lim_a / (ma_per_lsb * 1e-3)) - im[m]) * i_alpha;
         }

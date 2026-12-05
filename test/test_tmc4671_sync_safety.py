@@ -993,3 +993,166 @@ def test_stale_homing_assertion_gets_grace_before_stuck_check():
     reactor.pause_hooks = [lambda now: buttons.callbacks["ouroboros_a:PE2"](10.003, 0)]
     sync.cmd_SYNC_START(FakeGcmd())
     assert sync._status_interlock_armed and sync.printer.shutdown_msgs == []
+
+
+# ---------------------------------------------------------------------------
+# Velocity-scheduled field weakening (0x65[15:0]) & vector burst safety
+# ---------------------------------------------------------------------------
+
+
+def test_calc_field_weakening_params_nominal_and_validation():
+    assert ts.calc_field_weakening_params(1000) == (0, 0, 0)
+    knee, slope, max_lsb = ts.calc_field_weakening_params(
+        sync_rate=1000,
+        vel_knee_mm_s=500.0,
+        full_vel_mm_s=1000.0,
+        max_flux_ma=1000.0,
+        rotation_distance=40.0,
+        current_scale_ma_lsb=SCALE,
+    )
+    assert knee == round(500.0 * 65536.0 / 40.0 / 1000.0)
+    assert max_lsb == round(1000.0 / SCALE)
+    assert slope > 0
+    # 1500 mA hard ceiling
+    _, _, cap_lsb = ts.calc_field_weakening_params(
+        1000, 500.0, 1000.0, 1500.0, 40.0, SCALE
+    )
+    assert cap_lsb == ts.FW_FLUX_HW_CEILING_LSB
+    with pytest.raises(ValueError):
+        ts.calc_field_weakening_params(1000, 0.0, 1000.0, 500.0)
+    with pytest.raises(ValueError):
+        ts.calc_field_weakening_params(1000, 800.0, 800.0, 500.0)
+    with pytest.raises(ValueError):
+        ts.calc_field_weakening_params(1000, 500.0, 1000.0, 1600.0)
+
+
+def test_vector_burst_headroom_with_field_weakening():
+    """Vector stator current sqrt((limit + torque_ff)^2 + flux_ff^2) never
+    exceeds motor_burst_current_ma across all limits, scales, and FW levels."""
+    for burst_ma in (3500.0, 3000.0):
+        for scale in (SCALE, 1.0):
+            for limit_lsb in range(0, 3000, 97):
+                drivers = [(limit_lsb, scale), (limit_lsb // 2, scale)]
+                fw_room = ts.calc_fw_flux_headroom_lsb(burst_ma, drivers)
+                for req_fw in (0, 400, 900, 1179):
+                    fw_clamp = min(req_fw, fw_room)
+                    trq_room = ts.calc_ff_torque_headroom_lsb(
+                        burst_ma, drivers, flux_offset_lsb=fw_clamp
+                    )
+                    for req_trq in (0, 500, 1179, 2750):
+                        trq_clamp = min(req_trq, trq_room)
+                        if fw_clamp > 0 or trq_clamp > 0:
+                            vec_ma = math.hypot(limit_lsb + trq_clamp, fw_clamp) * scale
+                            assert vec_ma <= burst_ma + 1e-6
+
+
+def test_field_weakening_config_tune_refusal_and_runtime_limit_guard():
+    # 1) 2.5 A run current + 1000 mA FW trims torque FF headroom from 786 -> 671 LSB
+    sync, log, leader_tmc, _follower = make_sync(
+        run_current=2.5,
+        extra_cfg={
+            "ff_accel_ma_per_m_s2": 12.0,
+            "ff_max_torque_ma": 1000.0,
+            "ff_field_weakening_vel_mm_s": 500.0,
+            "ff_field_weakening_full_vel_mm_s": 1000.0,
+            "ff_field_weakening_max_ma": 1000.0,
+        },
+    )
+    assert sync.fw_max_flux_lsb == round(1000.0 / SCALE) == 786
+    expected_q_budget = math.isqrt(BURST_LSB * BURST_LSB - 786 * 786)
+    assert sync.ff_max_torque_lsb == expected_q_budget - 1965 == 671
+    gcmd = FakeGcmd()
+    sync.cmd_SYNC_START(gcmd)
+    assert any("with 1000 mA field weakening" in m for m in gcmd.msgs)
+    assert sent(log, "tmc4671_sync_config_fw")[-1][2][3] == 786
+
+    dump = FakeGcmd()
+    sync.cmd_DUMP_TMC4671_SYNC(dump)
+    assert "Field Weakening: knee=500mm/s full=1000mm/s clamp=-1000mA" in dump.msgs[0]
+
+    # 2) Runtime limit raise to 3.4 A (2673 LSB) shrinks FW headroom below 786 LSB
+    #    and sends tmc4671_sync_config_fw BEFORE the 0x5E write!
+    log.clear()
+    leader_tmc.set_register("PID_TORQUE_FLUX_LIMITS", 2673)
+    fw_cmds = sent(log, "tmc4671_sync_config_fw")
+    assert fw_cmds
+    new_fw_room = math.isqrt(BURST_LSB * BURST_LSB - 2673 * 2673)
+    assert sync.fw_max_flux_lsb == new_fw_room < 786
+    assert fw_cmds[0][2][3] == new_fw_room
+    # Ensure config_fw occurred before reg_write of 0x5E
+    idx_fw = next(i for i, e in enumerate(log) if e[0] == "cmd" and e[1] == "tmc4671_sync_config_fw")
+    idx_wr = next(i for i, e in enumerate(log) if e[0] == "reg_write" and e[2] == "PID_TORQUE_FLUX_LIMITS")
+    assert idx_fw < idx_wr
+
+    # 3) At 3.5 A (zero headroom), SYNC_START and SYNC_TUNE refuse FW and roll back
+    sync2, log2, _l2, _f2 = make_sync(
+        run_current=3.5,
+        extra_cfg={
+            "ff_accel_ma_per_m_s2": 0.0,
+            "ff_field_weakening_vel_mm_s": 500.0,
+            "ff_field_weakening_full_vel_mm_s": 1000.0,
+            "ff_field_weakening_max_ma": 800.0,
+        },
+    )
+    with pytest.raises(FakeGcmd.error, match="field weakening refused"):
+        sync2.cmd_SYNC_START(FakeGcmd())
+    sync2.cmd_SYNC_TUNE(FakeGcmd({"FW_MAX_MA": 0.0}))
+    sync2.cmd_SYNC_START(FakeGcmd())
+    assert sync2._is_sync_active
+    log2.clear()
+    with pytest.raises(FakeGcmd.error, match="field weakening refused"):
+        sync2.cmd_SYNC_TUNE(FakeGcmd({"FW_VEL": 500.0, "FW_FULL_VEL": 1000.0, "FW_MAX_MA": 600.0}))
+    assert sync2.ff_field_weakening_max_ma == 0.0
+    assert sent(log2, "tmc4671_sync_config_fw") == []
+
+    # 4) Regression: config-time FW > 0 followed by SYNC_TUNE PRESET=baseline
+    #    BEFORE SYNC_START must still send tmc4671_sync_config_fw(..., 0) to zero MCU!
+    sync3, log3, _l3, _f3 = make_sync(
+        run_current=2.5,
+        extra_cfg={
+            "ff_accel_ma_per_m_s2": 0.0,
+            "ff_field_weakening_vel_mm_s": 500.0,
+            "ff_field_weakening_full_vel_mm_s": 1000.0,
+            "ff_field_weakening_max_ma": 800.0,
+        },
+    )
+    assert sync3._fw_sent_nonzero is True
+    log3.clear()
+    sync3.cmd_SYNC_TUNE(FakeGcmd({"PRESET": "baseline"}))
+    fw_sent3 = sent(log3, "tmc4671_sync_config_fw")
+    assert len(fw_sent3) == 1 and fw_sent3[0][2][3] == 0
+    assert sync3._fw_sent_nonzero is False
+
+
+def test_48v_dq_field_weakening_lifts_speed_and_torque_ceiling():
+    """Verify via compiled scripts/sim_awd_corexy.py DQ model that negative i_d
+    substantially lifts available torque current on a 48 V 50-pole-pair hybrid
+    stepper at high speed (1100 mm/s on 20T pulley)."""
+    import ctypes
+    import tempfile
+
+    sim_path = pathlib.Path(__file__).parents[1] / "scripts" / "sim_awd_corexy.py"
+    sim_spec = importlib.util.spec_from_file_location("sim_awd_fw_test", sim_path)
+    sim_mod = importlib.util.module_from_spec(sim_spec)
+    sim_spec.loader.exec_module(sim_mod)
+
+    with tempfile.TemporaryDirectory() as td:
+        lib = sim_mod._compile_sim_library(pathlib.Path(td))
+        fn = lib.sim_dq_bus_limit_with_fw
+        fn.argtypes = [ctypes.c_double] * 8
+        fn.restype = ctypes.c_double
+
+        # Ouroboros NEMA 17 50 pp, 1.2 ohm, 1.6 mH, kt=0.22 N*m/A, V_bus_eff=44 V
+        # 20T pulley (40 mm/rev) at 1100 mm/s -> 27.5 rev/s -> 172.79 rad/s
+        omega_mech = 2.0 * math.pi * (1100.0 / 40.0)
+        iq_no_fw = fn(3.5, 0.0, omega_mech, 44.0, 1.2, 1.6e-3, 50.0, 0.22)
+        iq_with_fw = fn(3.5, -1.5, omega_mech, 44.0, 1.2, 1.6e-3, 50.0, 0.22)
+        # Without FW, 48 V bus clamps i_q well below 1.6 A; -1.5 A FW lifts it > 2.5 A (+80%+)
+        assert iq_no_fw < 1.6
+        assert iq_with_fw > 2.5
+        assert iq_with_fw > 1.75 * iq_no_fw
+        # Works identically for reverse rotation (-omega_mech, -i_q, STILL negative i_d!)
+        iq_rev_no_fw = fn(-3.5, 0.0, -omega_mech, 44.0, 1.2, 1.6e-3, 50.0, 0.22)
+        iq_rev_with_fw = fn(-3.5, -1.5, -omega_mech, 44.0, 1.2, 1.6e-3, 50.0, 0.22)
+        assert iq_rev_with_fw == pytest.approx(-iq_with_fw, rel=1e-6)
+        assert abs(iq_rev_with_fw) > 1.75 * abs(iq_rev_no_fw)
