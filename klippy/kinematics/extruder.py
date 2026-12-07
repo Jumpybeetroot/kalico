@@ -196,11 +196,124 @@ class PAReciprModel(PANonLinearModel):
         return ffi_lib.pressure_advance_recipr_model_func
 
 
+PA_POWER_LAW_EPS_FRAC = 0.05
+
+
+def eval_power_law_pa(
+    velocity,
+    pressure_advance,
+    power_law_exponent,
+    linearization_velocity,
+    eps_frac=PA_POWER_LAW_EPS_FRAC,
+):
+    """Evaluate C^1-smooth regularized power-law PA displacement E_pa(v) [mm].
+
+    Matches pressure_advance_power_law_model_func() in klippy/chelper/kin_extruder.c:
+        E_pa(v) = k0 * v * ((v^2 + v_eps^2) / (v_ref^2 + v_eps^2)) ** ((n - 1) / 2)
+    with v_eps = eps_frac * v_ref. Exact linear limit k0 * v at n = 1.
+    """
+    if not pressure_advance or velocity == 0.0:
+        return 0.0
+    if power_law_exponent == 1.0 or linearization_velocity <= 0.0:
+        return pressure_advance * velocity
+    v_eps = eps_frac * linearization_velocity
+    v_eps2 = v_eps * v_eps
+    ratio = (velocity * velocity + v_eps2) / (
+        linearization_velocity * linearization_velocity + v_eps2
+    )
+    return pressure_advance * velocity * (ratio ** (0.5 * (power_law_exponent - 1.0)))
+
+
+class PAPowerLawModel:
+    name = "power_law"
+
+    def __init__(self, config=None):
+        if config:
+            self.pressure_advance = config.getfloat(
+                "pressure_advance", 0.0, minval=0.0
+            )
+            self.power_law_exponent = config.getfloat(
+                "power_law_exponent", 1.0, above=0.2, maxval=1.0
+            )
+            self.linearization_velocity = config.getfloat(
+                "linearization_velocity", 5.0, above=0.0
+            )
+        else:
+            self.pressure_advance = 0.0
+            self.power_law_exponent = 1.0
+            self.linearization_velocity = 5.0
+
+    def update(self, gcmd):
+        self.pressure_advance = gcmd.get_float(
+            "ADVANCE", self.pressure_advance, minval=0.0
+        )
+        exp_default = self.power_law_exponent
+        if gcmd.get("POWER_LAW_EXPONENT", None) is not None:
+            exp_default = gcmd.get_float(
+                "POWER_LAW_EXPONENT", exp_default, above=0.2, maxval=1.0
+            )
+        self.power_law_exponent = gcmd.get_float(
+            "EXPONENT", exp_default, above=0.2, maxval=1.0
+        )
+        vel_default = self.linearization_velocity
+        if gcmd.get("LINEARIZATION_VELOCITY", None) is not None:
+            vel_default = gcmd.get_float(
+                "LINEARIZATION_VELOCITY", vel_default, above=0.0
+            )
+        self.linearization_velocity = gcmd.get_float(
+            "VELOCITY", vel_default, above=0.0
+        )
+
+    def enabled(self):
+        return self.pressure_advance > 0.0
+
+    def get_pa_params(self):
+        # The order must match power_law_* in struct pressure_advance_params
+        # in klippy/chelper/kin_extruder.c
+        return (
+            self.pressure_advance,
+            self.power_law_exponent,
+            self.linearization_velocity,
+        )
+
+    def eval_pa(self, velocity):
+        return eval_power_law_pa(
+            velocity,
+            self.pressure_advance,
+            self.power_law_exponent,
+            self.linearization_velocity,
+        )
+
+    def get_status(self, eventtime):
+        return {
+            "pressure_advance": self.pressure_advance,
+            "power_law_exponent": self.power_law_exponent,
+            "linearization_velocity": self.linearization_velocity,
+        }
+
+    def get_msg(self):
+        return (
+            "pressure_advance: %.6f\n"
+            "power_law_exponent: %.6f\n"
+            "linearization_velocity: %.6f"
+            % (
+                self.pressure_advance,
+                self.power_law_exponent,
+                self.linearization_velocity,
+            )
+        )
+
+    def get_func(self):
+        ffi_main, ffi_lib = chelper.get_ffi()
+        return ffi_lib.pressure_advance_power_law_model_func
+
+
 class ExtruderStepper:
     pa_models = {
         PALinearModel.name: PALinearModel,
         PATanhModel.name: PATanhModel,
         PAReciprModel.name: PAReciprModel,
+        PAPowerLawModel.name: PAPowerLawModel,
     }
 
     def __init__(self, config):
@@ -486,6 +599,28 @@ class PrinterExtruder:
         self.max_extrude_flow = config.getfloat(
             "max_extrude_flow", 0.0, minval=0.0
         )
+        self.melt_zone_steady_flow = config.getfloat(
+            "melt_zone_steady_flow", 0.0, minval=0.0
+        )
+        self.melt_zone_peak_flow = config.getfloat(
+            "melt_zone_peak_flow", 0.0, minval=0.0
+        )
+        self.melt_zone_capacity_mm3 = config.getfloat(
+            "melt_zone_capacity_mm3", 0.0, minval=0.0
+        )
+        if (
+            self.melt_zone_steady_flow > 0.0
+            and self.melt_zone_peak_flow > 0.0
+            and self.melt_zone_peak_flow < self.melt_zone_steady_flow
+        ):
+            raise config.error(
+                "melt_zone_peak_flow must be >= melt_zone_steady_flow"
+            )
+        self._melt_reserve_mm3 = self.melt_zone_capacity_mm3
+        self._melt_last_xyz = None
+        self._melt_planned_time = None
+        self._melt_last_allowed_flow = 0.0
+        self._melt_last_thermal_margin = 1.0
         self._in_unretract_blend = False
         # Setup extruder trapq (trapezoidal motion queue)
         self.motion_queuing = self.printer.load_object(config, "motion_queuing")
@@ -570,6 +705,18 @@ class PrinterExtruder:
         sts["can_extrude"] = self.heater.can_extrude
         sts["nozzle_diameter"] = self.nozzle_diameter
         sts["max_extrude_flow"] = self.max_extrude_flow
+        cap = getattr(self, "melt_zone_capacity_mm3", 0.0)
+        reserve = getattr(self, "_melt_reserve_mm3", cap)
+        sts["melt_zone_steady_flow"] = getattr(
+            self, "melt_zone_steady_flow", 0.0
+        )
+        sts["melt_zone_peak_flow"] = getattr(self, "melt_zone_peak_flow", 0.0)
+        sts["melt_zone_capacity_mm3"] = cap
+        sts["melt_zone_reserve_mm3"] = reserve
+        sts["melt_zone_reserve_frac"] = (reserve / cap) if cap > 0.0 else 0.0
+        sts["melt_zone_thermal_margin"] = getattr(
+            self, "_melt_last_thermal_margin", 1.0
+        )
         if self.extruder_steppers:
             sts.update(self.extruder_steppers[0].get_status(eventtime))
         return sts
@@ -591,6 +738,138 @@ class PrinterExtruder:
 
     def set_unretract_blend(self, active):
         self._in_unretract_blend = bool(active)
+
+    def _melt_zone_enabled(self):
+        return (
+            getattr(self, "melt_zone_steady_flow", 0.0) > 0.0
+            and getattr(self, "melt_zone_capacity_mm3", 0.0) > 0.0
+        )
+
+    def reset_melt_zone_state(self, reserve_mm3=None):
+        cap = getattr(self, "melt_zone_capacity_mm3", 0.0)
+        if reserve_mm3 is None:
+            self._melt_reserve_mm3 = cap
+        else:
+            self._melt_reserve_mm3 = max(0.0, min(cap, float(reserve_mm3)))
+        self._melt_last_xyz = None
+        self._melt_planned_time = None
+
+    def _query_mpc_thermal_margin(self):
+        heater = getattr(self, "heater", None)
+        if heater is None:
+            return None
+        get_ctrl = getattr(heater, "get_control", None)
+        ctrl = (
+            get_ctrl()
+            if callable(get_ctrl)
+            else getattr(heater, "control", None)
+        )
+        if ctrl is None:
+            return None
+        fn = getattr(ctrl, "get_thermal_margin", None)
+        if not callable(fn):
+            return None
+        info = fn()
+        if not info or not info.get("valid", False):
+            return None
+        return info
+
+    def _effective_melt_flow_bounds(self):
+        q_steady_cfg = getattr(self, "melt_zone_steady_flow", 0.0)
+        q_peak_cfg = max(q_steady_cfg, getattr(self, "melt_zone_peak_flow", 0.0))
+        burst_delta = q_peak_cfg - q_steady_cfg
+        q_steady = q_steady_cfg
+        margin = 1.0
+        info = self._query_mpc_thermal_margin()
+        if info is not None:
+            margin = max(0.0, min(1.0, float(info.get("margin", 1.0))))
+            p_flow = info.get("steady_power_flow_mm3_s")
+            if p_flow is not None and p_flow > 0.0:
+                q_steady = min(q_steady, max(0.25 * q_steady, float(p_flow)))
+        self._melt_last_thermal_margin = margin
+        q_peak_eff = q_steady + margin * burst_delta
+        return q_steady, q_peak_eff
+
+    def advance_melt_zone_idle(self, dt_s):
+        if not self._melt_zone_enabled() or dt_s <= 0.0:
+            return
+        cap = self.melt_zone_capacity_mm3
+        q_steady, _ = self._effective_melt_flow_bounds()
+        reserve = getattr(self, "_melt_reserve_mm3", cap)
+        self._melt_reserve_mm3 = min(cap, max(0.0, reserve + q_steady * dt_s))
+
+    def _apply_dynamic_melt_flow_limit(self, move, ea_index):
+        cap = self.melt_zone_capacity_mm3
+        q_steady, q_peak = self._effective_melt_flow_bounds()
+        reserve = max(0.0, min(cap, getattr(self, "_melt_reserve_mm3", cap)))
+
+        # Recharge reservoir across intervening dwell or travel moves
+        pt = getattr(move.toolhead, "print_time", None)
+        if not isinstance(pt, (int, float)):
+            pt = None
+        planned_t = getattr(self, "_melt_planned_time", None)
+        gap_t = 0.0
+        if pt is not None:
+            if planned_t is None:
+                planned_t = float(pt)
+            elif pt > planned_t:
+                gap_t = float(pt) - planned_t
+                planned_t = float(pt)
+        last_xyz = getattr(self, "_melt_last_xyz", None)
+        start_xyz = (move.start_pos[0], move.start_pos[1], move.start_pos[2])
+        if last_xyz is not None and gap_t <= 0.0:
+            travel_d = math.sqrt(
+                (start_xyz[0] - last_xyz[0]) ** 2
+                + (start_xyz[1] - last_xyz[1]) ** 2
+                + (start_xyz[2] - last_xyz[2]) ** 2
+            )
+            if travel_d > 1e-4:
+                travel_v = max(getattr(move.toolhead, "max_velocity", 300.0), 1.0)
+                travel_dt = travel_d / travel_v
+                gap_t += travel_dt
+                if planned_t is not None:
+                    planned_t += travel_dt
+        if gap_t > 0.0:
+            reserve = min(cap, reserve + q_steady * gap_t)
+
+        axis_r = move.axes_r[ea_index]
+        axis_d = move.axes_d[ea_index]
+        area_e = axis_r * self.filament_area
+        vol_mm3 = axis_d * self.filament_area
+        if area_e <= 0.0 or vol_mm3 <= 0.0:
+            self._melt_reserve_mm3 = reserve
+            return
+
+        v_req = math.sqrt(max(move.max_cruise_v2, 0.0))
+        q_req = v_req * area_e
+
+        # Smooth instantaneous ceiling from reservoir soak + energy-budget bound
+        soak_frac = reserve / cap
+        q_inst = q_steady + soak_frac * (q_peak - q_steady)
+        denom = vol_mm3 - reserve
+        if denom > 1e-12:
+            q_budget = q_steady * (vol_mm3 / denom)
+            q_allow = min(q_inst, q_budget)
+        else:
+            q_allow = q_inst
+        q_allow = max(q_steady, min(q_peak, q_allow))
+        self._melt_last_allowed_flow = q_allow
+
+        if q_req > q_allow:
+            move.limit_speed(q_allow / area_e, None)
+
+        # Update 1-state melt-core energy reservoir using post-limit move time
+        v_eff = math.sqrt(max(move.max_cruise_v2, 0.0))
+        dt_move = move.move_d / v_eff if v_eff > 0.0 else 0.0
+        reserve = min(cap, max(0.0, reserve + q_steady * dt_move - vol_mm3))
+        self._melt_reserve_mm3 = reserve
+        self._melt_last_xyz = (
+            move.end_pos[0],
+            move.end_pos[1],
+            move.end_pos[2],
+        )
+        if planned_t is not None:
+            self._melt_planned_time = planned_t + dt_move
 
     def check_move(self, move, ea_index):
         if not self.heater.can_extrude:
@@ -641,6 +920,13 @@ class PrinterExtruder:
         ):
             max_flow_v = self.max_extrude_flow / (axis_r * self.filament_area)
             move.limit_speed(max_flow_v, None)
+        if (
+            self._melt_zone_enabled()
+            and axis_r > 0.0
+            and move.is_kinematic_move
+            and not in_unretract
+        ):
+            self._apply_dynamic_melt_flow_limit(move, ea_index)
 
     def calc_junction(self, prev_move, move, ea_index):
         prev_r = prev_move.axes_r[ea_index]
@@ -847,12 +1133,55 @@ class PrinterExtruder:
 
     def cmd_SET_EXTRUDER_FLOW_LIMIT(self, gcmd):
         max_flow = gcmd.get_float("MAX_FLOW", None, minval=0.0)
+        steady_flow = gcmd.get_float("STEADY_FLOW", None, minval=0.0)
+        peak_flow = gcmd.get_float("PEAK_FLOW", None, minval=0.0)
+        capacity = gcmd.get_float("CAPACITY", None, minval=0.0)
+        reset_reserve = gcmd.get_int("RESET_RESERVE", 0, minval=0, maxval=1)
+        new_steady = (
+            steady_flow
+            if steady_flow is not None
+            else getattr(self, "melt_zone_steady_flow", 0.0)
+        )
+        new_peak = (
+            peak_flow
+            if peak_flow is not None
+            else getattr(self, "melt_zone_peak_flow", 0.0)
+        )
+        if new_steady > 0.0 and new_peak > 0.0 and new_peak < new_steady:
+            raise gcmd.error("PEAK_FLOW must be >= STEADY_FLOW")
         if max_flow is not None:
             self.max_extrude_flow = max_flow
-        gcmd.respond_info(
-            "Extruder '%s': max_extrude_flow=%.3f mm^3/s"
-            % (self.name, self.max_extrude_flow)
+        if steady_flow is not None:
+            self.melt_zone_steady_flow = steady_flow
+        if peak_flow is not None:
+            self.melt_zone_peak_flow = peak_flow
+        if capacity is not None:
+            old_cap = getattr(self, "melt_zone_capacity_mm3", 0.0)
+            self.melt_zone_capacity_mm3 = capacity
+            if old_cap <= 0.0 and capacity > 0.0:
+                self._melt_reserve_mm3 = capacity
+            else:
+                self._melt_reserve_mm3 = min(
+                    capacity, getattr(self, "_melt_reserve_mm3", capacity)
+                )
+        if reset_reserve:
+            self.reset_melt_zone_state()
+        msg = "Extruder '%s': max_extrude_flow=%.3f mm^3/s" % (
+            self.name,
+            self.max_extrude_flow,
         )
+        if self._melt_zone_enabled():
+            msg += (
+                " melt_zone_steady=%.3f melt_zone_peak=%.3f"
+                " melt_zone_capacity=%.2f mm^3 (reserve=%.2f mm^3)"
+                % (
+                    self.melt_zone_steady_flow,
+                    max(self.melt_zone_steady_flow, self.melt_zone_peak_flow),
+                    self.melt_zone_capacity_mm3,
+                    getattr(self, "_melt_reserve_mm3", self.melt_zone_capacity_mm3),
+                )
+            )
+        gcmd.respond_info(msg)
 
 
 # Dummy extruder class used when a printer has no extruder at all

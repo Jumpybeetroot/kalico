@@ -398,7 +398,74 @@ class ControlMPC:
     def get_type(self):
         return "mpc"
 
+    def get_thermal_margin(
+        self, eventtime=None, droop_deadband_c=0.5, droop_full_c=5.0
+    ):
+        """Return thermal headroom snapshot for dynamic melt-zone flow limiting.
+
+        Returns a dict containing:
+          - valid (bool): True when MPC is calibrated and target_temp > 0.
+          - margin (float in [0, 1]): 1.0 = full burst headroom, 0.0 = depleted.
+          - block_droop_c (float): max(0, target_temp - state_block_temp).
+          - power_headroom_w (float): max(0, heater_max_power - last_loss_ambient).
+          - steady_power_flow_mm3_s (float | None): heater power-limited steady flow.
+        """
+        if not self.is_valid():
+            return {
+                "valid": False,
+                "margin": 1.0,
+                "block_droop_c": 0.0,
+                "power_headroom_w": 0.0,
+                "steady_power_flow_mm3_s": None,
+            }
+        t_now = eventtime
+        if t_now is None:
+            reactor = getattr(self.heater, "reactor", None)
+            t_now = (
+                reactor.monotonic() if reactor is not None else self.last_temp_time
+            )
+        target_temp = 0.0
+        get_temp = getattr(self.heater, "get_temp", None)
+        if callable(get_temp):
+            target_temp = float(get_temp(t_now)[1])
+        else:
+            target_temp = float(getattr(self.heater, "target_temp", 0.0))
+        if target_temp <= 0.0:
+            return {
+                "valid": False,
+                "margin": 1.0,
+                "block_droop_c": 0.0,
+                "power_headroom_w": 0.0,
+                "steady_power_flow_mm3_s": None,
+            }
+        droop = max(0.0, target_temp - self.state_block_temp)
+        span = max(float(droop_full_c), 1e-3)
+        excess_droop = max(0.0, droop - max(float(droop_deadband_c), 0.0))
+        margin = max(0.0, min(1.0, 1.0 - excess_droop / span))
+
+        loss_amb = max(0.0, self.last_loss_ambient)
+        power_headroom = max(0.0, self.heater_max_power - loss_amb)
+        fil_temp = self.filament_temp(t_now, self.state_ambient_temp)
+        dT_melt = max(1.0, self.state_block_temp - fil_temp)
+        radius = 0.5 * self.const_filament_diameter
+        fil_area = math.pi * radius * radius
+        steady_power_flow = None
+        if fil_area > 1e-9 and self.const_filament_cross_section_heat_capacity > 0.0:
+            energy_per_mm3 = (
+                self.const_filament_cross_section_heat_capacity / fil_area
+            ) * dT_melt
+            if energy_per_mm3 > 1e-9:
+                steady_power_flow = power_headroom / energy_per_mm3
+        return {
+            "valid": True,
+            "margin": margin,
+            "block_droop_c": droop,
+            "power_headroom_w": power_headroom,
+            "steady_power_flow_mm3_s": steady_power_flow,
+        }
+
     def get_status(self, eventtime):
+        tm = self.get_thermal_margin(eventtime)
         return {
             "temp_block": self.state_block_temp,
             "temp_sensor": self.state_sensor_temp,
@@ -409,6 +476,7 @@ class ControlMPC:
             "filament_temp": self.filament_temp_src,
             "filament_heat_capacity": self.const_filament_heat_capacity,
             "filament_density": self.const_filament_density,
+            "thermal_margin": tm["margin"],
         }
 
 

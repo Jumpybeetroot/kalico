@@ -28,12 +28,17 @@ struct pressure_advance_params {
         struct {
             double linear_advance, nonlinear_offset, linearization_velocity;
         };
+        struct {
+            double power_law_advance, power_law_exponent, power_law_velocity;
+        };
         double params[3];
     };
     double active_print_time;
     pressure_advance_func pa_func;
     struct list_node node;
 };
+
+#define PA_POWER_LAW_EPS_FRAC 0.05
 
 static const double pa_smoother_coeffs[] = {15./8., 0., -15., 0., 30.};
 
@@ -187,6 +192,24 @@ pressure_advance_recipr_model_func(double position, double pa_velocity
     return position;
 }
 
+double __visible
+pressure_advance_power_law_model_func(double position, double pa_velocity
+                                      , struct pressure_advance_params *pa_params)
+{
+    double k0 = pa_params->power_law_advance;
+    if (!k0 || pa_velocity == 0.)
+        return position;
+    double n = pa_params->power_law_exponent;
+    double v_ref = pa_params->power_law_velocity;
+    if (n == 1. || v_ref <= 0.)
+        return position + k0 * pa_velocity;
+    double v_eps = PA_POWER_LAW_EPS_FRAC * v_ref;
+    double v_eps2 = v_eps * v_eps;
+    double ratio = (pa_velocity * pa_velocity + v_eps2)
+                   / (v_ref * v_ref + v_eps2);
+    return position + k0 * pa_velocity * pow(ratio, 0.5 * (n - 1.));
+}
+
 static double
 pa_model_integrate(struct list_head *pa_list, double print_time
                    , const struct smoother *sm, double e_pos, double pa_vel)
@@ -328,15 +351,18 @@ extruder_set_pressure_advance(struct stepper_kinematics *sk, double print_time
                 first_pa, node);
         if (next_pa->active_print_time >= cleanup_time) break;
         list_del(&first_pa->node);
+        free(first_pa);
         first_pa = next_pa;
     }
 
-    es->time_offset = time_offset;
-    extruder_note_generation_time(es);
+    if (es->time_offset != time_offset) {
+        es->time_offset = time_offset;
+        extruder_note_generation_time(es);
+    }
 
     struct pressure_advance_params *last_pa = list_last_entry(
             &es->pa_list, struct pressure_advance_params, node);
-    if (n_params < 0 || n_params > ARRAY_SIZE(last_pa->params))
+    if (n_params < 0 || (size_t)n_params > ARRAY_SIZE(last_pa->params))
         return;
     size_t param_size = n_params * sizeof(params[0]);
     if (last_pa->pa_func == func &&

@@ -573,3 +573,22 @@ These sensors are popular but have limitations:
 - Cannot communicate reset events to the MCU, hiding electrical faults
 - HX717 (320 Hz) strongly preferred over HX711 (80 Hz) for probing; limit HX711 probing speed to 2 mm/s
 - HX711 Sample rate is hardware-configured, not software-configurable; 10 SPS versions must be rewired for 80 SPS
+
+### Automated Pressure Advance Calibration (`[pa_loadcell_calibrate]`)
+
+Printers with an inline hotend or toolhead `[load_cell]` / `[load_cell_probe]` (such as HX717 at 320 Hz or ADS131M02 at 500 Hz) can run automated pulse-response pressure advance calibration via `[pa_loadcell_calibrate]` and the `PA_LOADCELL_CALIBRATE` command:
+
+```ini
+[pa_loadcell_calibrate]
+load_cell: load_cell_probe
+mode: fall           # fall (slow-down area=0), area (rise+fall balance=0), or edge (no-dip threshold)
+method: push         # push (stationary 1 ms Klipper-PA emulation) or line (reciprocating XY line)
+fast_flow: 12.0      # mm^3/s
+slow_flow: 1.8       # mm^3/s
+cycles: 10
+max_values: 7
+reuse_hours: 6.0     # optional TTL cache for PRINT_START auto-PA (catches filament moisture drift)
+fail_pa: 0.02        # safe fallback when APPLY=1 encounters a poor grade or sensor error
+```
+
+Run `PA_LOADCELL_CALIBRATE [MODE=fall|area|edge] [METHOD=push|line] [FAST_FLOW=<mm^3/s>] [FILAMENT="<name>"] [APPLY=0|1] [APPLY_TIME_OFFSET=0|1] [REUSE_HOURS=<h>]`. The module cancels linear baseline drift between consecutive slow legs, reports separate deceleration (`pull`) and acceleration (`push`) PA estimates, their asymmetry %, and the 10% edge crossing lag (`timing_offset_s`) for Kalico's `pressure_advance_time_offset`. Use `PA_LOADCELL_CACHE_CLEAR` to clear cached entries.
