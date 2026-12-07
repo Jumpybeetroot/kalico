@@ -594,6 +594,8 @@ Between grid points the map interpolates belt compliance (`1/f²`), which is wha
 
 `residual_spread` is your estimate of what the map leaves: measurement resolution, interpolation between points, and drift with temperature and belt tension. The [pre-print belt-frequency check](#pre-print-belt-frequency-check-belt_frequency_check) catches drift at one position.
 
+**Chamber-temperature compensation (`f_b(T_chamber)`).** Enclosed chambers soften EPDM/fiberglass belts as temperature rises (typically `-0.10` to `-0.25%/°C`, or `-4%` to `-10%` from 25 °C to 65 °C). `[belt_frequency_map]` optionally scales the active grid uniformly per axis via `f_b(x, y, T) = f_b(x, y, T_ref) * clamp(1 + alpha_T * (T - T_ref), 1 - s_max, 1 + s_max)` using `chamber_sensor`, `reference_temp` (default `25.0 °C`), `freq_temp_coeff_x/y` (default `0.0` = off), `max_temp_shift_pct` (default `15.0%`), and `min_update_delta_c` (default `2.0 °C`). Run `BELT_TEMP_CALIBRATE STAGE=COLD` at ambient and `BELT_TEMP_CALIBRATE STAGE=HOT APPLY=1 SAVE=1` after heat-soaking (minimum `10 °C` delta) to fit `freq_temp_coeff_x/y` automatically, and call `BELT_FREQUENCY_MAP UPDATE_TEMP=1` in your print-start macro after chamber soak.
+
 **Smoothing window.** `smooth_flatness` takes its window as an option, in belt periods (default 0.70, range 0.30 to 1.50):
 
 ```
@@ -665,8 +667,16 @@ The allowed drift is the smoother's robust band (`±5%` single-zero, `±12.3%` d
 
 The reference is the peak this sweep measured, not the configured smoother frequency: on a closed-loop drive the measured peak is the coupled servo+belt mode, which reads lower than the locked-rotor frequency the smoothers are tuned to. Re-run `SAVE=1` after changing servo gains, belts or tension.
 
+### Guided Commissioning, Semantic Post-Processing & Melt-Zone Extrusion
+
+- **Guided Dual-Ouroboros Commissioning (`[awd_commission]` & `scripts/awd_commission_fit.py`):** Four staged G-code commands (`AWD_COMMISSION_CHECK` → `AWD_COMMISSION_COGGING` → `AWD_COMMISSION_FIT` → `AWD_COMMISSION_REPORT`) verify hardware/SPI/ISR headroom, fit Coulomb+viscous friction, `2f/4f/50f/100f/200f` cogging harmonics, and 6-parameter `PlannedLoad` dynamics, synthesize a 5-point Q3.29-validated `BIQUAD_T` notch under the strict 3.5 A vector burst-current invariant, and write `awd_calibrated.cfg` + a 5-minute verification print coupon (`--coupon`). See [`docs/AWD_COMMISSIONING.md`](docs/AWD_COMMISSIONING.md).
+- **Semantic G-code Post-Processor (`scripts/kalico_gcode_postprocess.py`):** Standard-library-only slicer post-processor for OrcaSlicer, Bambu Studio, PrusaSlicer, SuperSlicer, and Cura that maps `;TYPE:` comments to transition-only `SET_PRINT_FEATURE` (or `SET_VELOCITY_LIMIT`) corner-deviation profiles, fits coplanar `G2`/`G3` arcs with exact `< 1e-9 mm` extrusion conservation for Track 5C `shaper_pre_expand`, and injects CPAP `M106` pre-spool lookahead before overhangs and bridges. See [`docs/KALICO_POSTPROCESSOR.md`](docs/KALICO_POSTPROCESSOR.md).
+- **Nonlinear `power_law` Pressure Advance & Dynamic Melt-Chamber Flow Cap (`[extruder]` + `[control_mpc]`):** Set `pressure_advance_model: power_law` (`power_law_exponent` in `(0.2, 1.0]`, `linearization_velocity` default `5.0 mm/s`) for $C^1$-smooth shear-thinning PA (`E_pa(v) = k_0 v ((v^2 + v_ε^2)/(v_ref^2 + v_ε^2))^{(n-1)/2}`, exact linear limit at `n = 1.0`). Pair with `melt_zone_steady_flow`, `melt_zone_peak_flow`, and `melt_zone_capacity_mm3` (and runtime `SET_EXTRUDER_FLOW_LIMIT`) to allow short high-flow bursts from the melt-chamber thermal reservoir while smoothly capping sustained extrusion against `[control_mpc]` thermal margin (`get_thermal_margin()`).
+
 ## Project Structure
-* **`klippy/extras/belt_frequency_check.py`** — `BELT_FREQUENCY_CHECK`: pre-print belt-frequency drift check against the active smoother's robust band.
+* **`klippy/extras/awd_commission.py`** / **`scripts/awd_commission_fit.py`** — Staged Dual-Ouroboros commissioning suite, offline fitter, and 5-minute verification coupon generator ([`docs/AWD_COMMISSIONING.md`](docs/AWD_COMMISSIONING.md)).
+* **`scripts/kalico_gcode_postprocess.py`** — Zero-dependency slicer post-processor for `;TYPE:` feature profiles, `G2`/`G3` arc fitting, and CPAP pre-spool lookahead ([`docs/KALICO_POSTPROCESSOR.md`](docs/KALICO_POSTPROCESSOR.md)).
+* **`klippy/extras/belt_frequency_check.py`** — `BELT_FREQUENCY_CHECK` & `BELT_TEMP_CALIBRATE`: pre-print belt-frequency drift check and two-point chamber-temperature coefficient calibration.
 * **`klippy/extras/tmc4671_sync.py`** — Klipper Python module. Parses the `[tmc4671_sync ...]` config, validates OIDs, computes the trajectory decimation, and dispatches the C-level sync configuration / start / stop / pause / resume commands.
 * **`klippy/extras/kalico_follower_stepper.py`** — Optional follower stepper wrapper. Registers the follower MCU stepper under its normal name while allowing `tmc4671_sync.py` to unlink its trapq during active sync.
 * **`src/tmc4671_sync.c`** — MCU C-module. Owns `TIM6_DAC_IRQHandler` (the hardware-timer ISR), the torque mirror, the decimated trajectory loop, the mode-second safety clamp, the following-error E-stop, and the per-fire `timer_read_time()` instrumentation used by `DUMP_SYNC`.

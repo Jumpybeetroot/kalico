@@ -1172,6 +1172,17 @@ filament_diameter:
 #   within this melt-capacity limit without reducing acceleration or
 #   travel speeds. May be changed at runtime via
 #   SET_EXTRUDER_FLOW_LIMIT. Default is 0.0 (disabled).
+#melt_zone_steady_flow: 0.0
+#melt_zone_peak_flow: 0.0
+#melt_zone_capacity_mm3: 0.0
+#   Optional dynamic melt-chamber thermal reservoir flow cap (in mm^3/s
+#   and mm^3). When melt_zone_steady_flow and melt_zone_capacity_mm3 are
+#   positive, short extrusion bursts may run up to melt_zone_peak_flow
+#   while depleting the reservoir, then smoothly taper to
+#   melt_zone_steady_flow (and scale burst headroom with [control_mpc]
+#   thermal margin when MPC is active). Runtime updates via
+#   SET_EXTRUDER_FLOW_LIMIT STEADY_FLOW=... PEAK_FLOW=... CAPACITY=....
+#   Default is 0.0 (disabled).
 #max_extrude_only_distance: 50.0
 #   Maximum length (in mm of raw filament) that a retraction or
 #   extrude-only move may have. If a retraction or extrude-only move
@@ -1197,6 +1208,16 @@ filament_diameter:
 #   smoother extruder movements. This parameter may not exceed 200ms.
 #   This setting only applies if pressure_advance is non-zero. The
 #   default is 0.040 (40 milliseconds).
+#pressure_advance_model: linear
+#   Pressure advance model: "linear" (default), "tanh", "recipr", or
+#   "power_law" (C^1-smooth regularized shear-thinning power-law model
+#   E_pa(v) = k0 * v * ((v^2 + v_eps^2) / (v_ref^2 + v_eps^2))^((n-1)/2)).
+#power_law_exponent: 1.0
+#   Shear-thinning exponent n in (0.2, 1.0] for pressure_advance_model:
+#   power_law (1.0 reduces identically to linear PA). Default is 1.0.
+#linearization_velocity: 5.0
+#   Reference extruder velocity v_ref (in mm/s) for power_law PA where
+#   E_pa(v_ref) = pressure_advance * v_ref. Default is 5.0.
 #
 # The remaining variables describe the extruder heater.
 heater_pin:
@@ -2668,6 +2689,25 @@ freq_y:
 #   Optional explicit row-major grid of CoreXY off-diagonal coupling
 #   ratios sigma(x, y) (same dimensions as freq_x / freq_y, entries in
 #   [-0.95, 0.95]), overriding corexy_cross_coupling_gain.
+#chamber_sensor:
+#   Optional temperature sensor object name (e.g.,
+#   "temperature_sensor chamber") used for chamber-temperature belt
+#   frequency compensation f_b(x, y, T) = f_b(x, y, T_ref) *
+#   clamp(1 + alpha_T * (T - T_ref), 1 - s_max, 1 + s_max).
+#reference_temp: 25.0
+#   Reference chamber temperature T_ref (in deg C) at which freq_x and
+#   freq_y were measured. Default is 25.0.
+#freq_temp_coeff_x: 0.0
+#freq_temp_coeff_y: 0.0
+#   Fractional belt-frequency temperature coefficient alpha_T (in 1/deg C,
+#   e.g., -0.0015 for -0.15%/C). Calibrate via BELT_TEMP_CALIBRATE and
+#   apply via BELT_FREQUENCY_MAP UPDATE_TEMP=1. Default is 0.0 (disabled).
+#max_temp_shift_pct: 15.0
+#   Safety clamp on maximum +/- percentage thermal frequency shift.
+#   Default is 15.0.
+#min_update_delta_c: 2.0
+#   Minimum chamber temperature change (in deg C) required before live
+#   UPDATE_TEMP=1 refreshes the active smoother map. Default is 2.0.
 ```
 
 ### [belt_ring_test]
@@ -2736,6 +2776,38 @@ Pre-print belt frequency drift check (requires a
 #on_fail: error
 #   "error" aborts the running macro when the drift is out of range;
 #   "warn" only reports it.
+#   This section also registers BELT_TEMP_CALIBRATE (STAGE=COLD /
+#   STAGE=HOT) for two-point chamber-temperature coefficient calibration.
+```
+
+### [awd_commission]
+
+Guided Dual-Ouroboros AWD commissioning suite (`AWD_COMMISSION_CHECK`,
+`AWD_COMMISSION_COGGING`, `AWD_COMMISSION_FIT`,
+`AWD_COMMISSION_REPORT`). See [AWD_COMMISSIONING.md](AWD_COMMISSIONING.md).
+
+```
+[awd_commission]
+#sync_objects:
+#   Comma-separated list of [tmc4671_sync] object names to commission.
+#   Omit to auto-discover all configured [tmc4671_sync] objects.
+#output_dir: /tmp
+#output_cfg_name: awd_calibrated.cfg
+#   Destination directory and filename for the generated calibration
+#   override file.
+#rotation_distance: 40.0
+#kt_nm_per_a: 0.1556
+#run_current: 2.5
+#motor_burst_current_ma: 3500.0
+#current_scale_ma_lsb: 1.272
+#motors_per_belt: 2
+#mass_x_kg: 0.204
+#mass_y_kg: 0.717
+#rotor_inertia_kg_m2: 0.0000082
+#kinematics: corexy
+#notch_q: 2.0
+#notch_depth_db: -12.0
+#pwm_freq_hz: 25000.0
 ```
 
 ### [board_pins]

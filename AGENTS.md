@@ -23,11 +23,12 @@ For detailed simulator studies, trade-off tables, and multi-mode smoother analys
 | `src/spicmds.c`, `src/stepper.c` | `spidev_transfer_tmc4671_read()` (500 ns post-address pause), `kalico_spi_active` collision counter, `awd_absolute_target_position_ptr`. |
 | `klippy/extras/tmc4671_sync.py`, `tmc4671_ff_table.py`, `kalico_follower_stepper.py` | Host `[tmc4671_sync]`, Follower trapq unlink/relink, SPI pause/resume wrappers, host feedforward table generator (`PlannedLoad`, `FFTableGenerator`, `FFTableSender`), `SYNC_START`/`STOP`/`TUNE`/`DUMP_SYNC`/`SPI_TEST`. |
 | `klippy/extras/tmc4671*.py`, `foc_motor.py` | Modular TMC4671 FOC driver (`andrewmcgr/tmc-4671` `8f2953e7`) with AWD `get_spi_oid()`, zero-SPI `get_status()`, named-register biquad writes, and `wait_moves()`. |
-| `klippy/chelper/{itersolve.c,kin_shaper.c,trapq.c}` | `itersolve_sample_positions()`, map-scaled belt-stretch smoother & zero-stop $C^2$ shaper crossfade, and `trapq_append_asymmetric()` for asymmetric accel/decel & velocity-tapered ramps. |
+| `klippy/chelper/{itersolve.c,kin_shaper.c,kin_extruder.c,trapq.c}` | `itersolve_sample_positions()`, map-scaled belt-stretch smoother & zero-stop $C^2$ shaper crossfade, $C^1$ regularized `power_law` PA kernel, and `trapq_append_asymmetric()` for asymmetric accel/decel & velocity-tapered ramps. |
 | `klippy/extras/{shaper_defs,shaper_calibrate,usable_accel,extruder_smoother}.py` | `smooth_flatness{,_zvd,_ei}`, `INPUT_SMOOTHERS`, `INVERSE_MODEL_SMOOTHERS`, `freq_spread` worst-case scoring, `USABLE_ACCEL=1` report, exact physical nozzle kernels. |
-| `klippy/extras/{belt_frequency_map,belt_frequency_check,belt_ring_test,ring_analysis}.py` | Bilinear `1/f²` bed belt-frequency map, pre-print drift check, `CORNER_RING_TEST`, `BELT_STRETCH_CALIBRATE`, ring fitting, mode split, `second_mode_share`. |
+| `klippy/extras/{belt_frequency_map,belt_frequency_check,belt_ring_test,ring_analysis}.py` | Bilinear `1/f²` bed belt-frequency map + chamber-temperature compensation (`f_b(T_chamber)`, `BELT_TEMP_CALIBRATE`), pre-print drift check, `CORNER_RING_TEST`, `BELT_STRETCH_CALIBRATE`, ring fitting, mode split, `second_mode_share`. |
+| `klippy/extras/awd_commission.py`, `scripts/{awd_commission_fit,kalico_gcode_postprocess}.py` | Guided Dual-Ouroboros commissioning (`AWD_COMMISSION_CHECK/COGGING/FIT/REPORT` + 5-min verification coupon) and stdlib-only semantic G-code post-processor (`;TYPE:` → `SET_PRINT_FEATURE`, `G2`/`G3` arc fitting, CPAP `M106` pre-spool). |
 | `scripts/{sim_awd_corexy,analyze_awd_resonances,analyze_belt_modes}.py` | 25 kHz coupled AWD physics + compiled C simulator (`--damping/--machines/--stretch/--feedforward/--chain/--paths/--second-mode/--kv-bench/--shaped-corner-bench/--track5c-bench`), `TEST_RESONANCES` CSV & dual-accelerometer mode analyzers. |
-| `config/example-awd-ouroboros.cfg`, `test/test_*.py` | Dual-Ouroboros template config; host Python + `-Wall -Wextra -Werror` C-compiled ISR/chelper test suites (`test_track5c_arc_pre_expand`, `test_shaped_corner`, `test_asymmetric_taper_planner`, `test_tmc4671_*`, `test_smooth_flatness`, `test_awd_host_boot`, `test_belt_*`, `test_usable_accel`, `test_ring_analysis`, `test_sim_*`). |
+| `config/example-awd-ouroboros.cfg`, `test/test_*.py` | Dual-Ouroboros template config; host Python + `-Wall -Wextra -Werror` C-compiled ISR/chelper test suites (`test_track5c_arc_pre_expand`, `test_shaped_corner`, `test_asymmetric_taper_planner`, `test_tmc4671_*`, `test_smooth_flatness`, `test_awd_host_boot`, `test_awd_commission`, `test_belt_*`, `test_kalico_gcode_postprocess`, `test_nonlinear_pa_and_thermal_flow`, `test_pa_loadcell_and_kin_extruder`, `test_usable_accel`, `test_ring_analysis`, `test_sim_*`). |
 
 ---
 
@@ -100,7 +101,9 @@ For detailed simulator studies, trade-off tables, and multi-mode smoother analys
     test/test_feature_accel.py test/test_tmc4671_*.py test/test_smooth_flatness.py \
     test/test_awd_host_boot.py test/test_belt_*.py test/test_usable_accel.py \
     test/test_ring_analysis.py test/test_sim_*.py test/test_convex_smoother.py \
-    test/test_cpap_lookahead.py -v
+    test/test_cpap_lookahead.py test/test_pa_loadcell_and_kin_extruder.py \
+    test/test_awd_commission.py test/test_kalico_gcode_postprocess.py \
+    test/test_nonlinear_pa_and_thermal_flow.py -v
 
 # 2. Pre-hardware PrintSim SIL/FIL + real-klippy Motion-Planner A/B Pareto Gate (requires ../printsim)
 python3 scripts/run_printsim_sil_gate.py --fleet --html /tmp/kalico_planner_ab.html
@@ -112,7 +115,9 @@ python3 scripts/run_printsim_sil_gate.py --fleet --html /tmp/kalico_planner_ab.h
     klippy/extras/belt_*.py klippy/extras/ring_analysis.py klippy/extras/input_shaper.py \
     klippy/extras/feature_accel.py klippy/extras/firmware_retraction.py \
     klippy/extras/gcode_arcs.py klippy/extras/control_mpc.py \
+    klippy/extras/pa_loadcell_calibrate.py klippy/extras/awd_commission.py \
     klippy/extras/heaters.py scripts/sim_awd_corexy.py scripts/analyze_*.py \
+    scripts/awd_commission_fit.py scripts/kalico_gcode_postprocess.py \
     scripts/run_printsim_sil_gate.py
 git diff --check
 ```
