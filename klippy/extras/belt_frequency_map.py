@@ -15,6 +15,17 @@ frequency they are given. This object holds a measured grid and serves it:
 * to ``SHAPER_CALIBRATE USABLE_ACCEL=1``, as the frequency error that is left
   (``residual_spread``) and the spread of an unmapped bed.
 
+Optional chamber-temperature compensation (off by default) scales the map
+uniformly per axis via::
+
+    f_b(x, y, T) = f_b(x, y, T_ref) * clamp(1 + alpha_T * (T - T_ref),
+                                            1 - s_max, 1 + s_max)
+
+where ``freq_temp_coeff_x`` / ``freq_temp_coeff_y`` are fractional frequency
+shifts per deg C (e.g. ``-0.0015`` = -0.15%/C, or -6.0% over 25->65 C),
+``reference_temp`` is ``T_ref`` (default 25.0 C), and ``max_temp_shift_pct``
+clamps the shift magnitude (default 15.0%).
+
     [belt_frequency_map]
     x_points: 30, 150, 270
     y_points: 30, 150, 270
@@ -25,10 +36,18 @@ frequency they are given. This object holds a measured grid and serves it:
              96.2,  98.7,  96.0,
             101.4, 103.8, 101.6
     #residual_spread: 0.03          # belt frequency error the map leaves
+    #chamber_sensor: temperature_sensor chamber
+    #reference_temp: 25.0
+    #freq_temp_coeff_x: -0.0015     # fractional shift per deg C (-0.15%/C)
+    #freq_temp_coeff_y: -0.0015
+    #max_temp_shift_pct: 15.0       # +/- safety clamp on thermal shift
+    #min_update_delta_c: 2.0        # hysteresis deadband for live updates
 
 Measure each point with ``TEST_RESONANCES`` / ``SHAPER_CALIBRATE`` at that bed
 position (``scripts/analyze_awd_resonances.py`` reads a 3x3 set).
 """
+
+import math
 
 MAX_POINTS = 8      # klippy/chelper/kin_shaper.c STRETCH_MAP_MAX
 DEFAULT_RESIDUAL_SPREAD = 0.03
@@ -36,7 +55,47 @@ DEFAULT_PHYSICS_GRID_POINTS = 5
 DEFAULT_BELT_MARGIN_FRAC = 0.25
 DEFAULT_BELT_FIXED_SPAN_MM = 31.0
 MAX_CROSS_COUPLING = 0.95
+DEFAULT_REFERENCE_TEMP = 25.0
+DEFAULT_MAX_TEMP_SHIFT_PCT = 15.0
+DEFAULT_MIN_UPDATE_DELTA_C = 2.0
+MAX_TEMP_SHIFT_PCT_LIMIT = 50.0
+MAX_TEMP_COEFF_ABS = 0.05  # +/-5%/C sanity bound
 AXES = ("x", "y")
+
+
+def calc_temp_freq_scale(temp_c, reference_temp, coeff,
+                         max_shift_pct=DEFAULT_MAX_TEMP_SHIFT_PCT):
+    """Belt frequency scale factor at chamber temperature ``temp_c``.
+
+    Computes ``clamp(1 + coeff * (temp_c - reference_temp), 1 - s_max, 1 + s_max)``
+    where ``coeff`` is fractional frequency shift per deg C (e.g. ``-0.0015``
+    for -0.15%/C) and ``s_max = max_shift_pct / 100.0``.
+    Returns ``1.0`` when ``temp_c is None`` or ``coeff == 0.0``.
+    """
+    ref = float(reference_temp)
+    if not math.isfinite(ref):
+        raise ValueError("reference_temp must be finite")
+    c = float(coeff)
+    if not math.isfinite(c) or abs(c) > MAX_TEMP_COEFF_ABS:
+        raise ValueError(
+            "freq_temp_coeff must be finite and within +/-%.3f /C"
+            % (MAX_TEMP_COEFF_ABS,))
+    max_pct = float(max_shift_pct)
+    if (not math.isfinite(max_pct)
+            or not (0.0 <= max_pct <= MAX_TEMP_SHIFT_PCT_LIMIT)):
+        raise ValueError(
+            "max_temp_shift_pct must be in [0.0, %.1f]"
+            % (MAX_TEMP_SHIFT_PCT_LIMIT,))
+    if temp_c is None:
+        return 1.0
+    t = float(temp_c)
+    if not math.isfinite(t):
+        raise ValueError("temperature must be finite")
+    if c == 0.0:
+        return 1.0
+    s_max = max_pct / 100.0
+    raw = 1.0 + c * (t - ref)
+    return max(1.0 - s_max, min(1.0 + s_max, raw))
 
 
 def calc_corexy_branch_asymmetry(x_mm, y_mm, x_min, x_max, y_min, y_max,
@@ -324,7 +383,12 @@ class BeltFrequencyGrid:
                  corexy_cross_coupling_gain=0.0,
                  belt_fixed_span_mm=DEFAULT_BELT_FIXED_SPAN_MM,
                  cross_xy=None,
-                 x_bounds=None, y_bounds=None):
+                 x_bounds=None, y_bounds=None,
+                 reference_temp=DEFAULT_REFERENCE_TEMP,
+                 freq_temp_coeff_x=0.0,
+                 freq_temp_coeff_y=0.0,
+                 max_temp_shift_pct=DEFAULT_MAX_TEMP_SHIFT_PCT,
+                 min_update_delta_c=DEFAULT_MIN_UPDATE_DELTA_C):
         self.xs = [float(v) for v in xs]
         self.ys = [float(v) for v in ys]
         self.freqs = {"x": [float(v) for v in freq_x],
@@ -377,21 +441,114 @@ class BeltFrequencyGrid:
             if any(v != 0.0 for v in vals):
                 self._cross_xy = vals
 
+        # Chamber-temperature frequency scaling (opt-in; disabled when coeffs == 0)
+        ref_t = float(reference_temp)
+        cx = float(freq_temp_coeff_x)
+        cy = float(freq_temp_coeff_y)
+        max_pct = float(max_temp_shift_pct)
+        min_delta = float(min_update_delta_c)
+        calc_temp_freq_scale(None, ref_t, cx, max_pct)
+        calc_temp_freq_scale(None, ref_t, cy, max_pct)
+        if not math.isfinite(min_delta) or min_delta < 0.0:
+            raise ValueError("min_update_delta_c must be non-negative and finite")
+        self.reference_temp = ref_t
+        self.freq_temp_coeff = {"x": cx, "y": cy}
+        self.max_temp_shift_pct = max_pct
+        self.min_update_delta_c = min_delta
+        self.current_temp = None
+        self._temp_scale = {"x": 1.0, "y": 1.0}
+
+    def has_temp_compensation(self):
+        """True when either axis has a non-zero temperature coefficient."""
+        return (self.freq_temp_coeff["x"] != 0.0
+                or self.freq_temp_coeff["y"] != 0.0)
+
+    def _recompute_temp_scales(self):
+        for axis in AXES:
+            self._temp_scale[axis] = calc_temp_freq_scale(
+                self.current_temp,
+                self.reference_temp,
+                self.freq_temp_coeff[axis],
+                self.max_temp_shift_pct,
+            )
+
+    def get_temp_scale(self, axis):
+        """Active belt-frequency multiplier for ``axis`` (1.0 when unscaled)."""
+        if axis not in self._temp_scale:
+            raise ValueError("Unsupported axis '%s'" % (axis,))
+        return self._temp_scale[axis]
+
+    def should_update_temperature(self, temp_c, force=False):
+        """True when ``temp_c`` exceeds ``min_update_delta_c`` from the last
+        applied temperature (or ``reference_temp`` before first update)."""
+        if temp_c is None:
+            return self.current_temp is not None
+        t = float(temp_c)
+        if not math.isfinite(t):
+            raise ValueError("temperature must be finite")
+        if force:
+            return True
+        baseline = (self.current_temp if self.current_temp is not None
+                    else self.reference_temp)
+        return abs(t - baseline) >= self.min_update_delta_c
+
+    def set_temperature(self, temp_c, force=False):
+        """Apply chamber temperature ``temp_c`` (deg C) to the map.
+
+        Passing ``None`` resets to the reference temperature (scale 1.0).
+        Subsequent calls within ``min_update_delta_c`` of the previously
+        applied temperature are ignored unless ``force=True``.
+        Returns True if the stored temperature/scale was updated.
+        """
+        if temp_c is None:
+            changed = (self.current_temp is not None
+                       or self._temp_scale["x"] != 1.0
+                       or self._temp_scale["y"] != 1.0)
+            self.current_temp = None
+            self._temp_scale = {"x": 1.0, "y": 1.0}
+            return changed
+        t = float(temp_c)
+        if not math.isfinite(t):
+            raise ValueError("temperature must be finite")
+        if (self.current_temp is not None and not force
+                and abs(t - self.current_temp) < self.min_update_delta_c):
+            return False
+        self.current_temp = t
+        self._recompute_temp_scales()
+        return True
+
+    def set_temp_coeffs(self, coeff_x=None, coeff_y=None, reference_temp=None):
+        """Update temperature coefficients (and optionally ``reference_temp``)
+        and recompute active scales."""
+        new_ref = (self.reference_temp if reference_temp is None
+                   else float(reference_temp))
+        new_cx = (self.freq_temp_coeff["x"] if coeff_x is None
+                  else float(coeff_x))
+        new_cy = (self.freq_temp_coeff["y"] if coeff_y is None
+                  else float(coeff_y))
+        calc_temp_freq_scale(None, new_ref, new_cx, self.max_temp_shift_pct)
+        calc_temp_freq_scale(None, new_ref, new_cy, self.max_temp_shift_pct)
+        self.reference_temp = new_ref
+        self.freq_temp_coeff["x"] = new_cx
+        self.freq_temp_coeff["y"] = new_cy
+        self._recompute_temp_scales()
+
     def get_points(self):
         return list(self.xs), list(self.ys)
 
     def get_freq(self, axis, x, y):
         """Belt frequency (Hz) of ``axis`` with the toolhead at (x, y).
 
-        Bilinear in the belt compliance (1 / f^2) between grid points.
+        Bilinear in the belt compliance (1 / f^2) between grid points, then
+        scaled by the active chamber-temperature factor.
         """
         c = bilinear(self.xs, self.ys, self.compliance[axis], x, y)
-        return 1.0 / (c ** 0.5)
+        return (1.0 / (c ** 0.5)) * self._temp_scale[axis]
 
     def get_mid_freq(self, axis):
         """Frequency midway between the lowest and highest grid value."""
         vals = self.freqs[axis]
-        return 0.5 * (min(vals) + max(vals))
+        return 0.5 * (min(vals) + max(vals)) * self._temp_scale[axis]
 
     def get_spread(self, axis):
         """Spread of the grid as a +/- fraction of its mid frequency."""
@@ -402,12 +559,18 @@ class BeltFrequencyGrid:
         return self.residual_spread
 
     def stretch_gains(self, axis, ref_freq):
-        """Per grid point, ``(ref_freq / f_local)^2 - 1`` (row-major).
+        """Per grid point, ``(ref_freq / f_local(T))^2 - 1`` (row-major).
 
         The extra share of the belt-stretch term a smoother tuned to
-        ``ref_freq`` needs at that position.
+        ``ref_freq`` needs at that position and active chamber temperature.
         """
-        return [(ref_freq / f) ** 2 - 1.0 for f in self.freqs[axis]]
+        scale = self._temp_scale[axis]
+        return [(ref_freq / (f * scale)) ** 2 - 1.0 for f in self.freqs[axis]]
+
+    def get_effective_freqs(self, axis):
+        """Row-major grid frequencies scaled to the active chamber temperature."""
+        scale = self._temp_scale[axis]
+        return [f * scale for f in self.freqs[axis]]
 
     def cross_coupling_grid(self):
         """Row-major CoreXY off-diagonal stretch grid sigma(x, y), or None."""
@@ -442,6 +605,29 @@ class BeltFrequencyMap(BeltFrequencyGrid):
             cross_raw = None
         cross_xy = list(cross_raw) if cross_raw is not None else None
 
+        get_opt = getattr(config, "get", None)
+        chamber_sensor = (
+            get_opt("chamber_sensor", None) if get_opt is not None else None
+        )
+        if chamber_sensor is not None:
+            chamber_sensor = str(chamber_sensor).strip() or None
+        self.chamber_sensor_name = chamber_sensor
+        ref_temp = config.getfloat(
+            "reference_temp", DEFAULT_REFERENCE_TEMP,
+            minval=-50.0, maxval=200.0)
+        coeff_x = config.getfloat(
+            "freq_temp_coeff_x", 0.0,
+            minval=-MAX_TEMP_COEFF_ABS, maxval=MAX_TEMP_COEFF_ABS)
+        coeff_y = config.getfloat(
+            "freq_temp_coeff_y", 0.0,
+            minval=-MAX_TEMP_COEFF_ABS, maxval=MAX_TEMP_COEFF_ABS)
+        max_shift_pct = config.getfloat(
+            "max_temp_shift_pct", DEFAULT_MAX_TEMP_SHIFT_PCT,
+            minval=0.0, maxval=MAX_TEMP_SHIFT_PCT_LIMIT)
+        min_delta_c = config.getfloat(
+            "min_update_delta_c", DEFAULT_MIN_UPDATE_DELTA_C,
+            minval=0.0, maxval=100.0)
+
         if self.physics_fit:
             xs, ys, freqs, self.physics_models = self._load_physics_fit(config)
         else:
@@ -458,13 +644,76 @@ class BeltFrequencyMap(BeltFrequencyGrid):
                 self, xs, ys, freqs["x"], freqs["y"], residual,
                 corexy_cross_coupling_gain=cross_gain,
                 belt_fixed_span_mm=fixed_span,
-                cross_xy=cross_xy)
+                cross_xy=cross_xy,
+                reference_temp=ref_temp,
+                freq_temp_coeff_x=coeff_x,
+                freq_temp_coeff_y=coeff_y,
+                max_temp_shift_pct=max_shift_pct,
+                min_update_delta_c=min_delta_c)
         except ValueError as exc:
             raise config.error("[belt_frequency_map]: " + str(exc))
         gcode = self.printer.lookup_object("gcode")
         gcode.register_command(
             "BELT_FREQUENCY_MAP", self.cmd_BELT_FREQUENCY_MAP,
             desc=self.cmd_BELT_FREQUENCY_MAP_help)
+
+    def read_chamber_temp(self):
+        """Read current chamber temperature (deg C) from ``chamber_sensor``."""
+        if not self.chamber_sensor_name:
+            raise ValueError(
+                "[belt_frequency_map]: no chamber_sensor configured; "
+                "pass TEMP=<degC> or configure chamber_sensor")
+        sensor = self.printer.lookup_object(self.chamber_sensor_name, None)
+        if sensor is None:
+            raise ValueError(
+                "[belt_frequency_map]: chamber_sensor '%s' not found"
+                % (self.chamber_sensor_name,))
+        is_faulty = getattr(sensor, "is_adc_faulty", None)
+        if is_faulty is not None and is_faulty():
+            raise ValueError(
+                "[belt_frequency_map]: chamber_sensor '%s' reports ADC fault"
+                % (self.chamber_sensor_name,))
+        get_reactor = getattr(self.printer, "get_reactor", None)
+        reactor = get_reactor() if get_reactor is not None else None
+        eventtime = reactor.monotonic() if reactor is not None else 0.0
+        temp = None
+        get_temp = getattr(sensor, "get_temp", None)
+        if get_temp is not None:
+            res = get_temp(eventtime)
+            temp = res[0] if isinstance(res, (tuple, list)) else res
+        else:
+            get_status = getattr(sensor, "get_status", None)
+            if get_status is not None:
+                st = get_status(eventtime)
+                if isinstance(st, dict) and "temperature" in st:
+                    temp = st["temperature"]
+        if temp is None:
+            raise ValueError(
+                "[belt_frequency_map]: chamber_sensor '%s' does not expose "
+                "get_temp() or status['temperature']"
+                % (self.chamber_sensor_name,))
+        temp_f = float(temp)
+        if not math.isfinite(temp_f) or temp_f <= -273.15:
+            raise ValueError(
+                "[belt_frequency_map]: invalid temperature reading %.3f C "
+                "from '%s'" % (temp_f, self.chamber_sensor_name))
+        return temp_f
+
+    def apply_temperature_update(self, temp_c, force=False, blend_time=None):
+        """Apply ``temp_c`` subject to ``min_update_delta_c`` and safely
+        refresh ``input_shaper``'s stretch map if active.
+
+        Returns ``(applied, refreshed)``.
+        """
+        if not self.should_update_temperature(temp_c, force=force):
+            return False, False
+        self.set_temperature(temp_c, force=True)
+        refreshed = False
+        input_shaper = self.printer.lookup_object("input_shaper", None)
+        refresh_fn = getattr(input_shaper, "refresh_stretch_map", None)
+        if refresh_fn is not None:
+            refreshed = bool(refresh_fn(blend_time=blend_time))
+        return True, refreshed
 
     def _load_physics_fit(self, config):
         getint = getattr(config, "getint", None)
@@ -509,9 +758,64 @@ class BeltFrequencyMap(BeltFrequencyGrid):
         return grid.xs, grid.ys, grid.freqs, models
 
     cmd_BELT_FREQUENCY_MAP_help = (
-        "Report the mapped belt frequencies, at X= Y= or at the toolhead")
+        "Report mapped belt frequencies at X= Y= (or toolhead), or refresh "
+        "chamber-temperature compensation with UPDATE_TEMP=1 [TEMP=<C>]")
 
     def cmd_BELT_FREQUENCY_MAP(self, gcmd):
+        get_int = getattr(gcmd, "get_int", None)
+        update_temp = (
+            get_int("UPDATE_TEMP", 0, minval=0, maxval=1)
+            if get_int is not None else 0
+        )
+        temp_override = gcmd.get_float("TEMP", None)
+        if update_temp or temp_override is not None:
+            force = (
+                get_int("FORCE", 0, minval=0, maxval=1)
+                if get_int is not None else 0
+            )
+            blend_time = gcmd.get_float("BLEND_TIME", None)
+            if blend_time is not None and not (0.0 <= blend_time <= 0.250):
+                raise gcmd.error("BLEND_TIME must be in [0.0, 0.250]")
+            if temp_override is not None:
+                temp_c = float(temp_override)
+                if not math.isfinite(temp_c) or not (-50.0 <= temp_c <= 200.0):
+                    raise gcmd.error("TEMP must be in [-50.0, 200.0] C")
+                source = "override"
+            else:
+                try:
+                    temp_c = self.read_chamber_temp()
+                except ValueError as exc:
+                    raise gcmd.error(str(exc))
+                source = self.chamber_sensor_name
+            if not self.has_temp_compensation():
+                gcmd.respond_info(
+                    "Belt frequency map temperature: %.1f C (%s); temperature "
+                    "compensation disabled (freq_temp_coeff_x=0, "
+                    "freq_temp_coeff_y=0; scales x=1.0000, y=1.0000)."
+                    % (temp_c, source))
+                return
+            applied, refreshed = self.apply_temperature_update(
+                temp_c, force=bool(force), blend_time=blend_time)
+            if not applied:
+                base_t = (self.current_temp if self.current_temp is not None
+                          else self.reference_temp)
+                gcmd.respond_info(
+                    "Belt frequency map temperature update skipped: %.1f C "
+                    "(%s) within min_update_delta_c (%.1f C) of %.1f C "
+                    "(scales x=%.4f, y=%.4f)."
+                    % (temp_c, source, self.min_update_delta_c, base_t,
+                       self._temp_scale["x"], self._temp_scale["y"]))
+                return
+            sx, sy = self._temp_scale["x"], self._temp_scale["y"]
+            gcmd.respond_info(
+                "Belt frequency map updated for %.1f C (%s, ref %.1f C): "
+                "scale x=%.4f (%+.2f%%), y=%.4f (%+.2f%%); input_shaper "
+                "stretch map %s."
+                % (temp_c, source, self.reference_temp,
+                   sx, (sx - 1.0) * 100.0, sy, (sy - 1.0) * 100.0,
+                   "refreshed" if refreshed else "unchanged"))
+            return
+
         x = gcmd.get_float("X", None)
         y = gcmd.get_float("Y", None)
         if x is None or y is None:
@@ -523,21 +827,40 @@ class BeltFrequencyMap(BeltFrequencyGrid):
         if self._cross_xy is not None:
             cross_msg = " CoreXY cross-coupling sigma = %+.4f." % (
                 self.get_cross_coupling(x, y),)
+        temp_msg = ""
+        if self.current_temp is not None and self.has_temp_compensation():
+            temp_msg = " Temp %.1f C (ref %.1f C): scale x=%.4f, y=%.4f." % (
+                self.current_temp, self.reference_temp,
+                self._temp_scale["x"], self._temp_scale["y"])
         gcmd.respond_info(
             "Belt frequency at X%.1f Y%.1f: x = %.1f Hz, y = %.1f Hz. Map spread: "
-            "x +/-%.1f%%, y +/-%.1f%%; residual after the map +/-%.1f%%.%s"
+            "x +/-%.1f%%, y +/-%.1f%%; residual after the map +/-%.1f%%.%s%s"
             % (x, y, self.get_freq("x", x, y), self.get_freq("y", x, y),
                self.get_spread("x") * 100.0, self.get_spread("y") * 100.0,
-               self.residual_spread * 100.0, cross_msg))
+               self.residual_spread * 100.0, cross_msg, temp_msg))
 
     def get_status(self, eventtime=None):
+        sx = self._temp_scale["x"]
+        sy = self._temp_scale["y"]
         status = {
             "x_points": list(self.xs), "y_points": list(self.ys),
             "freq_x": list(self.freqs["x"]), "freq_y": list(self.freqs["y"]),
+            "effective_freq_x": [f * sx for f in self.freqs["x"]],
+            "effective_freq_y": [f * sy for f in self.freqs["y"]],
             "residual_spread": self.residual_spread,
             "physics_fit": self.physics_fit,
             "corexy_cross_coupling_gain": self.corexy_cross_coupling_gain,
             "has_cross_coupling": self._cross_xy is not None,
+            "temp_comp_enabled": self.has_temp_compensation(),
+            "chamber_sensor": self.chamber_sensor_name,
+            "reference_temp": self.reference_temp,
+            "current_temp": self.current_temp,
+            "freq_temp_coeff_x": self.freq_temp_coeff["x"],
+            "freq_temp_coeff_y": self.freq_temp_coeff["y"],
+            "max_temp_shift_pct": self.max_temp_shift_pct,
+            "min_update_delta_c": self.min_update_delta_c,
+            "temp_scale_x": sx,
+            "temp_scale_y": sy,
         }
         return status
 

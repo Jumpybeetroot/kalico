@@ -23,6 +23,48 @@ from .resonance_tester import TestAxis
 DEFAULT_ROBUST_BAND = 0.05
 # Sweep half-width used to find the peak the first time (SAVE=1)
 SAVE_SWEEP_SPAN = 0.40
+# Minimum temperature separation (deg C) required for two-point thermal fit
+MIN_TEMP_CALIBRATE_DELTA_C = 10.0
+# Reference temperatures for projected thermal shift report (PLA vs ABS/ASA)
+PROJECTED_COLD_TEMP_C = 25.0
+PROJECTED_HOT_TEMP_C = 65.0
+# Sanity bound on |alpha_T| (5%/C matches belt_frequency_map.MAX_TEMP_COEFF_ABS)
+MAX_TEMP_COEFF_ABS = 0.05
+
+
+def fit_freq_temp_coeff(t_cold, f_cold, t_hot, f_hot,
+                        min_delta_t=MIN_TEMP_CALIBRATE_DELTA_C):
+    """Fit fractional belt frequency temperature coefficient alpha_T (1/deg C).
+
+    Given a cold measurement ``(t_cold, f_cold)`` and a heat-soaked measurement
+    ``(t_hot, f_hot)`` with ``t_hot - t_cold >= min_delta_t`` (default 10 C)::
+
+        alpha_T = (f_hot / f_cold - 1.0) / (t_hot - t_cold)
+
+    Matches ``f_b(T) = f_b(T_ref) * (1 + alpha_T * (T - T_ref))``.
+    """
+    tc, fc = float(t_cold), float(f_cold)
+    th, fh = float(t_hot), float(f_hot)
+    md = float(min_delta_t)
+    if not all(math.isfinite(v) for v in (tc, fc, th, fh, md)):
+        raise ValueError("temperatures and frequencies must be finite")
+    if fc <= 0.0 or fh <= 0.0:
+        raise ValueError("belt frequencies must be positive")
+    if md <= 0.0:
+        raise ValueError("min_delta_t must be positive")
+    delta_t = th - tc
+    if delta_t < md:
+        raise ValueError(
+            "temperature delta %.1f C is below minimum %.1f C "
+            "(t_hot must exceed t_cold by at least %.1f C)"
+            % (delta_t, md, md))
+    return (fh / fc - 1.0) / delta_t
+
+
+def project_temp_shift_pct(coeff, t_from=PROJECTED_COLD_TEMP_C,
+                           t_to=PROJECTED_HOT_TEMP_C):
+    """Projected percentage frequency shift from ``t_from`` to ``t_to``."""
+    return float(coeff) * (float(t_to) - float(t_from)) * 100.0
 
 
 def interpolate_peak(freqs, psd, f_lo, f_hi):
@@ -105,11 +147,18 @@ class BeltFrequencyCheck:
         self.on_fail = config.getchoice(
             "on_fail", {"error": "error", "warn": "warn"}, "error")
         self.last_result = {"x": None, "y": None}
+        self.temp_cal_cold = {"x": None, "y": None}
+        self.last_temp_cal = {"x": None, "y": None}
         gcode = self.printer.lookup_object("gcode")
         gcode.register_command(
             "BELT_FREQUENCY_CHECK",
             self.cmd_BELT_FREQUENCY_CHECK,
             desc=self.cmd_BELT_FREQUENCY_CHECK_help,
+        )
+        gcode.register_command(
+            "BELT_TEMP_CALIBRATE",
+            self.cmd_BELT_TEMP_CALIBRATE,
+            desc=self.cmd_BELT_TEMP_CALIBRATE_help,
         )
 
     # ------------------------------------------------------------------
@@ -303,12 +352,256 @@ class BeltFrequencyCheck:
                 "calibration, then BELT_FREQUENCY_CHECK SAVE=1.\n"
                 + "\n".join(failures))
 
+    def _resolve_chamber_temp(self, gcmd, param="TEMP"):
+        temp = gcmd.get_float(param, None)
+        if temp is not None:
+            temp_f = float(temp)
+            if not math.isfinite(temp_f) or not (-50.0 <= temp_f <= 200.0):
+                raise gcmd.error(
+                    "%s must be a finite temperature in [-50, 200] C"
+                    % (param,))
+            return temp_f
+        belt_map = self.printer.lookup_object("belt_frequency_map", None)
+        read_fn = getattr(belt_map, "read_chamber_temp", None)
+        if read_fn is None:
+            raise gcmd.error(
+                "No %s specified and no [belt_frequency_map] chamber_sensor "
+                "available; pass %s=<degC> or configure chamber_sensor."
+                % (param, param))
+        try:
+            return read_fn()
+        except ValueError as exc:
+            raise gcmd.error(str(exc))
+
+    def _search_center(self, gcmd, axis_name):
+        center = gcmd.get_float("FREQ", None, above=0.0)
+        if center:
+            return center, SAVE_SWEEP_SPAN
+        reference = self.reference.get(axis_name)
+        if reference:
+            return reference, self.sweep_span
+        _, shaper_freq = self._active_shaper(axis_name)
+        if shaper_freq:
+            return shaper_freq, SAVE_SWEEP_SPAN
+        belt_map = self.printer.lookup_object("belt_frequency_map", None)
+        get_mid = getattr(belt_map, "get_mid_freq", None)
+        if get_mid is not None:
+            return get_mid(axis_name), SAVE_SWEEP_SPAN
+        raise gcmd.error(
+            "No frequency to search around on the %s axis: configure an "
+            "input shaper, run BELT_FREQUENCY_CHECK SAVE=1, or pass FREQ=<Hz>"
+            % (axis_name.upper(),))
+
+    cmd_BELT_TEMP_CALIBRATE_help = (
+        "Two-point chamber-temperature belt-frequency drift calibration "
+        "(STAGE=COLD then STAGE=HOT, or direct T_COLD/F_COLD/T_HOT/F_HOT)")
+
+    def cmd_BELT_TEMP_CALIBRATE(self, gcmd):
+        axis_param = gcmd.get("AXIS", None)
+        if axis_param is None:
+            axis_names = ["x", "y"]
+        elif axis_param.lower() in ("x", "y"):
+            axis_names = [axis_param.lower()]
+        else:
+            raise gcmd.error("Unsupported axis '%s'" % (axis_param,))
+        stage = gcmd.get("STAGE", None)
+        if stage is not None:
+            stage = stage.strip().upper()
+            if stage not in ("COLD", "HOT"):
+                raise gcmd.error("STAGE must be COLD or HOT")
+        apply_live = gcmd.get_int("APPLY", 0, minval=0, maxval=1)
+        save_cfg = gcmd.get_int("SAVE", 0, minval=0, maxval=1)
+
+        if not hasattr(self, "temp_cal_cold") or self.temp_cal_cold is None:
+            self.temp_cal_cold = {"x": None, "y": None}
+        if not hasattr(self, "last_temp_cal") or self.last_temp_cal is None:
+            self.last_temp_cal = {"x": None, "y": None}
+
+        # Mode 1: Record cold baseline measurement via accelerometer sweep
+        if stage == "COLD":
+            t_cold = self._resolve_chamber_temp(gcmd, "TEMP")
+            for axis_name in axis_names:
+                center, span = self._search_center(gcmd, axis_name)
+                f_lo, f_hi = center * (1.0 - span), center * (1.0 + span)
+                gcmd.respond_info(
+                    "Belt temp calibrate (COLD @ %.1f C), %s axis: "
+                    "sweeping %.0f-%.0f Hz"
+                    % (t_cold, axis_name.upper(), f_lo, f_hi))
+                peak = self._measure_peak(
+                    gcmd, TestAxis(axis_name), f_lo, f_hi)
+                if peak is None:
+                    raise gcmd.error(
+                        "Belt temp calibrate (COLD), %s axis: no resonance "
+                        "peak inside %.0f-%.0f Hz."
+                        % (axis_name.upper(), f_lo, f_hi))
+                self.temp_cal_cold[axis_name] = (t_cold, peak)
+                gcmd.respond_info(
+                    "Belt temp calibrate (COLD), %s axis: %.1f Hz at %.1f C"
+                    % (axis_name.upper(), peak, t_cold))
+            gcmd.respond_info(
+                "Cold baseline recorded. Heat-soak the chamber by at least "
+                "%.0f C, then run BELT_TEMP_CALIBRATE STAGE=HOT%s."
+                % (MIN_TEMP_CALIBRATE_DELTA_C,
+                   "" if axis_param is None
+                   else " AXIS=" + axis_param.upper()))
+            return
+
+        # Gather (t_cold, f_cold, t_hot, f_hot) pairs either from STAGE=HOT
+        # or from direct numeric parameters.
+        pairs = {}
+        if stage == "HOT":
+            t_hot = self._resolve_chamber_temp(gcmd, "TEMP")
+            # Validate all cold baselines and minimum delta-T before sweeping
+            for axis_name in axis_names:
+                cold = self.temp_cal_cold.get(axis_name)
+                if cold is None:
+                    raise gcmd.error(
+                        "No cold baseline recorded for %s axis. Run "
+                        "BELT_TEMP_CALIBRATE STAGE=COLD first."
+                        % (axis_name.upper(),))
+                t_cold, _ = cold
+                if (t_hot - t_cold) < MIN_TEMP_CALIBRATE_DELTA_C:
+                    raise gcmd.error(
+                        "Temperature delta %.1f C (%.1f -> %.1f C) on %s axis "
+                        "is below minimum %.1f C. Heat-soak further before "
+                        "running STAGE=HOT."
+                        % (t_hot - t_cold, t_cold, t_hot,
+                           axis_name.upper(), MIN_TEMP_CALIBRATE_DELTA_C))
+            for axis_name in axis_names:
+                t_cold, f_cold = self.temp_cal_cold[axis_name]
+                f_lo = f_cold * (1.0 - self.sweep_span)
+                f_hi = f_cold * (1.0 + self.sweep_span)
+                gcmd.respond_info(
+                    "Belt temp calibrate (HOT @ %.1f C), %s axis: "
+                    "sweeping %.0f-%.0f Hz"
+                    % (t_hot, axis_name.upper(), f_lo, f_hi))
+                f_hot = self._measure_peak(
+                    gcmd, TestAxis(axis_name), f_lo, f_hi)
+                if f_hot is None:
+                    raise gcmd.error(
+                        "Belt temp calibrate (HOT), %s axis: no resonance "
+                        "peak inside %.0f-%.0f Hz."
+                        % (axis_name.upper(), f_lo, f_hi))
+                pairs[axis_name] = (t_cold, f_cold, t_hot, f_hot)
+        else:
+            t_cold = gcmd.get_float("T_COLD", None)
+            t_hot = gcmd.get_float("T_HOT", None)
+            if t_cold is None or t_hot is None:
+                raise gcmd.error(
+                    "Specify STAGE=COLD / STAGE=HOT for live sweeps, or "
+                    "T_COLD=<C> T_HOT=<C> with F_COLD/F_HOT (or "
+                    "F_COLD_X/F_HOT_X, F_COLD_Y/F_HOT_Y).")
+            f_cold_single = gcmd.get_float("F_COLD", None, above=0.0)
+            f_hot_single = gcmd.get_float("F_HOT", None, above=0.0)
+            if (f_cold_single is not None or f_hot_single is not None):
+                if len(axis_names) != 1:
+                    raise gcmd.error(
+                        "Pass AXIS=X or AXIS=Y when using F_COLD/F_HOT, or "
+                        "use F_COLD_X/F_HOT_X and F_COLD_Y/F_HOT_Y.")
+                if f_cold_single is None or f_hot_single is None:
+                    raise gcmd.error("Both F_COLD and F_HOT are required.")
+                pairs[axis_names[0]] = (
+                    t_cold, f_cold_single, t_hot, f_hot_single)
+            else:
+                for axis_name in axis_names:
+                    suffix = "_" + axis_name.upper()
+                    fc = gcmd.get_float("F_COLD" + suffix, None, above=0.0)
+                    fh = gcmd.get_float("F_HOT" + suffix, None, above=0.0)
+                    if fc is None and fh is None:
+                        continue
+                    if fc is None or fh is None:
+                        raise gcmd.error(
+                            "Both F_COLD%s and F_HOT%s are required."
+                            % (suffix, suffix))
+                    pairs[axis_name] = (t_cold, fc, t_hot, fh)
+                if not pairs:
+                    raise gcmd.error(
+                        "Provide F_COLD/F_HOT (with AXIS=X|Y) or "
+                        "F_COLD_X/F_HOT_X and/or F_COLD_Y/F_HOT_Y.")
+
+        fitted = {}
+        for axis_name, (tc, fc, th, fh) in pairs.items():
+            try:
+                coeff = fit_freq_temp_coeff(tc, fc, th, fh)
+            except ValueError as exc:
+                raise gcmd.error(
+                    "Belt temp calibrate, %s axis: %s"
+                    % (axis_name.upper(), exc))
+            if abs(coeff) > MAX_TEMP_COEFF_ABS:
+                raise gcmd.error(
+                    "Belt temp calibrate, %s axis: fitted coeff %.6f /C "
+                    "exceeds sanity bound +/-%.3f /C"
+                    % (axis_name.upper(), coeff, MAX_TEMP_COEFF_ABS))
+            proj_pct = project_temp_shift_pct(
+                coeff, PROJECTED_COLD_TEMP_C, PROJECTED_HOT_TEMP_C)
+            rec = {
+                "t_cold": tc,
+                "f_cold": fc,
+                "t_hot": th,
+                "f_hot": fh,
+                "delta_t": th - tc,
+                "freq_temp_coeff": coeff,
+                "projected_shift_25_65_pct": proj_pct,
+            }
+            fitted[axis_name] = rec
+            self.last_temp_cal[axis_name] = rec
+            gcmd.respond_info(
+                "Belt temp calibrate, %s axis: %.1f Hz @ %.1f C -> %.1f Hz "
+                "@ %.1f C (dT=%.1f C): freq_temp_coeff_%s = %.6f /C "
+                "(%+.3f%%/C), projected %.0f->%.0f C shift: %+.2f%%."
+                % (axis_name.upper(), fc, tc, fh, th, th - tc,
+                   axis_name, coeff, coeff * 100.0,
+                   PROJECTED_COLD_TEMP_C, PROJECTED_HOT_TEMP_C, proj_pct))
+
+        cfg_lines = ["[belt_frequency_map]"]
+        for axis_name in ("x", "y"):
+            if axis_name in fitted:
+                cfg_lines.append(
+                    "freq_temp_coeff_%s: %.6f"
+                    % (axis_name, fitted[axis_name]["freq_temp_coeff"]))
+        gcmd.respond_info("\n".join(cfg_lines))
+
+        if apply_live:
+            belt_map = self.printer.lookup_object("belt_frequency_map", None)
+            if belt_map is None:
+                raise gcmd.error(
+                    "BELT_TEMP_CALIBRATE APPLY=1 requires a "
+                    "[belt_frequency_map] section")
+            cx = (fitted["x"]["freq_temp_coeff"] if "x" in fitted else None)
+            cy = (fitted["y"]["freq_temp_coeff"] if "y" in fitted else None)
+            belt_map.set_temp_coeffs(coeff_x=cx, coeff_y=cy)
+            apply_temp = next(iter(fitted.values()))["t_hot"]
+            _, refreshed = belt_map.apply_temperature_update(
+                apply_temp, force=True)
+            gcmd.respond_info(
+                "Applied thermal coefficients live to [belt_frequency_map] "
+                "at %.1f C (input_shaper stretch map %s)."
+                % (apply_temp, "refreshed" if refreshed else "unchanged"))
+
+        if save_cfg:
+            belt_map = self.printer.lookup_object("belt_frequency_map", None)
+            if belt_map is None:
+                raise gcmd.error(
+                    "BELT_TEMP_CALIBRATE SAVE=1 requires a "
+                    "[belt_frequency_map] section")
+            configfile = self.printer.lookup_object("configfile")
+            for axis_name, rec in fitted.items():
+                configfile.set(
+                    "belt_frequency_map",
+                    "freq_temp_coeff_" + axis_name,
+                    "%.6f" % (rec["freq_temp_coeff"],))
+            gcmd.respond_info(
+                "The SAVE_CONFIG command will store the calibrated "
+                "freq_temp_coeff values in [belt_frequency_map].")
+
     def get_status(self, eventtime):
         return {
             "x": self.last_result["x"],
             "y": self.last_result["y"],
             "reference_freq_x": self.reference["x"],
             "reference_freq_y": self.reference["y"],
+            "temp_cal": dict(getattr(
+                self, "last_temp_cal", {"x": None, "y": None})),
         }
 
 

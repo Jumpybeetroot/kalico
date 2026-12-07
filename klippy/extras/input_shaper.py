@@ -924,8 +924,6 @@ class InputShaper:
             return False
         if not self.input_shaper_stepper_kinematics:
             return False
-        if not changed_axes:
-            return True
         if (
             map_payload is not None
             and self._active_stretch_map_payload is not None
@@ -933,6 +931,13 @@ class InputShaper:
         ):
             # Shared stretch_map gain grid changed; flush before replacing gains
             return False
+        if not changed_axes:
+            if (
+                map_payload is not None
+                and map_payload != self._active_stretch_map_payload
+            ):
+                return False
+            return True
         req_pre, req_post = self._required_scan_window()
         if (
             req_pre > self._active_pre_active + 1e-9
@@ -1149,6 +1154,39 @@ class InputShaper:
         if previous != self.stretch_map_enabled and self.toolhead is not None:
             self._update_input_shaping()
         return previous
+
+    def refresh_stretch_map(self, blend_time=None):
+        """Safely refresh ``input_shaper_set_stretch_map`` after
+        ``[belt_frequency_map]`` updates (e.g. chamber-temperature scaling).
+
+        Returns True if the kinematics stretch map was updated, False when
+        unconfigured or unchanged (zero overhead). Uses the zero-stop C^2
+        crossfade path when ``blend_time > 0`` is safe; otherwise drains queued
+        motion via ``toolhead.wait_moves()`` before flushing and rewriting
+        the shared ``stretch_map`` in ``kin_shaper.c``.
+        """
+        if self.toolhead is None or not self.stretch_map_enabled:
+            return False
+        snaps, stretch_snaps, map_payload, changed_axes = (
+            self._collect_blend_payload()
+        )
+        if not changed_axes and (
+            map_payload is None
+            or map_payload == self._active_stretch_map_payload
+        ):
+            return False
+        bt = self.blend_time if blend_time is None else float(blend_time)
+        if bt > 0.0 and self._can_schedule_blend(
+            bt, changed_axes, map_payload
+        ):
+            if self._schedule_input_shaping(bt, changed_axes, map_payload):
+                self._sync_toolhead_corner_moments()
+                return True
+        wait_moves = getattr(self.toolhead, "wait_moves", None)
+        if wait_moves is not None:
+            wait_moves()
+        self._update_input_shaping(blend_time=0.0)
+        return True
 
     def disable_shaping(self):
         for shaper in self.shapers:
